@@ -164,18 +164,63 @@ pub fn format(entries: &[&FileEntry], fmt: ListingFormat) -> String {
 
 /// Find result metadata, retaining the full (possibly virtual archive) path.
 pub fn search_csv(entries: &[&FileEntry]) -> String {
-    let mut out = String::from("Path,Name,Kind,Size (bytes),Modified\n");
+    search_delimited(entries, ',', csv_escape)
+}
+
+pub fn search_tsv(entries: &[&FileEntry]) -> String {
+    search_delimited(entries, '\t', |cell| {
+        spreadsheet_cell(&escape_controls(cell)).into_owned()
+    })
+}
+
+pub fn search_markdown(entries: &[&FileEntry]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from(
+        "| Path | Name | Kind | Size (bytes) | Modified |\n| --- | --- | --- | ---: | --- |\n",
+    );
     for entry in entries {
-        out.push_str(&csv_escape(&entry.path.to_string_lossy()));
-        out.push(',');
-        out.push_str(&csv_escape(&entry.name));
-        out.push_str(if entry.is_dir { ",folder," } else { ",file," });
+        let kind = if entry.is_dir { "folder" } else { "file" };
+        let size = if entry.is_dir {
+            String::new()
+        } else {
+            entry.size.to_string()
+        };
+        let modified = entry
+            .modified
+            .map(|time| iso_8601_utc_precision(time, chrono::SecondsFormat::AutoSi))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "| {} | {} | {kind} | {size} | {modified} |",
+            md_escape(&entry.path.to_string_lossy()),
+            md_escape(&entry.name),
+        );
+    }
+    out
+}
+
+fn search_delimited(
+    entries: &[&FileEntry],
+    delimiter: char,
+    escape: impl Fn(&str) -> String,
+) -> String {
+    let separator = delimiter.to_string();
+    let mut out = ["Path", "Name", "Kind", "Size (bytes)", "Modified"].join(&separator);
+    out.push('\n');
+    for entry in entries {
+        out.push_str(&escape(&entry.path.to_string_lossy()));
+        out.push(delimiter);
+        out.push_str(&escape(&entry.name));
+        out.push(delimiter);
+        out.push_str(if entry.is_dir { "folder" } else { "file" });
+        out.push(delimiter);
         if !entry.is_dir {
             out.push_str(&entry.size.to_string());
         }
-        out.push(',');
+        out.push(delimiter);
         if let Some(modified) = entry.modified {
-            out.push_str(&csv_escape(&iso_8601_utc_precision(
+            out.push_str(&escape(&iso_8601_utc_precision(
                 modified,
                 chrono::SecondsFormat::AutoSi,
             )));
@@ -240,7 +285,7 @@ pub fn spreadsheet_cell(s: &str) -> Cow<'_, str> {
 /// Escape Markdown syntax and controls so a file name is always literal cell
 /// text, never emphasis, a link, code, HTML, or another table cell. Borrows
 /// unchanged when possible so plain listings allocate nothing here.
-fn md_escape(s: &str) -> Cow<'_, str> {
+pub(crate) fn md_escape(s: &str) -> Cow<'_, str> {
     if !s.contains([
         '\\', '\n', '\r', '\t', '|', '`', '*', '_', '[', ']', '<', '>',
     ]) {

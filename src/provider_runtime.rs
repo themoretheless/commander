@@ -22,6 +22,8 @@ pub enum ContextMenuUiEffect {
     RefreshPanels,
     Open(crate::ports::OpenRequest),
     CopyPath(PathBuf),
+    SearchFolder(PathBuf),
+    FindFolderTabs(PathBuf),
     MoveToTrash(PathBuf),
     Rename(PathBuf),
     Perform(ContextMenuAction),
@@ -57,6 +59,12 @@ pub fn reduce_context_menu_result(
         ContextMenuResult::RevealRequested => Some(ContextMenuUiEffect::Open(
             crate::ports::OpenRequest::Reveal(path.to_path_buf()),
         )),
+        ContextMenuResult::SearchFolderRequested => {
+            Some(ContextMenuUiEffect::SearchFolder(path.to_path_buf()))
+        }
+        ContextMenuResult::FindFolderTabsRequested => {
+            Some(ContextMenuUiEffect::FindFolderTabs(path.to_path_buf()))
+        }
         ContextMenuResult::CopyPathRequested => {
             Some(ContextMenuUiEffect::CopyPath(path.to_path_buf()))
         }

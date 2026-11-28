@@ -9,7 +9,7 @@ pub(super) enum ContentVerdict {
 }
 
 pub(super) fn run_worker(
-    request: ProviderRequest,
+    mut request: ProviderRequest,
     query: CompiledQuery,
     cap: usize,
     sender: mpsc::Sender<SearchEvent>,
@@ -19,11 +19,16 @@ pub(super) fn run_worker(
     let generation = request.generation;
     let started = Instant::now();
     let now = SystemTime::now();
+    let query = Arc::new(query);
+    if query.prune_matching_folders && !query.requires_content {
+        request.prune_query = Some((Arc::clone(&query), now));
+    }
     let mut batch = Vec::with_capacity(BATCH_SIZE);
     let mut scanned = 0usize;
     let mut matched = 0usize;
     let mut content_skipped = 0usize;
     let mut truncated = false;
+    let mut stopped_early = false;
     let mut cancelled = false;
     let mut channel_open = true;
     let mut last_progress = Instant::now();
@@ -62,6 +67,11 @@ pub(super) fn run_worker(
                     return false;
                 }
                 notify();
+            }
+            if query.stop_after == Some(matched) {
+                stopped_early = true;
+                truncated = true;
+                return false;
             }
         }
         channel_open = maybe_send_progress(
@@ -105,8 +115,12 @@ pub(super) fn run_worker(
         matched,
         content_skipped,
         archive_error: request.archive_error.take(),
+        ignore_error: request.ignore_error.take(),
+        ignored_path_examples: request.ignored_path_examples.take(),
+        filesystem_errors: request.filesystem_errors.take(),
         elapsed: started.elapsed(),
         truncated,
+        stopped_early,
         cancelled,
     };
     let _ = sender.send(SearchEvent::Complete {
@@ -119,7 +133,7 @@ pub(super) fn run_worker(
 /// The hit for one provider record, or `None` when its metadata or content
 /// does not match. A candidate whose content could not be searched counts
 /// in `content_skipped`.
-fn evaluate_candidate(
+pub(super) fn evaluate_candidate(
     query: &CompiledQuery,
     candidate: SearchCandidate,
     root: &Path,
@@ -145,6 +159,8 @@ fn evaluate_candidate(
         location,
     } = candidate;
     let mut entry = entry;
+    entry.owner_uid = owner_uid;
+    entry.owner_gid = owner_gid;
     // Archive pivots retain the container access time, but member predicates
     // must never borrow that observation as the member's own metadata.
     entry.accessed = if matches!(location, SearchLocation::Native(_)) {

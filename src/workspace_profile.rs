@@ -121,6 +121,7 @@ impl WorkspaceProfile {
                             "close_protected",
                             "full_path_label",
                             "pinned_path",
+                            "return_point",
                             "view",
                             "miller_widths",
                         ]
@@ -464,24 +465,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pinned_tabs_round_trip_profile_exchange_and_reset_on_apply() {
+    fn pinned_tab_and_return_point_round_trip_profile_exchange() {
+        use crate::command::Command;
         use crate::workspace::{ActivePanel, Workspace};
         let tmp = crate::testutil::TempDir::new();
         let home = tmp.dir("home");
         let away = tmp.dir("away");
+        let return_point = tmp.dir("return");
         let mut ws = Workspace::new(home.clone(), away.clone());
         assert!(ws.set_tab_pinned(ActivePanel::Left, 0, true));
         ws.left.navigate_to(away.clone());
+        assert!(ws.set_folder_return_point(ActivePanel::Left, return_point.clone()));
         let profile = ws.capture_named_profile("Pinned".into()).unwrap();
         let encoded = encode_exchange(&profile).unwrap();
         let decoded = decode_exchange(&encoded).unwrap();
         let layout = decoded.layout().unwrap().unwrap();
         assert_eq!(layout.left.entries[0].pinned_path, Some(home.clone()));
+        assert_eq!(
+            layout.left.entries[0].return_point.as_ref(),
+            Some(&return_point)
+        );
         let mut fresh = Workspace::new(away.clone(), away);
         fresh.apply_profile_tab_layout(&layout).unwrap();
         assert_eq!(fresh.left.current_path, home);
         assert!(fresh.left.entries().is_empty());
         assert!(!fresh.left.has_notify());
+        fresh.execute(Command::GoToReturnPoint);
+        assert_eq!(fresh.left.current_path, return_point);
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub(super) const MAX_ARCHIVE_HISTORY_BYTES: usize = 256 * 1024;
 #[derive(Clone)]
 pub(super) struct ArchiveLocation {
     pub(super) folder: Option<PathBuf>,
+    pub(super) recursive: bool,
     pub(super) focused: Option<usize>,
 }
 impl ArchiveLocation {
@@ -108,11 +109,21 @@ impl SelectionStats {
         listing: &crate::archive::ArchiveListing,
         ids: &std::collections::BTreeSet<usize>,
     ) -> Self {
+        Self::from_members(
+            listing.kind,
+            ids.iter().filter_map(|&id| listing.members.get(id)),
+        )
+    }
+
+    pub(super) fn from_members<'a>(
+        kind: crate::archive::ArchiveKind,
+        members: impl Iterator<Item = &'a crate::archive::ArchiveMember>,
+    ) -> Self {
         let mut stats = Self {
-            packed: (listing.kind == crate::archive::ArchiveKind::Zip).then_some(0),
+            packed: (kind == crate::archive::ArchiveKind::Zip).then_some(0),
             ..Default::default()
         };
-        for member in ids.iter().filter_map(|&id| listing.members.get(id)) {
+        for member in members {
             if member.is_symlink {
                 stats.links += 1;
             } else if member.is_dir {

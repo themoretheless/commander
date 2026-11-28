@@ -323,7 +323,9 @@ fn collision_for_policy(
         OverwritePolicy::Ask => Some(CollisionPolicy::Ask),
         OverwritePolicy::KeepBoth => Some(CollisionPolicy::KeepBoth),
         OverwritePolicy::SkipAll => Some(CollisionPolicy::Skip),
-        OverwritePolicy::OverwriteAll => None,
+        OverwritePolicy::OverwriteAll
+        | OverwritePolicy::OverwriteExisting
+        | OverwritePolicy::OverwriteOlder => None,
     }
 }
 
@@ -522,6 +524,32 @@ fn normalization_note(changes: usize, collisions: usize) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("  \u{00b7}  "))
 }
 
+fn transfer_destination_tab(
+    ui: &mut egui::Ui,
+    ws: &Workspace,
+    target: &std::path::Path,
+) -> Option<PathBuf> {
+    egui::ScrollArea::vertical()
+        .id_salt("transfer-destination-tabs")
+        .max_height(180.0)
+        .show(ui, |ui| {
+            for tab in ws.tab_choices() {
+                let label = format!("{} {} · {}", tab.side_label(), tab.index + 1, tab.name);
+                if ui
+                    .add_enabled(tab.path != target, egui::Button::new(label).truncate())
+                    .on_hover_text(tab.path.display().to_string())
+                    .on_disabled_hover_text("This is the current destination.")
+                    .clicked()
+                {
+                    ui.close();
+                    return Some(tab.path);
+                }
+            }
+            None
+        })
+        .inner
+}
+
 impl App {
     pub(crate) fn show_confirm_dialog(&mut self, ctx: &egui::Context) {
         let t = self.colors;
@@ -637,6 +665,60 @@ impl App {
                     );
                     ui.add_space(6.0);
                 } else {
+                    if let Some(PendingOp::Transfer(transfer)) = &self.ws.pending_op
+                        && transfer.choose_kind && !transfer.start_when_ready
+                    {
+                        let mut kind = transfer.kind;
+                        let mut create_links = None;
+                        ui.horizontal(|ui| {
+                            ui.label("Drop action");
+                            ui.selectable_value(&mut kind, TransferKind::Copy, "Copy");
+                            ui.selectable_value(&mut kind, TransferKind::Move, "Move");
+                            use crate::workspace::LinkKind;
+                            ui.add_enabled_ui(!mutations_blocked, |ui| {
+                                ui.menu_button("Create links", |ui| {
+                                    let id = egui::Id::new("drop-links-skip-existing");
+                                    let mut skip_existing = ui.ctx().data(|data| data.get_temp::<bool>(id).unwrap_or_default());
+                                    if ui.checkbox(&mut skip_existing, "Skip existing names")
+                                        .on_hover_text("Keep occupied names and skip those links instead of using a numbered suffix.")
+                                        .changed()
+                                    {
+                                        ui.ctx().data_mut(|data| data.insert_temp(id, skip_existing));
+                                    }
+                                    ui.separator();
+                                    for (label, kind) in [
+                                        ("Absolute symbolic links", LinkKind::Symbolic),
+                                        ("Relative symbolic links", LinkKind::Relative),
+                                        ("Hard links", LinkKind::Hard),
+                                    ] {
+                                        if ui.add_enabled(cfg!(unix) || kind == LinkKind::Hard, egui::Button::new(label)).clicked() {
+                                            create_links = Some((kind, skip_existing));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                        if let Some((kind, skip_existing)) = create_links {
+                            match self.ws.create_reviewed_drop_links(kind, skip_existing) {
+                                Ok(()) => clear_pending_dialog_state(ctx),
+                                Err(message) => self.toast(ctx, crate::toasts::ToastKind::Error, message, false),
+                            }
+                            ctx.request_repaint();
+                            return;
+                        }
+                        match self.ws.set_reviewed_drop_kind(kind) {
+                            Ok(true) => {
+                                ctx.request_repaint();
+                                return;
+                            }
+                            Ok(false) => {}
+                            Err(message) => {
+                                self.toast(ctx, crate::toasts::ToastKind::Info, message, false);
+                                return;
+                            }
+                        }
+                    }
                     self.method_tabs_row(ui, &t, title, count);
                 }
                 self.durability_row(ui, &t);
@@ -687,6 +769,81 @@ impl App {
                                 .color(t.text_muted),
                         );
                     });
+                    if matches!(&self.ws.pending_op, Some(PendingOp::Transfer(tr)) if !tr.start_when_ready) {
+                        let inline_tabs = self.show_transfer_destination_tabs
+                            && [ActivePanel::Left, ActivePanel::Right]
+                                .into_iter()
+                                .any(|side| self.ws.tab_count(side) > 1);
+                        let mut destination = None;
+                        if inline_tabs {
+                            egui::ComboBox::from_id_salt("transfer-destination-tab-picker")
+                                .selected_text("Choose destination tab…")
+                                .show_ui(ui, |ui| {
+                                    destination = transfer_destination_tab(ui, &self.ws, target_path);
+                                });
+                        }
+                        let button = ui.small_button("Change destination");
+                        let draft_id = button.id.with("destination-path");
+                        if button.clicked() {
+                            ui.ctx().data_mut(|data| data.remove::<String>(draft_id));
+                        }
+                        egui::Popup::menu(&button).show(|ui| {
+                            let mut draft = ui.ctx().data(|data| {
+                                data.get_temp::<String>(draft_id).unwrap_or_default()
+                            });
+                            ui.text_edit_singleline(&mut draft)
+                                .on_hover_text("Enter an absolute folder path.");
+                            if ui.add_enabled(std::path::Path::new(&draft).is_absolute(), egui::Button::new("Use this folder")).clicked() {
+                                destination = Some(PathBuf::from(&draft));
+                                ui.close();
+                            }
+                            ui.ctx().data_mut(|data| data.insert_temp(draft_id, draft));
+                            if !inline_tabs {
+                                ui.collapsing("Open folder tabs", |ui| {
+                                    if let Some(path) = transfer_destination_tab(ui, &self.ws, target_path) {
+                                        destination = Some(path);
+                                    }
+                                });
+                            }
+                            if !self.recent_transfer_destinations.is_empty() {
+                                ui.separator();
+                                ui.label("Recent destinations");
+                                egui::ScrollArea::vertical().id_salt("recent-destinations").max_height(140.0).show(ui, |ui| {
+                                    for path in &self.recent_transfer_destinations {
+                                        let label = path.display().to_string();
+                                        if ui.add(egui::Button::new(&label).truncate()).on_hover_text(label).clicked() {
+                                            destination = Some(path.clone());
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
+                            if !self.ws.bookmarks.items.is_empty() {
+                                ui.separator();
+                                egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                                    for favorite in &self.ws.bookmarks.items {
+                                        if ui.button(&favorite.name).on_hover_text(favorite.path.display().to_string()).clicked() {
+                                            destination = Some(favorite.path.clone());
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(destination) = destination {
+                            let wake = ctx.clone();
+                            match self.ws.set_pending_transfer_destination(destination, move || wake.request_repaint()) {
+                                Ok(true) => {
+                                    self.confirm_cache = ConfirmCache::default();
+                                    ctx.request_repaint();
+                                }
+                                Ok(false) => {}
+                                Err(message) => self.toast(ctx, crate::toasts::ToastKind::Error, message, false),
+                            }
+                            // Avoid handling confirmation against the old destination in this frame.
+                            return;
+                        }
+                    }
                     ui.add_space(4.0);
 
                     // Animated flow: files gradually transfer from left to right

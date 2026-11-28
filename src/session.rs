@@ -20,6 +20,8 @@ pub struct PersistedLeftView {
     sort_column: SortColumn,
     #[serde(rename = "left_sort_order")]
     sort_order: SortOrder,
+    #[serde(rename = "left_random_order_seed", default)]
+    random_order_seed: u64,
     #[serde(rename = "left_hidden")]
     show_hidden: bool,
     #[serde(rename = "left_folders_first", default = "default_true")]
@@ -30,6 +32,18 @@ pub struct PersistedLeftView {
     natural_name_sort: bool,
     #[serde(rename = "left_case_sensitive_sort", default)]
     case_sensitive_name_sort: bool,
+    #[serde(rename = "left_absolute_dates", default)]
+    absolute_dates: bool,
+    #[serde(rename = "left_exact_sizes", default)]
+    exact_sizes: bool,
+    #[serde(rename = "left_hide_name_extensions", default)]
+    hide_name_extensions: bool,
+    #[serde(rename = "left_names_only", default)]
+    names_only: bool,
+    #[serde(rename = "left_pinned_metadata", default, skip_serializing_if = "Option::is_none")]
+    pinned_metadata: Option<SortColumn>,
+    #[serde(rename = "left_pinned_size", default, skip_serializing_if = "Option::is_none")]
+    pinned_size: Option<SortColumn>,
     #[serde(rename = "left_density", default)]
     density: crate::density::Density,
     #[serde(rename = "left_browser_mode", default)]
@@ -47,6 +61,13 @@ impl PersistedLeftView {
             self.density,
         )
         .with_mode(self.mode)
+        .with_random_order_seed(self.random_order_seed)
+        .with_absolute_dates(self.absolute_dates)
+        .with_exact_sizes(self.exact_sizes)
+        .with_hidden_name_extensions(self.hide_name_extensions)
+        .with_names_only(self.names_only)
+        .with_pinned_metadata(self.pinned_metadata)
+        .with_pinned_size(self.pinned_size)
         .with_case_sensitive_name_sort(self.case_sensitive_name_sort)
         .with_folders_by_name(self.folders_by_name)
     }
@@ -57,12 +78,19 @@ impl From<crate::panel::ViewConfig> for PersistedLeftView {
         Self {
             sort_column: config.sort_column(),
             sort_order: config.sort_order(),
+            random_order_seed: config.random_order_seed(),
             show_hidden: config.show_hidden(),
             folders_first: config.folders_first(),
             folders_by_name: config.folders_by_name(),
             natural_name_sort: config.natural_name_sort(),
             case_sensitive_name_sort: config.case_sensitive_name_sort(),
             density: config.density(),
+            absolute_dates: config.absolute_dates(),
+            exact_sizes: config.exact_sizes(),
+            hide_name_extensions: config.hide_name_extensions(),
+            names_only: config.names_only(),
+            pinned_metadata: config.pinned_metadata(),
+            pinned_size: config.pinned_size(),
             mode: config.mode(),
         }
     }
@@ -74,6 +102,8 @@ pub struct PersistedRightView {
     sort_column: SortColumn,
     #[serde(rename = "right_sort_order")]
     sort_order: SortOrder,
+    #[serde(rename = "right_random_order_seed", default)]
+    random_order_seed: u64,
     #[serde(rename = "right_hidden")]
     show_hidden: bool,
     #[serde(rename = "right_folders_first", default = "default_true")]
@@ -84,6 +114,18 @@ pub struct PersistedRightView {
     natural_name_sort: bool,
     #[serde(rename = "right_case_sensitive_sort", default)]
     case_sensitive_name_sort: bool,
+    #[serde(rename = "right_absolute_dates", default)]
+    absolute_dates: bool,
+    #[serde(rename = "right_exact_sizes", default)]
+    exact_sizes: bool,
+    #[serde(rename = "right_hide_name_extensions", default)]
+    hide_name_extensions: bool,
+    #[serde(rename = "right_names_only", default)]
+    names_only: bool,
+    #[serde(rename = "right_pinned_metadata", default, skip_serializing_if = "Option::is_none")]
+    pinned_metadata: Option<SortColumn>,
+    #[serde(rename = "right_pinned_size", default, skip_serializing_if = "Option::is_none")]
+    pinned_size: Option<SortColumn>,
     #[serde(rename = "right_density", default)]
     density: crate::density::Density,
     #[serde(rename = "right_browser_mode", default)]
@@ -101,6 +143,13 @@ impl PersistedRightView {
             self.density,
         )
         .with_mode(self.mode)
+        .with_random_order_seed(self.random_order_seed)
+        .with_absolute_dates(self.absolute_dates)
+        .with_exact_sizes(self.exact_sizes)
+        .with_hidden_name_extensions(self.hide_name_extensions)
+        .with_names_only(self.names_only)
+        .with_pinned_metadata(self.pinned_metadata)
+        .with_pinned_size(self.pinned_size)
         .with_case_sensitive_name_sort(self.case_sensitive_name_sort)
         .with_folders_by_name(self.folders_by_name)
     }
@@ -111,12 +160,19 @@ impl From<crate::panel::ViewConfig> for PersistedRightView {
         Self {
             sort_column: config.sort_column(),
             sort_order: config.sort_order(),
+            random_order_seed: config.random_order_seed(),
             show_hidden: config.show_hidden(),
             folders_first: config.folders_first(),
             folders_by_name: config.folders_by_name(),
             natural_name_sort: config.natural_name_sort(),
             case_sensitive_name_sort: config.case_sensitive_name_sort(),
             density: config.density(),
+            absolute_dates: config.absolute_dates(),
+            exact_sizes: config.exact_sizes(),
+            hide_name_extensions: config.hide_name_extensions(),
+            names_only: config.names_only(),
+            pinned_metadata: config.pinned_metadata(),
+            pinned_size: config.pinned_size(),
             mode: config.mode(),
         }
     }
@@ -124,6 +180,8 @@ impl From<crate::panel::ViewConfig> for PersistedRightView {
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Session {
+    #[serde(default)]
+    pub listing_column_presets: [Option<crate::panel::ListingColumnPreset>; 3],
     pub left_path: PathBuf,
     pub right_path: PathBuf,
     pub active_left: bool,
@@ -155,6 +213,32 @@ pub struct Session {
     /// Keep the F-key bar visible instead of revealing it on modifier hold.
     #[serde(default)]
     pub show_key_bar: bool,
+    #[serde(default)]
+    pub double_click_closes_tab: bool,
+    /// Activate the new tab opened by the highlighted-folder shortcut.
+    #[serde(default)]
+    pub open_folder_shortcut_in_foreground: bool,
+    /// Save vertical space in panes with only one folder tab.
+    #[serde(default)]
+    pub hide_single_folder_tab_bar: bool,
+    /// Place folder tabs below the file list in each pane.
+    #[serde(default)]
+    pub folder_tabs_at_bottom: bool,
+    /// Wrap folder tabs onto additional rows when they do not fit.
+    #[serde(default)]
+    pub wrap_folder_tabs: bool,
+    /// Show an individual close button on each closable folder tab.
+    #[serde(default)]
+    pub show_tab_close_buttons: bool,
+    /// Keep keyboard commands in the current pane when clicking a tab in the other pane.
+    #[serde(default)]
+    pub keep_pane_focus_on_tab_click: bool,
+    #[serde(default)]
+    pub new_tabs_at_end: bool,
+    #[serde(default)]
+    pub show_transfer_destination_tabs: bool,
+    #[serde(default)]
+    pub select_full_name_on_rename: bool,
     /// Flattened to the legacy `left_*`/`right_*` JSON keys so old sessions
     /// remain readable while Rust code handles each panel view as one value.
     #[serde(flatten)]
@@ -178,6 +262,21 @@ pub struct Session {
     pub recent_order: crate::panel::RecentOrder,
     #[serde(default)]
     pub recent_match_mode: crate::panel::RecentMatchMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) saved_result_mask: Option<crate::app::ResultMaskPreset>,
+    #[serde(default)]
+    pub(crate) saved_result_masks: std::collections::BTreeMap<String, crate::app::ResultMaskPreset>,
+    /// Most recent successful archive extraction destinations, first.
+    #[serde(default)]
+    pub recent_archive_outputs: std::collections::VecDeque<PathBuf>,
+    #[serde(default)]
+    pub recent_transfer_destinations: std::collections::VecDeque<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
+    pub recent_disk_usage_roots: std::collections::VecDeque<PathBuf>,
+    #[serde(default)]
+    pub recent_folder_names: Vec<String>,
+    #[serde(default)]
+    pub default_archive_output: Option<PathBuf>,
     #[serde(default)]
     pub search_history: crate::search::QueryHistory,
     #[serde(default)]
@@ -249,6 +348,24 @@ const fn default_true() -> bool {
 }
 
 impl Session {
+    pub(crate) fn result_mask_presets(&self) -> std::collections::BTreeMap<String, crate::app::ResultMaskPreset> {
+        let mut presets: std::collections::BTreeMap<_, _> = self.saved_result_masks.iter()
+            .filter(|(name, preset)| {
+                !name.trim().is_empty()
+                    && name.chars().take(crate::app::RESULT_MASK_PRESET_NAME_LIMIT + 1).count() <= crate::app::RESULT_MASK_PRESET_NAME_LIMIT
+                    && preset.fits_editor()
+            })
+            .take(crate::app::RESULT_MASK_PRESET_LIMIT)
+            .map(|(name, preset)| (name.clone(), preset.clone()))
+            .collect();
+        if presets.len() < crate::app::RESULT_MASK_PRESET_LIMIT
+            && let Some(preset) = self.saved_result_mask.as_ref().filter(|preset| preset.fits_editor())
+        {
+            presets.entry("Saved mask".into()).or_insert_with(|| preset.clone());
+        }
+        presets
+    }
+
     /// Panel paths that still exist as directories. A deleted folder restores
     /// to its nearest surviving ancestor below the filesystem root, else to
     /// `home`. A path that does not answer within [`RESTORE_PROBE_TIMEOUT`] (a
@@ -342,7 +459,16 @@ pub fn load_with(persist: &dyn crate::persistence::Persist) -> LoadedSession {
 }
 
 fn load_at(persist: &dyn crate::persistence::Persist, path: &Path) -> LoadedSession {
-    let loaded = crate::persistence::load_enveloped::<Session>(persist, path, STORE);
+    let mut loaded = crate::persistence::load_enveloped::<Session>(persist, path, STORE);
+    if let Some(session) = loaded.value.as_mut() {
+        sanitize_recent_destinations(&mut session.recent_archive_outputs);
+        sanitize_recent_destinations(&mut session.recent_transfer_destinations);
+        sanitize_recent_destinations(&mut session.recent_disk_usage_roots);
+        sanitize_recent_folder_names(&mut session.recent_folder_names);
+        session
+            .default_archive_output
+            .take_if(|path| !valid_default_archive_output(path));
+    }
     if loaded.value.is_none() && loaded.gate.status().fails_closed() {
         crate::persistence::record_unreadable("Session");
     }
@@ -415,6 +541,13 @@ fn session_for_persistence(session: &Session) -> Session {
     persisted
         .recent_paths
         .retain(|path| path.to_str().is_some());
+    sanitize_recent_destinations(&mut persisted.recent_archive_outputs);
+    sanitize_recent_destinations(&mut persisted.recent_transfer_destinations);
+    sanitize_recent_destinations(&mut persisted.recent_disk_usage_roots);
+    sanitize_recent_folder_names(&mut persisted.recent_folder_names);
+    persisted
+        .default_archive_output
+        .take_if(|path| !valid_default_archive_output(path));
     persisted
         .recent_stats
         .uses
@@ -429,6 +562,46 @@ fn session_for_persistence(session: &Session) -> Session {
     persisted
 }
 
+pub(crate) const RECENT_ARCHIVE_OUTPUT_LIMIT: usize = 12;
+
+pub(crate) fn remember_recent_directory(
+    recent: &mut std::collections::VecDeque<PathBuf>,
+    path: &Path,
+) {
+    if valid_default_archive_output(path) {
+        recent.retain(|previous| previous != path);
+        recent.push_front(path.to_path_buf());
+        recent.truncate(RECENT_ARCHIVE_OUTPUT_LIMIT);
+    }
+}
+
+pub(crate) fn valid_default_archive_output(path: &Path) -> bool {
+    path.is_absolute() && path.to_str().is_some_and(|value| !value.contains('\0'))
+}
+
+pub(crate) const RECENT_FOLDER_NAME_LIMIT: usize = 12;
+
+fn sanitize_recent_folder_names(names: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|name| {
+        name == name.trim()
+            && name.len() <= 1024
+            && crate::pathname::validate_new_name(name, &[]).is_ok()
+            && seen.insert(name.clone())
+    });
+    names.truncate(RECENT_FOLDER_NAME_LIMIT);
+}
+
+fn sanitize_recent_destinations(paths: &mut std::collections::VecDeque<PathBuf>) {
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|path| {
+        seen.len() < RECENT_ARCHIVE_OUTPUT_LIMIT
+            && path.is_absolute()
+            && path.to_str().is_some()
+            && seen.insert(path.clone())
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +609,7 @@ mod tests {
 
     fn sample(left: PathBuf, right: PathBuf) -> Session {
         Session {
+            listing_column_presets: [const { None }; 3],
             left_path: left,
             right_path: right,
             active_left: true,
@@ -454,6 +628,16 @@ mod tests {
             show_size_bars: false,
             show_compare: true,
             show_key_bar: false,
+            double_click_closes_tab: false,
+            open_folder_shortcut_in_foreground: false,
+            hide_single_folder_tab_bar: false,
+            folder_tabs_at_bottom: false,
+            wrap_folder_tabs: false,
+            show_tab_close_buttons: false,
+            keep_pane_focus_on_tab_click: false,
+            new_tabs_at_end: false,
+            show_transfer_destination_tabs: false,
+            select_full_name_on_rename: false,
             left_view: PersistedLeftView::from(
                 crate::panel::ViewConfig::default()
                     .with_sort(SortColumn::Size, SortOrder::Desc)
@@ -473,6 +657,13 @@ mod tests {
             recent_stats: crate::panel::VisitStats::default(),
             recent_order: crate::panel::RecentOrder::Frecency,
             recent_match_mode: crate::panel::RecentMatchMode::Fuzzy,
+            saved_result_mask: None,
+            saved_result_masks: Default::default(),
+            recent_archive_outputs: Default::default(),
+            recent_transfer_destinations: Default::default(),
+            recent_disk_usage_roots: Default::default(),
+            recent_folder_names: Vec::new(),
+            default_archive_output: None,
             search_history: crate::search::QueryHistory::default(),
             rename_presets: crate::rename_presets::Presets::default(),
             durability_profile: crate::operation::DurabilityProfile::default(),
@@ -483,6 +674,77 @@ mod tests {
             tree_expanded: vec![PathBuf::from("/a"), PathBuf::from("/a/b")],
             window_size: Some([1400.0, 900.0]),
         }
+    }
+
+    #[test]
+    fn listing_column_presets_round_trip_and_default_to_empty() {
+        let mut session = sample(PathBuf::from("/left"), PathBuf::from("/right"));
+        let preset = crate::panel::ViewConfig::default()
+            .with_pinned_metadata(Some(SortColumn::Owner))
+            .with_exact_sizes(true);
+        let preset = crate::panel::ListingColumnPreset { name: "Review".into(), view: preset };
+        session.listing_column_presets[1] = Some(preset.clone());
+        let mut document = serde_json::to_value(&session).unwrap();
+        let restored: Session = serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(restored.listing_column_presets, [None, Some(preset), None]);
+
+        document["listing_column_presets"][1].as_object_mut().unwrap().remove("name");
+        let unnamed: Session = serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(unnamed.listing_column_presets[1].as_ref().unwrap().name, "");
+
+        document.as_object_mut().unwrap().remove("listing_column_presets");
+        let legacy: Session = serde_json::from_value(document).unwrap();
+        assert_eq!(legacy.listing_column_presets, [const { None }; 3]);
+    }
+
+    #[test]
+    fn list_display_formats_round_trip_in_both_persisted_panes() {
+        let config = crate::panel::ViewConfig::default().with_absolute_dates(true).with_exact_sizes(true)
+            .with_pinned_metadata(Some(SortColumn::Permissions))
+            .with_pinned_size(Some(SortColumn::Allocated))
+            .with_hidden_name_extensions(true)
+            .with_names_only(true);
+        let left = serde_json::to_string(&PersistedLeftView::from(config)).unwrap();
+        let right = serde_json::to_string(&PersistedRightView::from(config)).unwrap();
+        assert!(serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().absolute_dates());
+        assert!(serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().absolute_dates());
+
+        assert!(serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().exact_sizes());
+        assert!(serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().exact_sizes());
+        assert_eq!(
+            serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().metadata_column(),
+            SortColumn::Permissions,
+        );
+        assert_eq!(
+            serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().metadata_column(),
+            SortColumn::Permissions,
+        );
+        assert_eq!(
+            serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().size_column(),
+            SortColumn::Allocated,
+        );
+        assert_eq!(
+            serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().size_column(),
+            SortColumn::Allocated,
+        );
+        assert!(serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().hide_name_extensions());
+        assert!(serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().hide_name_extensions());
+        assert!(serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().names_only());
+        assert!(serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().names_only());
+        let mut old: serde_json::Value = serde_json::from_str(&left).unwrap();
+        old.as_object_mut().unwrap().remove("left_absolute_dates");
+        old.as_object_mut().unwrap().remove("left_exact_sizes");
+        old.as_object_mut().unwrap().remove("left_hide_name_extensions");
+        old.as_object_mut().unwrap().remove("left_names_only");
+        old.as_object_mut().unwrap().remove("left_pinned_metadata");
+        old.as_object_mut().unwrap().remove("left_pinned_size");
+        let restored = serde_json::from_value::<PersistedLeftView>(old).unwrap().view_config();
+        assert!(!restored.absolute_dates());
+        assert!(!restored.exact_sizes());
+        assert!(!restored.hide_name_extensions());
+        assert!(!restored.names_only());
+        assert_eq!(restored.metadata_column(), SortColumn::Modified);
+        assert_eq!(restored.size_column(), SortColumn::Size);
     }
 
     #[test]
@@ -661,6 +923,70 @@ mod tests {
         assert_eq!(persisted[0], PathBuf::from("/deep"));
         assert_eq!(persisted[1], PathBuf::from("/deep/a"));
         assert_eq!(persisted, persisted_tree_expanded(&expanded));
+    }
+
+    #[test]
+    fn default_archive_output_round_trips_and_can_be_cleared() {
+        let temp = TempDir::new();
+        let path = temp.path().join("session.json");
+        let persist = crate::persistence::FsPersist::default();
+        let mut gate = crate::persistence::StoreGate::missing();
+        let mut session = sample(temp.path().into(), temp.path().into());
+        let output = temp.path().join("archive output");
+        for (chosen, expected) in [
+            (Some(output.clone()), Some(output.clone())),
+            (None, None),
+            (Some(PathBuf::from("relative")), None),
+        ] {
+            session.default_archive_output = chosen;
+            save_at(&persist, &path, &session, &mut gate).unwrap();
+            let loaded = load_at(&persist, &path).value.unwrap();
+            assert_eq!(loaded.default_archive_output, expected);
+        }
+    }
+
+    #[test]
+    fn recent_archive_outputs_survive_session_reopen_in_recency_order() {
+        let temp = TempDir::new();
+        let path = temp.path().join("session.json");
+        let persist = crate::persistence::FsPersist::default();
+        let mut gate = crate::persistence::StoreGate::missing();
+        let mut session = sample(temp.path().into(), temp.path().into());
+        let expected: std::collections::VecDeque<_> = (0..RECENT_ARCHIVE_OUTPUT_LIMIT)
+            .map(|index| temp.path().join(format!("output {index}")))
+            .collect();
+        session
+            .recent_archive_outputs
+            .extend([PathBuf::from("relative"), expected[0].clone()]);
+        session
+            .recent_archive_outputs
+            .extend(expected.iter().cloned());
+        session
+            .recent_archive_outputs
+            .push_back(temp.path().join("too old"));
+
+        for folder in expected.iter().rev().chain([&expected[0]]) {
+            remember_recent_directory(&mut session.recent_transfer_destinations, folder);
+        }
+        remember_recent_directory(
+            &mut session.recent_transfer_destinations,
+            Path::new("relative"),
+        );
+        session.recent_disk_usage_roots.extend(
+            [PathBuf::from("relative"), expected[0].clone()].into_iter()
+                .chain(expected.iter().cloned()),
+        );
+
+        session.recent_folder_names = ["Проект", "Проект", "../invalid", "Drafts"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        save_at(&persist, &path, &session, &mut gate).unwrap();
+        let loaded = load_at(&persist, &path).value.unwrap();
+        assert_eq!(loaded.recent_archive_outputs, expected);
+        assert_eq!(loaded.recent_transfer_destinations, expected);
+        assert_eq!(loaded.recent_disk_usage_roots, expected);
+        assert_eq!(loaded.recent_folder_names, ["Проект", "Drafts"]);
     }
 
     #[test]
@@ -1129,13 +1455,14 @@ mod tests {
     }
 
     #[test]
-    fn recent_order_roundtrips_both_modes_with_paths_and_ranks() {
+    fn recent_order_roundtrips_all_modes_with_paths_and_ranks() {
         let mut session = sample(PathBuf::from("/a"), PathBuf::from("/b"));
         session.recent_paths = vec![PathBuf::from("/project")];
         session.recent_stats.record(&session.recent_paths[0]);
         for order in [
             crate::panel::RecentOrder::Frecency,
             crate::panel::RecentOrder::Chronological,
+            crate::panel::RecentOrder::Frequency,
         ] {
             session.recent_order = order;
             let restored: Session =
@@ -1144,6 +1471,33 @@ mod tests {
             assert_eq!(restored.recent_paths, session.recent_paths);
             assert_eq!(restored.recent_stats, session.recent_stats);
         }
+    }
+
+    #[test]
+    fn saved_result_mask_round_trips_and_defaults_for_older_sessions() {
+        let session = sample("/left".into(), "/right".into());
+        let mut value = serde_json::to_value(session).unwrap();
+        value.as_object_mut().unwrap().remove("saved_result_mask");
+        assert!(serde_json::from_value::<Session>(value.clone()).unwrap().saved_result_mask.is_none());
+        let preset = serde_json::json!({
+            "included": "*.pdf",
+            "excluded": "draft-*",
+            "case_sensitive": true,
+            "target": "Files",
+            "field": "RelativePath",
+            "mode": "Glob"
+        });
+        value["saved_result_mask"] = preset.clone();
+        let restored: Session = serde_json::from_value(value).unwrap();
+        assert!(restored.saved_result_mask.as_ref().unwrap().fits_editor());
+        assert_eq!(restored.result_mask_presets().get("Saved mask"), restored.saved_result_mask.as_ref());
+        assert_eq!(serde_json::to_value(restored).unwrap()["saved_result_mask"], preset);
+
+        let mut named = serde_json::to_value(sample("/left".into(), "/right".into())).unwrap();
+        named["saved_result_masks"] = serde_json::json!({"Reports": preset, "Invoices": preset});
+        let restored: Session = serde_json::from_value(named).unwrap();
+        let names: Vec<_> = restored.result_mask_presets().into_keys().collect();
+        assert_eq!(names, ["Invoices", "Reports"]);
     }
 
     #[test]
@@ -1175,6 +1529,9 @@ mod tests {
         obj.remove("recent_stats");
         obj.remove("recent_order");
         obj.remove("recent_match_mode");
+        obj.remove("recent_archive_outputs");
+        obj.remove("recent_folder_names");
+        obj.remove("default_archive_output");
         obj.remove("search_history");
         obj.remove("version_retention");
         obj.remove("name_policy");
@@ -1183,6 +1540,9 @@ mod tests {
         let back: Session = serde_json::from_value(val).unwrap();
         assert!(back.tree_expanded.is_empty());
         assert!(back.recent_paths.is_empty());
+        assert!(back.recent_archive_outputs.is_empty());
+        assert!(back.recent_folder_names.is_empty());
+        assert!(back.default_archive_output.is_none());
         assert_eq!(back.recent_stats, crate::panel::VisitStats::default());
         assert_eq!(back.recent_order, crate::panel::RecentOrder::Frecency);
         assert_eq!(back.recent_match_mode, crate::panel::RecentMatchMode::Fuzzy);
@@ -1203,10 +1563,31 @@ mod tests {
 
     #[test]
     fn round_trips_through_json() {
-        let s = sample(PathBuf::from("/a"), PathBuf::from("/b"));
+        let mut s = sample(PathBuf::from("/a"), PathBuf::from("/b"));
+        s.hide_single_folder_tab_bar = true;
+        s.folder_tabs_at_bottom = true;
+        s.wrap_folder_tabs = true;
+        s.show_tab_close_buttons = true;
+        s.keep_pane_focus_on_tab_click = true;
+        s.new_tabs_at_end = true;
+        s.show_transfer_destination_tabs = true;
+        s.select_full_name_on_rename = true;
         let json = serde_json::to_string(&s).unwrap();
         let back: Session = serde_json::from_str(&json).unwrap();
         assert_eq!(s, back);
+    }
+
+    #[test]
+    fn folder_tab_shortcut_preference_round_trips_and_defaults_to_background() {
+        let mut session = sample(PathBuf::from("/a"), PathBuf::from("/b"));
+        session.open_folder_shortcut_in_foreground = true;
+        let mut encoded = serde_json::to_value(session).unwrap();
+        let restored: Session = serde_json::from_value(encoded.clone()).unwrap();
+        assert!(restored.open_folder_shortcut_in_foreground);
+
+        encoded.as_object_mut().unwrap().remove("open_folder_shortcut_in_foreground");
+        let restored: Session = serde_json::from_value(encoded).unwrap();
+        assert!(!restored.open_folder_shortcut_in_foreground);
     }
 
     #[cfg(unix)]
@@ -1220,6 +1601,7 @@ mod tests {
         let kept = PathBuf::from("/kept");
         let mut session = sample(raw.clone(), kept.clone());
         session.recent_paths = vec![raw.clone(), kept.clone()];
+        session.recent_archive_outputs = [raw.clone(), kept.clone()].into();
         session.recent_stats.record(&raw);
         session.recent_stats.record(&kept);
         session
@@ -1229,6 +1611,7 @@ mod tests {
                 expression: "name".to_string(),
                 mode: crate::query::MatchMode::Exact,
                 root: raw.clone(),
+                result_limit: None,
                 result_count: 0,
                 scanned: 0,
                 duration_ms: 0,
@@ -1242,6 +1625,7 @@ mod tests {
         assert_eq!(persisted.left_path, PathBuf::from("/serializable-parent"));
         assert_eq!(persisted.right_path, kept);
         assert_eq!(persisted.recent_paths, vec![PathBuf::from("/kept")]);
+        assert_eq!(persisted.recent_archive_outputs, [kept.clone()]);
         assert_eq!(persisted.recent_stats.uses.len(), 1);
         assert!(persisted.search_history.entries.is_empty());
         assert_eq!(persisted.tree_expanded, vec![PathBuf::from("/kept")]);

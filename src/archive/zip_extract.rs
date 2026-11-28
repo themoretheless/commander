@@ -33,6 +33,8 @@ pub(super) fn extract_zip_members(
     member_indexes: &[usize],
     cancelled: &AtomicBool,
     password: Option<&[u8]>,
+    options: ExtractOptions,
+    progress: Option<&ExtractProgressState>,
 ) -> Result<ExtractReport, String> {
     let file = fs::File::open(archive_path)
         .map_err(|error| format!("Could not open archive {}: {error}", archive_path.display()))?;
@@ -49,7 +51,7 @@ pub(super) fn extract_zip_members(
     let mut archive = zip::ZipArchive::new(input)
         .map_err(|error| format!("Could not read archive {}: {error}", archive_path.display()))?;
     let mut report = ExtractReport::default();
-    for &index in member_indexes {
+    for (processed, &index) in member_indexes.iter().enumerate() {
         if cancelled.load(Ordering::Acquire) {
             report.errors.push("Extraction cancelled".to_string());
             break;
@@ -61,6 +63,14 @@ pub(super) fn extract_zip_members(
             .name_for_index(index)
             .and_then(Result::ok)
             .map_or_else(|| format!("#{index}"), |name| name.into_owned());
+        if let Some(progress) = progress {
+            let mut snapshot = progress
+                .zip
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            snapshot.processed = processed;
+            snapshot.current = Some(label.clone());
+        }
         let mut entry = match crate::zip_reader::open_with_password(&mut archive, index, password) {
             Ok(entry) => entry,
             Err(error) => {
@@ -74,7 +84,6 @@ pub(super) fn extract_zip_members(
             report.errors.push(format!("Skipped unsafe member {label}"));
             continue;
         };
-        let out_path = dest_dir.join(&enclosed);
         if entry.is_dir() {
             // Even an empty encrypted directory has an authentication tag.
             // Verify it before creating the directory; the password verifier
@@ -87,6 +96,11 @@ pub(super) fn extract_zip_members(
                     .push(format!("Could not verify directory {label}: {error}"));
                 continue;
             }
+            if options.flatten {
+                report.skipped_dirs += 1;
+                continue;
+            }
+            let out_path = dest_dir.join(&enclosed);
             if let Err(error) = fs::create_dir_all(&out_path) {
                 report
                     .errors
@@ -96,6 +110,29 @@ pub(super) fn extract_zip_members(
             }
             continue;
         }
+        let is_symlink = entry
+            .unix_mode()
+            .is_some_and(|mode| mode & 0o170_000 == 0o120_000);
+        let out_path = if options.flatten {
+            if is_symlink {
+                report.skipped_links += 1;
+                continue;
+            }
+            let Some(name) = enclosed.file_name().filter(|name| {
+                matches!(
+                    Path::new(name).components().next(),
+                    Some(std::path::Component::Normal(_))
+                ) && (!cfg!(windows) || !name.as_encoded_bytes().contains(&b':'))
+            }) else {
+                report
+                    .errors
+                    .push(format!("Skipped unsafe filename for {label}"));
+                continue;
+            };
+            dest_dir.join(name)
+        } else {
+            dest_dir.join(&enclosed)
+        };
         if let Some(parent) = out_path.parent()
             && let Err(error) = fs::create_dir_all(parent)
         {
@@ -104,54 +141,102 @@ pub(super) fn extract_zip_members(
                 .push(format!("Could not create {}: {error}", parent.display()));
             continue;
         }
-        if entry
-            .unix_mode()
-            .is_some_and(|mode| mode & 0o170_000 == 0o120_000)
-        {
+        if is_symlink {
             extract_zip_symlink(&mut entry, &enclosed, &out_path, &mut report);
             continue;
         }
-        // `create_new` never clobbers and never writes through a symlink
-        // (even a dangling one) already at the destination, and it closes
-        // the race an `exists()` pre-check would leave open.
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&out_path)
-        {
-            // Windows reports an existing directory as access denied, so any
-            // entry already present there also counts as skipped.
-            Err(error)
-                if error.kind() == std::io::ErrorKind::AlreadyExists
-                    || fs::symlink_metadata(&out_path).is_ok() =>
-            {
-                report.skipped_existing += 1;
+        match create_zip_output(&out_path, options.rename_existing) {
+            Ok(None) => report.skipped_existing += 1,
+            Ok(Some((created_path, mut out))) => {
+                match copy_until_cancelled(
+                    &mut entry,
+                    &mut out,
+                    cancelled,
+                    progress.map(|progress| &progress.zip_bytes_written),
+                ) {
+                    Ok(true) => {
+                        apply_zip_metadata(&out, &entry);
+                        report.extracted += 1;
+                        report.renamed += usize::from(created_path != out_path);
+                    }
+                    Ok(false) => {
+                        // Cancelled mid-member: never leave a truncated file.
+                        drop(out);
+                        let _ = fs::remove_file(&created_path);
+                        report.errors.push("Extraction cancelled".to_string());
+                        break;
+                    }
+                    Err(error) => {
+                        drop(out);
+                        let _ = fs::remove_file(&created_path);
+                        report.errors.push(format!(
+                            "Could not write {}: {error}",
+                            created_path.display()
+                        ));
+                    }
+                }
             }
-            Ok(mut out) => match copy_until_cancelled(&mut entry, &mut out, cancelled) {
-                Ok(true) => {
-                    apply_zip_metadata(&out, &entry);
-                    report.extracted += 1;
-                }
-                Ok(false) => {
-                    // Cancelled mid-member: never leave a truncated file.
-                    drop(out);
-                    let _ = fs::remove_file(&out_path);
-                    report.errors.push("Extraction cancelled".to_string());
-                    break;
-                }
-                Err(error) => {
-                    let _ = fs::remove_file(&out_path);
-                    report
-                        .errors
-                        .push(format!("Could not write {}: {error}", out_path.display()));
-                }
-            },
             Err(error) => report
                 .errors
                 .push(format!("Could not create {}: {error}", out_path.display())),
         }
     }
+    if !cancelled.load(Ordering::Acquire)
+        && let Some(progress) = progress
+    {
+        let mut snapshot = progress
+            .zip
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        snapshot.processed = member_indexes.len();
+        snapshot.current = None;
+    }
     Ok(report)
+}
+
+fn create_zip_output(
+    path: &Path,
+    rename_existing: bool,
+) -> std::io::Result<Option<(std::path::PathBuf, fs::File)>> {
+    use std::io::{Error, ErrorKind};
+
+    for number in 0..=9_999 {
+        let candidate = if number == 0 {
+            path.to_path_buf()
+        } else {
+            let mut name = path
+                .file_stem()
+                .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Missing output filename"))?
+                .to_os_string();
+            name.push(format!(" ({number})"));
+            if let Some(extension) = path.extension() {
+                name.push(".");
+                name.push(extension);
+            }
+            path.with_file_name(name)
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok(Some((candidate, file))),
+            // Some platforms report an existing directory as access denied.
+            Err(error)
+                if error.kind() == ErrorKind::AlreadyExists
+                    || fs::symlink_metadata(&candidate).is_ok() =>
+            {
+                if !rename_existing {
+                    return Ok(None);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::new(
+        ErrorKind::AlreadyExists,
+        "No free numbered output filename",
+    ))
 }
 
 fn symlink_target_stays_inside(member: &Path, target: &Path) -> bool {
@@ -236,6 +321,7 @@ pub(super) fn copy_until_cancelled(
     reader: &mut impl Read,
     writer: &mut impl std::io::Write,
     cancelled: &AtomicBool,
+    bytes_written: Option<&AtomicU64>,
 ) -> std::io::Result<bool> {
     let mut buf = vec![0u8; 256 * 1024];
     loop {
@@ -249,6 +335,9 @@ pub(super) fn copy_until_cancelled(
             Err(error) => return Err(error),
         };
         writer.write_all(&buf[..read])?;
+        if let Some(bytes_written) = bytes_written {
+            bytes_written.fetch_add(read as u64, Ordering::Relaxed);
+        }
     }
 }
 

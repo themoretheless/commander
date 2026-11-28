@@ -13,10 +13,45 @@ use std::{
 };
 const MAX_DECODED: u64 = 128 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberCheckScope {
+    Selected,
+    Visible,
+    Branch,
+    Entry,
+    SearchMatches,
+    CrcCandidates,
+}
+
+impl MemberCheckScope {
+    pub fn export_name(self) -> &'static str {
+        match self {
+            Self::Selected => "selected_members",
+            Self::Visible => "visible_members",
+            Self::Branch => "branch_members",
+            Self::Entry => "single_member",
+            Self::SearchMatches => "search_matches",
+            Self::CrcCandidates => "crc_candidates",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Selected => "Selected ZIP members",
+            Self::Visible => "Visible ZIP members",
+            Self::Branch => "ZIP branch members",
+            Self::Entry => "Single ZIP entry",
+            Self::SearchMatches => "ZIP search matches",
+            Self::CrcCandidates => "ZIP CRC-32 and size candidates",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Report {
     pub kind: ArchiveKind,
     pub members: usize,
+    pub member_scope: Option<MemberCheckScope>,
     pub decoded: u64,
     pub strict_headers: bool,
     pub content_groups: Option<Vec<ContentGroup>>,
@@ -75,7 +110,8 @@ impl ContentGroupTotals {
     }
 }
 #[derive(Clone, Copy)]
-struct ScanOptions {
+struct ScanOptions<'a> {
+    selection: Option<(MemberCheckScope, &'a [ContentMember])>,
     limit: u64,
     max_members: usize,
     strict_headers: bool,
@@ -96,8 +132,17 @@ impl Report {
             })
             .unwrap_or_default();
         format!(
-            "Last {} check completed · {} members · {} decoded bytes · {}{}{}",
+            "Last {}{} check completed · {} members · {} decoded bytes · {}{}{}",
             self.kind.label(),
+            match self.member_scope {
+                Some(MemberCheckScope::Selected) => " selection",
+                Some(MemberCheckScope::Visible) => " visible-members",
+                Some(MemberCheckScope::Branch) => " branch",
+                Some(MemberCheckScope::Entry) => " entry",
+                Some(MemberCheckScope::SearchMatches) => " search-matches",
+                Some(MemberCheckScope::CrcCandidates) => " CRC candidates",
+                None => "",
+            },
             self.members,
             self.decoded,
             if self.kind == ArchiveKind::Zip {
@@ -296,6 +341,7 @@ fn check_options(
         progress,
         password,
         ScanOptions {
+            selection: None,
             limit,
             max_members,
             strict_headers,
@@ -309,21 +355,27 @@ fn scan(
     cancelled: &dyn Fn() -> bool,
     progress: &AtomicU64,
     password: Option<&[u8]>,
-    options: ScanOptions,
+    options: ScanOptions<'_>,
 ) -> Result<Report, String> {
     let ScanOptions {
+        selection,
         limit,
         max_members,
         strict_headers,
         content_groups,
         metadata_limit,
     } = options;
+    let member_scope = selection.map(|(scope, _)| scope);
+    let selection = selection.map(|(_, rows)| rows);
     // zip-rs coalesces duplicate names: strict identity validation is required
     // before claiming a complete content scan.
     let strict_headers = strict_headers || content_groups;
     cancel(cancelled)?;
     progress.store(0, Ordering::Relaxed);
     let kind = crate::archive::kind_of(path).ok_or("Unsupported archive format.")?;
+    if selection.is_some_and(|rows| rows.is_empty() || kind != ArchiveKind::Zip) {
+        return Err("Choose one or more ZIP members to test.".into());
+    }
     let mut hashes = std::collections::BTreeMap::<(u64, [u8; 32]), Vec<ContentMember>>::new();
     let mut metadata_bytes = 0usize;
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -360,8 +412,23 @@ fn scan(
             zip.validate_header_consistency()
                 .map_err(|e| format!("Strict ZIP header check: {e}"))?;
         }
-        for index in 0..zip.len() {
+        let total = selection.map_or(zip.len(), <[ContentMember]>::len);
+        for offset in 0..total {
             cancel(cancelled)?;
+            let index = if let Some(rows) = selection {
+                let requested = &rows[offset];
+                let raw = zip
+                    .by_index_raw(requested.index)
+                    .map_err(|_| "Archive selection changed; reopen the archive and retry.")?;
+                if raw.enclosed_name().as_deref() != Some(requested.path.as_path())
+                    || raw.size() != requested.size
+                {
+                    return Err("Archive selection changed; reopen the archive and retry.".into());
+                }
+                requested.index
+            } else {
+                offset
+            };
             let candidate = if content_groups {
                 let raw = zip
                     .by_index_raw(index)
@@ -514,6 +581,7 @@ fn scan(
     Ok(Report {
         kind,
         members,
+        member_scope,
         decoded: progress.load(Ordering::Relaxed),
         strict_headers: strict_headers && kind == ArchiveKind::Zip,
         content_groups: content_groups.then(|| {
@@ -552,7 +620,7 @@ pub fn start(
     strict_headers: bool,
     notify: crate::archive::Notify,
 ) -> Run {
-    start_mode(path, password, strict_headers, false, notify)
+    start_mode(path, password, strict_headers, false, None, notify)
 }
 pub fn start_content_groups(
     path: std::path::PathBuf,
@@ -560,13 +628,31 @@ pub fn start_content_groups(
     strict_headers: bool,
     notify: crate::archive::Notify,
 ) -> Run {
-    start_mode(path, password, strict_headers, true, notify)
+    start_mode(path, password, strict_headers, true, None, notify)
+}
+pub fn start_member_check(
+    path: std::path::PathBuf,
+    password: Option<zeroize::Zeroizing<String>>,
+    strict_headers: bool,
+    scope: MemberCheckScope,
+    selection: Vec<ContentMember>,
+    notify: crate::archive::Notify,
+) -> Run {
+    start_mode(
+        path,
+        password,
+        strict_headers,
+        scope == MemberCheckScope::CrcCandidates,
+        Some((scope, selection)),
+        notify,
+    )
 }
 fn start_mode(
     path: std::path::PathBuf,
     password: Option<zeroize::Zeroizing<String>>,
     strict_headers: bool,
     content_groups: bool,
+    selection: Option<(MemberCheckScope, Vec<ContentMember>)>,
     notify: crate::archive::Notify,
 ) -> Run {
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -576,17 +662,20 @@ fn start_mode(
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let cancelled = || flag.load(Ordering::Acquire);
-        let result = if content_groups {
+        let result = if content_groups || selection.is_some() {
             scan(
                 &path,
                 &cancelled,
                 &worker_progress,
                 password.as_ref().map(|p| p.as_bytes()),
                 ScanOptions {
+                    selection: selection
+                        .as_ref()
+                        .map(|(scope, rows)| (*scope, rows.as_slice())),
                     limit: MAX_DECODED,
                     max_members: MAX_MEMBERS_PER_RUN,
                     strict_headers,
-                    content_groups: true,
+                    content_groups,
                     metadata_limit: 8 * 1024 * 1024,
                 },
             )
@@ -623,14 +712,65 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
     use std::io::Write;
-    fn group_options() -> ScanOptions {
+    fn group_options() -> ScanOptions<'static> {
         ScanOptions {
+            selection: None,
             limit: MAX_DECODED,
             max_members: MAX_MEMBERS_PER_RUN,
             strict_headers: false,
             content_groups: true,
             metadata_limit: 8 * 1024 * 1024,
         }
+    }
+
+    #[test]
+    fn selected_zip_check_reads_only_captured_entries_and_refuses_changed_identity() {
+        let temp = TempDir::new();
+        let path = temp.path().join("selected.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        for (name, data) in [("first", &b"other"[..]), ("second", &b"ok"[..])] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+        let mut selected = [ContentMember {
+            index: 1,
+            path: "second".into(),
+            size: 2,
+        }];
+        let progress = AtomicU64::new(0);
+        let run = |scope, selection: &[ContentMember]| {
+            scan(
+                &path,
+                &|| false,
+                &progress,
+                None,
+                ScanOptions {
+                    selection: Some((scope, selection)),
+                    content_groups: false,
+                    limit: 2,
+                    ..group_options()
+                },
+            )
+        };
+        for scope in [
+            MemberCheckScope::Selected,
+            MemberCheckScope::Visible,
+            MemberCheckScope::Branch,
+            MemberCheckScope::Entry,
+            MemberCheckScope::SearchMatches,
+        ] {
+            let report = run(scope, &selected).unwrap();
+            assert_eq!(report.member_scope, Some(scope));
+            assert_eq!((report.members, report.decoded), (1, 2));
+        }
+        selected[0].path = "wrong".into();
+        assert!(
+            run(MemberCheckScope::Branch, &selected)
+                .unwrap_err()
+                .contains("selection changed")
+        );
     }
     #[test]
     fn content_groups_hash_real_bytes_not_crc_collisions_and_keep_entry_ids() {
@@ -682,6 +822,45 @@ mod tests {
                 .members
                 .iter()
                 .map(|m| m.index)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        let candidates = [
+            (0, "same-a", 3),
+            (1, "same-b", 3),
+            (4, "collision-a", 8),
+            (5, "collision-b", 8),
+        ]
+        .into_iter()
+        .map(|(index, path, size)| ContentMember {
+            index,
+            path: path.into(),
+            size,
+        })
+        .collect();
+        let run = start_member_check(
+            path.clone(),
+            None,
+            false,
+            MemberCheckScope::CrcCandidates,
+            candidates,
+            Arc::new(|| {}),
+        );
+        let scoped = run
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(scoped.member_scope, Some(MemberCheckScope::CrcCandidates));
+        assert!(scoped.strict_headers);
+        assert_eq!((scoped.members, scoped.decoded), (4, 22));
+        let scoped_groups = scoped.content_groups.unwrap();
+        assert_eq!(scoped_groups.len(), 1);
+        assert_eq!(
+            scoped_groups[0]
+                .members
+                .iter()
+                .map(|member| member.index)
                 .collect::<Vec<_>>(),
             [0, 1]
         );

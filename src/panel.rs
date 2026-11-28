@@ -24,7 +24,7 @@ pub struct SelectionMaskOptions {
 }
 
 /// Restrict group selection without changing the panel's visible-row filter.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SelectionTarget {
     #[default]
     Both,
@@ -39,7 +39,7 @@ impl SelectionTarget {
             Self::Folders => "Folders",
         }
     }
-    const fn accepts(self, is_dir: bool) -> bool {
+    pub(crate) const fn accepts(self, is_dir: bool) -> bool {
         match self {
             Self::Both => true,
             Self::Files => !is_dir,
@@ -70,6 +70,8 @@ pub use dir_size_cache::reset_walk_log;
 use dir_size_cache::*;
 pub use dir_size_cache::{flush_cache, invalidate_size_cache};
 pub use drag::DragState;
+#[cfg(unix)]
+pub use facet::PermissionFacet;
 pub use facet::{FacetSet, KindFacet, facet_matches, filter_is_active};
 pub use link_info::{LinkInfo, LinkTargetState};
 use listing::ListingState;
@@ -86,7 +88,7 @@ pub use size_index::SizeSnapshot;
 use size_index::{SizeIndex, SizeScanInput};
 use sort::sort_entries;
 use sort::sort_entries_with_sizes;
-pub use view::{BrowserMode, ViewConfig};
+pub use view::{BrowserMode, ListingColumnPreset, ViewConfig};
 use view::{ViewSettings, ViewState};
 #[allow(unused_imports)]
 pub use visit::{
@@ -336,9 +338,13 @@ impl FileEntry {
             .file_type()
             .is_symlink()
             .then(|| fs::metadata(&path));
-        let link_info = followed
-            .as_ref()
-            .map(|result| Arc::new(LinkInfo::observe(&path, result)));
+        let link_info = followed.as_ref().map(|result| {
+            Arc::new(LinkInfo::observe(
+                &path,
+                result,
+                crate::query::unix_mode(&lexical.permissions()),
+            ))
+        });
         let dangling = followed.as_ref().is_some_and(Result::is_err);
         let identity = crate::path_identity::PathIdentity::from_metadata(path.clone(), &lexical);
         let mut entry = Self::from_meta(
@@ -370,6 +376,14 @@ impl FileEntry {
         self.changed = metadata.and_then(metadata_change_time);
         self.changed_str = listing_date(self.changed);
     }
+    pub(crate) fn name_byte_len(&self) -> usize {
+        self.path.file_name().map_or(self.name.len(), std::ffi::OsStr::len)
+    }
+
+    pub(crate) fn name_without_extension(&self) -> &str {
+        sort::stem_key(&self.name, self.is_dir)
+    }
+
     pub fn listing_time(&self, column: SortColumn) -> (Option<SystemTime>, &str) {
         match column {
             SortColumn::Accessed => (self.accessed, &self.accessed_str),
@@ -421,6 +435,13 @@ impl FileEntry {
             None
         } else {
             self.allocated_size
+        }
+    }
+
+    pub(crate) fn lexical_unix_mode(&self) -> Option<u32> {
+        match &self.symlink {
+            Some(link) => link.lexical_mode,
+            None => self.permissions.as_ref().and_then(crate::query::unix_mode),
         }
     }
 
@@ -792,6 +813,19 @@ pub enum SortColumn {
     Modified,
     Extension,
     Kind,
+    Permissions,
+    NameLength,
+    Random,
+    Owner,
+    Group,
+}
+
+impl SortColumn {
+    pub(crate) const fn is_listing_metadata(self) -> bool {
+        matches!(self, Self::Modified | Self::Created | Self::Accessed | Self::Changed
+            | Self::Extension | Self::NameLength | Self::Kind | Self::Permissions | Self::Owner | Self::Group
+            | Self::HardLinks | Self::Inode)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -825,6 +859,7 @@ pub struct StaleCursor {
 
 pub struct PanelState {
     pub current_path: PathBuf,
+    pub(crate) return_point: PathBuf,
     pub(crate) tab_title: Option<String>,
     pub(crate) tab_close_protected: bool,
     pub(crate) tab_full_path_label: bool,
@@ -834,6 +869,7 @@ pub struct PanelState {
     saved_selection: Option<(PathBuf, HashSet<PathBuf>)>,
     pub(crate) tab_selection: crate::selection_snapshot::Snapshot,
     pub preview: Option<PreviewContent>,
+    pub(crate) preview_pinned: bool,
     /// Per-pane directory history (back/forward); a vim-style jump trail that
     /// truncates its forward tail on a new navigation.
     pub history: crate::jumplist::JumpList,
@@ -845,7 +881,7 @@ pub struct PanelState {
     pub(crate) miller: miller::MillerState,
     miller_context_only: bool,
     miller_widths: miller::Widths,
-    initial_focus_child: Option<(PathBuf, String)>,
+    initial_focus_child: Option<(PathBuf, PendingFocus)>,
     pending_view_config: Option<ViewConfig>,
     view_apply_outcome: Option<ViewApplyOutcome>,
     workload: Option<crate::workload::WorkloadHandle>,
@@ -880,6 +916,7 @@ impl PanelState {
     pub(crate) fn new_with_view(path: PathBuf, config: ViewConfig) -> Self {
         Self {
             current_path: path.clone(),
+            return_point: path.clone(),
             tab_title: None,
             tab_close_protected: false,
             tab_full_path_label: false,
@@ -889,6 +926,7 @@ impl PanelState {
             saved_selection: None,
             tab_selection: Default::default(),
             preview: None,
+            preview_pinned: false,
             history: {
                 let mut h = crate::jumplist::JumpList::new();
                 h.push(path.clone());
@@ -1293,7 +1331,14 @@ impl PanelState {
         self.preserving_focus_while_filtering(|panel| panel.view.set_search_query(query));
     }
 
-    pub const fn facets(&self) -> FacetSet {
+    pub(crate) fn set_filter(&mut self, query: String, facets: FacetSet) {
+        self.preserving_focus_while_filtering(|panel| {
+            panel.view.set_search_query(query);
+            *panel.view.facets_mut() = facets;
+        });
+    }
+
+    pub fn facets(&self) -> FacetSet {
         self.view.facets()
     }
 
@@ -1325,6 +1370,29 @@ impl PanelState {
             .view
             .config()
             .with_show_hidden(!self.view.show_hidden());
+        self.apply_listing_view_config(candidate)
+    }
+
+    pub(crate) fn reset_view_settings(&mut self) -> ViewApplyOutcome {
+        let defaults = ViewConfig::default();
+        if self.show_hidden() != defaults.show_hidden() || self.pending_view_config.is_some() {
+            return self.apply_listing_view_config(defaults);
+        }
+        if self.view.config() != defaults {
+            self.commit_view_config(defaults);
+            self.sort_entries();
+        }
+        ViewApplyOutcome::Applied
+    }
+
+    fn commit_view_config(&mut self, candidate: ViewConfig) {
+        if self.browser_mode() != candidate.mode() {
+            self.set_browser_mode(candidate.mode());
+        }
+        self.view.commit_config(candidate);
+    }
+
+    fn apply_listing_view_config(&mut self, candidate: ViewConfig) -> ViewApplyOutcome {
         let path = self.current_path.clone();
         if self.can_async_list() {
             self.sizes.bind(&path);
@@ -1350,7 +1418,7 @@ impl PanelState {
             }
         };
 
-        self.view.commit_config(candidate);
+        self.commit_view_config(candidate);
         self.publish_complete_listing(entries, hidden, candidate);
         self.sizes.bind(&path);
         self.watcher.ensure_binding(&path);
@@ -1428,6 +1496,38 @@ impl PanelState {
         self.sort_entries();
     }
 
+    pub(crate) fn reset_listing_columns(&mut self) {
+        self.view.reset_listing_columns();
+    }
+
+    pub(crate) fn copy_listing_columns_from(&mut self, source: ViewConfig) {
+        self.view.copy_listing_columns_from(source);
+    }
+
+    pub(crate) fn toggle_names_only(&mut self) {
+        self.view.toggle_names_only();
+    }
+
+    pub(crate) fn toggle_name_extensions(&mut self) {
+        self.view.toggle_name_extensions();
+    }
+
+    pub(crate) fn set_pinned_size(&mut self, column: Option<SortColumn>) {
+        self.view.set_pinned_size(column);
+    }
+
+    pub(crate) fn set_pinned_metadata(&mut self, column: Option<SortColumn>) {
+        self.view.set_pinned_metadata(column);
+    }
+
+    pub fn toggle_exact_sizes(&mut self) {
+        self.view.toggle_exact_sizes();
+    }
+
+    pub fn toggle_absolute_dates(&mut self) {
+        self.view.toggle_absolute_dates();
+    }
+
     /// Use original Unicode names rather than folded keys, then re-sort.
     pub fn toggle_case_sensitive_name_sort(&mut self) {
         self.view.toggle_case_sensitive_name_sort();
@@ -1445,6 +1545,7 @@ impl PanelState {
             config: self.view.config(),
             search_query: self.view.search_query().to_string(),
             facets: self.view.facets(),
+            filters_paused: self.view.filters_paused,
             cursor_path: self.focused_path(),
             scroll_anchor: self.scroll_anchor(),
         }
@@ -1469,6 +1570,12 @@ impl PanelState {
                 }
                 PendingFocus::NamedChild(name) => {
                     settings.cursor_path = Some(self.current_path.join(name));
+                }
+                PendingFocus::ExactChild(path) => {
+                    settings.cursor_path = Some(path.clone());
+                }
+                PendingFocus::SelectedChildren(paths) => {
+                    settings.cursor_path = paths.first().cloned();
                 }
             }
         }
@@ -1540,9 +1647,25 @@ impl PanelState {
         }
     }
 
+    pub(crate) const fn filters_paused(&self) -> bool {
+        self.view.filters_paused
+    }
+
+    pub(crate) fn toggle_filter_pause(&mut self) {
+        if filter_is_active(self.search_query(), &self.facets()) {
+            self.preserving_focus_while_filtering(|panel| {
+                panel.view.filters_paused = !panel.view.filters_paused;
+            });
+        }
+    }
+
     fn filtered_snapshot(&self) -> Arc<[usize]> {
-        self.listing
-            .filtered_snapshot(self.view.search_query(), self.view.facets())
+        if self.filters_paused() {
+            self.listing.filtered_snapshot("", FacetSet::default())
+        } else {
+            self.listing
+                .filtered_snapshot(self.view.search_query(), self.view.facets())
+        }
     }
 
     fn focused_path(&self) -> Option<PathBuf> {
@@ -1553,6 +1676,22 @@ impl PanelState {
     fn reveal_cursor(&mut self, cursor: usize) {
         self.set_cursor(cursor);
         self.set_scroll_to_cursor(true);
+    }
+
+    pub(crate) fn step_filter_match(&mut self, forward: bool) {
+        let count = self.filtered_count();
+        if count == 0 {
+            return;
+        }
+        let cursor = self.cursor();
+        let row = if forward {
+            if cursor >= count { 1 } else { cursor + 1 }
+        } else if cursor <= 1 {
+            count
+        } else {
+            cursor - 1
+        };
+        self.reveal_cursor(row);
     }
 
     /// Apply a filter, facet or ordering change, then put the cursor back on
@@ -1655,7 +1794,7 @@ impl PanelState {
     }
 
     /// Selected entries the current filter shows, in display order.
-    fn visible_selected(&self) -> impl Iterator<Item = &FileEntry> {
+    pub(crate) fn visible_selected(&self) -> impl Iterator<Item = &FileEntry> {
         self.filtered_iter()
             .filter(|entry| self.selection.selected().contains(&entry.path))
     }
@@ -1840,6 +1979,11 @@ impl PanelState {
             .folder_overview(self.entries_gen(), self.listing.entries())
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_folder_measurement(&self, path: PathBuf, size: u64, count: usize) {
+        self.sizes.insert_for_test(path, size, count);
+    }
+
     pub fn size_snapshot(&self) -> Arc<SizeSnapshot> {
         self.sizes.snapshot()
     }
@@ -1854,6 +1998,14 @@ impl PanelState {
     /// cross-panel compare map) and rebuild only when the entries change.
     pub const fn entries_gen(&self) -> u64 {
         self.listing.revision().value()
+    }
+
+    pub(crate) fn shuffle_listing(&mut self) {
+        let config = self.view.config()
+            .with_sort(SortColumn::Random, SortOrder::Asc)
+            .with_random_order_seed(rand::random());
+        self.view.commit_config(config);
+        self.sort_entries();
     }
 
     pub fn set_sort(&mut self, col: SortColumn) {

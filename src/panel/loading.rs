@@ -7,9 +7,7 @@ impl PanelState {
         self.change_provenance
             .record(crate::change_provenance::ChangeProvenance::Commander);
         let focus = match &self.initial_focus_child {
-            Some((path, name)) if path == &self.current_path => {
-                PendingFocus::NamedChild(name.clone())
-            }
+            Some((path, focus)) if path == &self.current_path => focus.clone(),
             _ => {
                 self.initial_focus_child = None;
                 PendingFocus::None
@@ -19,7 +17,15 @@ impl PanelState {
     }
 
     pub(crate) fn queue_initial_focus_child(&mut self, name: String) {
-        self.initial_focus_child = Some((self.current_path.clone(), name));
+        self.initial_focus_child =
+            Some((self.current_path.clone(), PendingFocus::NamedChild(name)));
+    }
+
+    pub(crate) fn queue_initial_selection(&mut self, paths: Vec<PathBuf>) {
+        self.initial_focus_child = Some((
+            self.current_path.clone(),
+            PendingFocus::SelectedChildren(paths),
+        ));
     }
 
     pub(super) fn can_async_list(&self) -> bool {
@@ -102,7 +108,7 @@ impl PanelState {
         if let Some(candidate) = self.pending_view_config.take() {
             match ready.read {
                 DirectoryRead::Complete(entries) => {
-                    self.view.commit_config(candidate);
+                    self.commit_view_config(candidate);
                     self.publish_complete_listing(entries, 0, candidate);
                     self.commit_snapshot(ready.ticket, ready.forced_sizes);
                     self.apply_pending_focus(ready.focus);
@@ -110,7 +116,7 @@ impl PanelState {
                     return true;
                 }
                 DirectoryRead::OnlyHidden(hidden) => {
-                    self.view.commit_config(candidate);
+                    self.commit_view_config(candidate);
                     self.publish_complete_listing(Vec::new(), hidden, candidate);
                     self.commit_snapshot(ready.ticket, ready.forced_sizes);
                     self.apply_pending_focus(ready.focus);
@@ -159,7 +165,7 @@ impl PanelState {
         self.refresh_sizes(forced_sizes);
     }
 
-    fn apply_pending_focus(&mut self, focus: PendingFocus) {
+    pub(super) fn apply_pending_focus(&mut self, focus: PendingFocus) {
         match focus {
             PendingFocus::None => {}
             PendingFocus::Remembered {
@@ -189,6 +195,36 @@ impl PanelState {
                 self.initial_focus_child = None;
                 if let Some(idx) = self.named_child_position(&name) {
                     self.reveal_cursor(idx + 1);
+                }
+            }
+            PendingFocus::ExactChild(path) => {
+                if let Some(index) = self.filtered_position(|entry| entry.path == path) {
+                    self.reveal_cursor(index + 1);
+                }
+            }
+            PendingFocus::SelectedChildren(paths) => {
+                self.initial_focus_child = None;
+                let requested: std::collections::HashMap<_, _> = paths
+                    .into_iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(rank, path)| (path, rank))
+                    .collect();
+                let mut cursor = None;
+                let selected: Vec<_> = self
+                    .filtered_iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| {
+                        let rank = *requested.get(&entry.path)?;
+                        if cursor.is_none_or(|(best, _)| rank < best) {
+                            cursor = Some((rank, index));
+                        }
+                        Some(entry.path.clone())
+                    })
+                    .collect();
+                self.replace_selection(selected);
+                if let Some((_, index)) = cursor {
+                    self.reveal_cursor(index + 1);
                 }
             }
         }
@@ -395,9 +431,16 @@ impl PanelState {
                 Err(error) => Err(crate::ports::NativeFailure::from_io(&error)),
             };
             let followed = file_type.is_symlink().then(|| fs::metadata(&path));
-            let link_info = followed
-                .as_ref()
-                .map(|result| Arc::new(LinkInfo::observe(&path, result)));
+            let link_info = followed.as_ref().map(|result| {
+                Arc::new(LinkInfo::observe(
+                    &path,
+                    result,
+                    lexical
+                        .as_ref()
+                        .ok()
+                        .and_then(|metadata| crate::query::unix_mode(&metadata.permissions())),
+                ))
+            });
             let dangling = followed.as_ref().is_some_and(Result::is_err);
             let display_metadata = followed
                 .as_ref()

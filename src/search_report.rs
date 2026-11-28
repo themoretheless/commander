@@ -28,7 +28,7 @@ impl Write for Output {
 }
 #[derive(Serialize)]
 #[serde(tag = "encoding", rename_all = "snake_case")]
-enum EncodedPath<'a> {
+pub(crate) enum EncodedPath<'a> {
     Utf8 {
         text: &'a str,
     },
@@ -41,7 +41,7 @@ enum EncodedPath<'a> {
         units: Vec<u16>,
     },
 }
-fn path(path: &Path, absolute: bool) -> Result<EncodedPath<'_>, String> {
+pub(crate) fn path(path: &Path, absolute: bool) -> Result<EncodedPath<'_>, String> {
     if path.as_os_str().is_empty()
         || path.is_absolute() != absolute
         || (!absolute
@@ -108,6 +108,16 @@ struct ComponentRow<'a> {
     field: &'a str,
     detail: &'a str,
     score: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_number: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    column_number: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    byte_column_number: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_byte_column_number: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_line_number: Option<usize>,
     matched_character_ranges: &'a [(usize, usize)],
 }
 #[derive(Serialize)]
@@ -120,11 +130,17 @@ struct Row<'a> {
     listed_size_bytes: u64,
     allocated_bytes: Option<u64>,
     hard_links: Option<u64>,
+    owner_uid: Option<u64>,
+    owner_gid: Option<u64>,
     modified_utc: Option<String>,
     accessed_utc: Option<String>,
     created_utc: Option<String>,
     changed_utc: Option<String>,
     score: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_match_text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    match_occurrences: Option<&'a crate::search::MatchOccurrences>,
     explanation: Vec<ComponentRow<'a>>,
 }
 struct Rows<'a>(&'a [&'a SearchHit]);
@@ -136,75 +152,87 @@ impl Serialize for Rows<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for (index, hit) in self.0.iter().enumerate() {
-            let location = match &hit.location {
-                SearchLocation::Native(p) => {
-                    if p != &hit.entry.path {
-                        return Err(S::Error::custom(
-                            "Native result path disagrees with its location",
-                        ));
-                    }
-                    Location::Native {
-                        path: path(p, true).map_err(S::Error::custom)?,
-                    }
-                }
-                SearchLocation::ArchiveMember {
-                    archive,
-                    member,
-                    index,
-                } => Location::ArchiveMember {
-                    archive: path(archive, true).map_err(S::Error::custom)?,
-                    member: path(member, false).map_err(S::Error::custom)?,
-                    index: *index,
-                },
-            };
-            let native_id = if matches!(hit.location, SearchLocation::Native(_)) {
-                match hit.identity {
-                    crate::search::FileIdentity::Native { volume, file } => Some(NativeId {
-                        device_id: volume,
-                        file_id: file,
-                    }),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            seq.serialize_element(&Row {
-                row: index + 1,
-                display_name: &hit.entry.name,
-                location,
-                native_id,
-                is_directory: hit.entry.is_dir,
-                listed_size_bytes: hit.entry.size,
-                allocated_bytes: hit.entry.allocated_bytes(),
-                hard_links: hit.entry.hard_link_count(),
-                modified_utc: hit.entry.modified.and_then(utc),
-                accessed_utc: hit.accessed.and_then(utc),
-                created_utc: if matches!(hit.location, SearchLocation::Native(_)) {
-                    hit.entry.created.and_then(utc)
-                } else {
-                    None
-                },
-                changed_utc: if matches!(hit.location, SearchLocation::Native(_)) {
-                    hit.entry.changed.and_then(utc)
-                } else {
-                    None
-                },
-                score: hit.explanation.total_score,
-                explanation: hit
-                    .explanation
-                    .components
-                    .iter()
-                    .map(|c| ComponentRow {
-                        field: c.field,
-                        detail: &c.detail,
-                        score: c.score,
-                        matched_character_ranges: &c.matched_ranges,
-                    })
-                    .collect(),
-            })?;
+            seq.serialize_element(&report_row::<S::Error>(index, hit)?)?;
         }
         seq.end()
     }
+}
+fn report_row<E: Error>(index: usize, hit: &SearchHit) -> Result<Row<'_>, E> {
+    let location = match &hit.location {
+        SearchLocation::Native(p) => {
+            if p != &hit.entry.path {
+                return Err(E::custom("Native result path disagrees with its location"));
+            }
+            Location::Native {
+                path: path(p, true).map_err(E::custom)?,
+            }
+        }
+        SearchLocation::ArchiveMember {
+            archive,
+            member,
+            index,
+        } => Location::ArchiveMember {
+            archive: path(archive, true).map_err(E::custom)?,
+            member: path(member, false).map_err(E::custom)?,
+            index: *index,
+        },
+    };
+    let native_id = if matches!(hit.location, SearchLocation::Native(_)) {
+        match hit.identity {
+            crate::search::FileIdentity::Native { volume, file } => Some(NativeId {
+                device_id: volume,
+                file_id: file,
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(Row {
+        row: index + 1,
+        display_name: &hit.entry.name,
+        location,
+        native_id,
+        is_directory: hit.entry.is_dir,
+        listed_size_bytes: hit.entry.size,
+        allocated_bytes: hit.entry.allocated_bytes(),
+        hard_links: hit.entry.hard_link_count(),
+        owner_uid: hit.entry.owner_uid,
+        owner_gid: hit.entry.owner_gid,
+        modified_utc: hit.entry.modified.and_then(utc),
+        accessed_utc: hit.accessed.and_then(utc),
+        created_utc: if matches!(hit.location, SearchLocation::Native(_)) {
+            hit.entry.created.and_then(utc)
+        } else {
+            None
+        },
+        changed_utc: if matches!(hit.location, SearchLocation::Native(_)) {
+            hit.entry.changed.and_then(utc)
+        } else {
+            None
+        },
+        score: hit.explanation.total_score,
+        first_match_text: hit.explanation.first_match_text.as_deref(),
+        match_occurrences: hit.explanation.occurrences.as_deref(),
+        explanation: hit
+            .explanation
+            .components
+            .iter()
+            .map(|c| ComponentRow {
+                field: c.field,
+                detail: &c.detail,
+                score: c.score,
+                line_number: c.position.map(|position| position.line),
+                column_number: c.position.map(|position| position.column),
+                byte_column_number: c.position.map(|position| position.byte_column),
+                end_byte_column_number: c.position.map(|position| position.end_byte_column),
+                end_line_number: c.position
+                    .filter(|position| position.end_line > position.line)
+                    .map(|position| position.end_line),
+                matched_character_ranges: &c.matched_ranges,
+            })
+            .collect(),
+    })
 }
 /// All context describes the query that produced the retained rows, not the editor draft.
 #[derive(Serialize)]
@@ -223,11 +251,21 @@ pub struct Context<'a> {
     pub matched: usize,
     pub skipped: usize,
     pub truncated: bool,
+    pub result_limit: Option<usize>,
     pub archive_error: Option<&'a str>,
     pub received_rows: usize,
     pub visible_rows: usize,
     pub visible_selected_rows: usize,
     pub pivot: TimePivot,
+    pub group_results_by_folder: bool,
+    pub group_same_as_sort: bool,
+    pub group_results_by_extension: bool,
+    pub group_results_by_size: bool,
+    pub group_results_by_allocated_size: bool,
+    pub group_results_by_name_initial: bool,
+    pub group_results_by_kind: bool,
+    pub group_results_by_archive: bool,
+    pub group_results_by_archive_folder: bool,
     pub result_sort: crate::search_order::Sort,
     pub selected_only: bool,
     pub ordered_at_utc: String,
@@ -242,12 +280,25 @@ struct Document<'a> {
     root: EncodedPath<'a>,
     context: &'a Context<'a>,
     exported_rows: usize,
-    rows: Rows<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows: Option<Rows<'a>>,
 }
 pub fn json(context: &Context<'_>, hits: &[&SearchHit]) -> Result<String, String> {
+    encode(context, hits, false)
+}
+
+pub fn json_lines(context: &Context<'_>, hits: &[&SearchHit]) -> Result<String, String> {
+    encode(context, hits, true)
+}
+
+fn encode(context: &Context<'_>, hits: &[&SearchHit], lines: bool) -> Result<String, String> {
     let mut output = Output(Vec::new());
     let document = Document {
-        format: "commander.search-report",
+        format: if lines {
+            "commander.search-report.jsonl"
+        } else {
+            "commander.search-report"
+        },
         version: 1,
         snapshot: "retained search observations",
         scope: if context.selected_only {
@@ -263,8 +314,18 @@ pub fn json(context: &Context<'_>, hits: &[&SearchHit]) -> Result<String, String
         root: path(context.root, true)?,
         context,
         exported_rows: hits.len(),
-        rows: Rows(hits),
+        rows: (!lines).then_some(Rows(hits)),
     };
-    serde_json::to_writer_pretty(&mut output, &document).map_err(|e| e.to_string())?;
+    if lines {
+        serde_json::to_writer(&mut output, &document).map_err(|e| e.to_string())?;
+        output.write_all(b"\n").map_err(|e| e.to_string())?;
+        for (index, hit) in hits.iter().enumerate() {
+            let row = report_row::<serde_json::Error>(index, hit).map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut output, &row).map_err(|e| e.to_string())?;
+            output.write_all(b"\n").map_err(|e| e.to_string())?;
+        }
+    } else {
+        serde_json::to_writer_pretty(&mut output, &document).map_err(|e| e.to_string())?;
+    }
     String::from_utf8(output.0).map_err(|e| e.to_string())
 }

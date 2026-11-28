@@ -20,9 +20,12 @@ enum NativeEffectStatus {
 
 /// Type-ahead capsule text. A miss is spelled out as well as tinted, so it
 /// does not rely on color alone.
-fn type_ahead_label(buffer: &str, miss: bool) -> String {
+fn type_ahead_label(buffer: &str, miss: bool, matched: Option<&str>) -> String {
     if miss {
         format!("\u{00bb} {buffer}  \u{2014} no match")
+    } else if let Some(name) = matched {
+        let name = crate::display_name::truncate_preserving_extension(name, 64);
+        format!("\u{00bb} {buffer}  \u{2014} {name}")
     } else {
         format!("\u{00bb} {buffer}")
     }
@@ -72,7 +75,7 @@ fn perform_open(
     })
 }
 
-const fn hidden_files_rejection_message(status: crate::panel::DirStatus) -> &'static str {
+const fn folder_view_rejection_message(status: crate::panel::DirStatus) -> &'static str {
     match status {
         crate::panel::DirStatus::Denied => "folder access was denied",
         crate::panel::DirStatus::Unavailable => "the folder could not be read",
@@ -257,6 +260,36 @@ fn pane_viewport<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R
     result
 }
 
+/// Lay out the footer first so it can handle tab actions before the file list.
+fn pane_above_footer(
+    ui: &mut egui::Ui,
+    footer: impl FnOnce(&mut egui::Ui) -> bool,
+) -> Option<egui::Ui> {
+    let mut body_rect = ui.available_rect_before_wrap();
+    let mut footer_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("pane-footer")
+            .max_rect(body_rect)
+            .layout(egui::Layout::bottom_up(egui::Align::Min)),
+    );
+    footer_ui.set_clip_rect(ui.clip_rect().intersect(body_rect));
+    if footer(&mut footer_ui) {
+        return None;
+    }
+    if footer_ui.min_rect().height() > 0.0 {
+        body_rect.max.y = (footer_ui.min_rect().top() - ui.spacing().item_spacing.y)
+            .clamp(body_rect.top(), body_rect.bottom());
+    }
+    let mut body = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("pane-above-footer")
+            .max_rect(body_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    body.set_clip_rect(ui.clip_rect().intersect(body_rect));
+    Some(body)
+}
+
 fn split_left_width(ratio: f32, remaining: f32, pane_min: f32) -> f32 {
     let half = remaining / 2.0;
     (remaining * ratio.clamp(0.0, 1.0)).clamp(pane_min.min(half), (remaining - pane_min).max(half))
@@ -307,7 +340,7 @@ fn clipped_label(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Drag-overlay verdict for the hovered target and Alt state. Computing it
+/// Drag-overlay verdict for the hovered target and drop action. Computing it
 /// stats the target and probes its volume, so the overlay reuses it while the
 /// pointer stays on the same folder instead of re-probing every frame. It is
 /// cleared whenever no drag is in progress, so each drag starts fresh.
@@ -315,7 +348,7 @@ fn clipped_label(text: &str, max_chars: usize) -> String {
 pub struct DragAnnouncementMemo {
     cached: Option<(
         Option<PathBuf>,
-        bool,
+        crate::operation_view::DragEffect,
         crate::operation_view::DragAnnouncement,
     )>,
 }
@@ -324,17 +357,17 @@ impl DragAnnouncementMemo {
     fn get_or_compute(
         &mut self,
         target: Option<&PathBuf>,
-        alt: bool,
+        effect: crate::operation_view::DragEffect,
         compute: impl FnOnce() -> crate::operation_view::DragAnnouncement,
     ) -> crate::operation_view::DragAnnouncement {
-        if let Some((cached_target, cached_alt, announcement)) = &self.cached
+        if let Some((cached_target, cached_effect, announcement)) = &self.cached
             && cached_target.as_ref() == target
-            && *cached_alt == alt
+            && *cached_effect == effect
         {
             return announcement.clone();
         }
         let announcement = compute();
-        self.cached = Some((target.cloned(), alt, announcement.clone()));
+        self.cached = Some((target.cloned(), effect, announcement.clone()));
         announcement
     }
 
@@ -788,6 +821,17 @@ fn drop_busy_reason(
 
 /// Whether every dragged source already sits directly in `target`, so a
 /// move there would only conflict with itself.
+fn drag_effect(modifiers: egui::Modifiers) -> crate::operation_view::DragEffect {
+    use crate::operation_view::DragEffect;
+    if modifiers.alt {
+        DragEffect::Copy
+    } else if modifiers.shift {
+        DragEffect::Review
+    } else {
+        DragEffect::Move
+    }
+}
+
 fn sources_already_in(target: &std::path::Path, sources: &[PathBuf]) -> bool {
     !sources.is_empty() && sources.iter().all(|source| source.parent() == Some(target))
 }
@@ -849,6 +893,10 @@ impl eframe::App for App {
         let _frame_latency =
             crate::measurement::LatencyGuard::new(crate::measurement::MetricName::FrameTime);
         let ctx = ui.ctx().clone();
+        self.poll_sync_export(&ctx);
+        self.poll_archive_export(&ctx);
+        self.poll_duplicate_export(&ctx);
+        self.poll_disk_usage_export(&ctx);
         self.handle_close_request(&ctx);
         #[cfg(feature = "visual-qa")]
         crate::visual_qa::begin_probe_frame(&ctx);
@@ -887,6 +935,7 @@ impl eframe::App for App {
         self.show_confirm_dialog(&ctx);
         self.show_rename_dialog(&ctx);
         self.show_batch_rename_dialog(&ctx);
+        self.show_batch_create_dialog(&ctx);
         self.show_find_dialog(&ctx);
         self.show_saved_search_dialog(&ctx);
         self.show_collections_dialog(&ctx);
@@ -1190,10 +1239,10 @@ impl App {
             invalidate_tree_children(&mut self.tree_children_cache, &self.ws.right.current_path);
         }
         if let Some(outcome) = self.ws.left.take_view_apply_outcome() {
-            self.apply_hidden_files_outcome(outcome, ctx);
+            self.apply_folder_view_outcome(outcome, ctx);
         }
         if let Some(outcome) = self.ws.right.take_view_apply_outcome() {
-            self.apply_hidden_files_outcome(outcome, ctx);
+            self.apply_folder_view_outcome(outcome, ctx);
         }
         if !self.ws.left.watcher_active() || !self.ws.right.watcher_active() {
             ctx.request_repaint_after(crate::panel::WATCHER_RETRY_BACKOFF);
@@ -1233,6 +1282,15 @@ impl App {
             let outcome = self.ws.poll_transfer(move || c.request_repaint());
             let now = ctx.input(|input| input.time);
             if let Some(report) = outcome.terminal {
+                if report.terminal == crate::workspace::TransferTerminalState::Done
+                    && report.errors.is_empty()
+                    && report.failures.is_empty()
+                {
+                    crate::session::remember_recent_directory(
+                        &mut self.recent_transfer_destinations,
+                        &report.submitted.destination,
+                    );
+                }
                 self.capture_terminal_report(report, super::secs_to_millis(now));
             }
             if outcome.undo_recorded {
@@ -1326,7 +1384,12 @@ impl App {
 
     fn dispatch_ui_request(&mut self, request: UiRequest, ctx: &egui::Context) {
         match request {
-            UiRequest::Rename(path) => self.open_rename(path, ctx),
+            UiRequest::Rename(path) => self.open_rename(path, super::rename_dialog::RenameMode::FullName, ctx),
+            UiRequest::RenameKeepExtension(path) => {
+                self.open_rename(path, super::rename_dialog::RenameMode::KeepExtension, ctx)
+            }
+            UiRequest::BatchCreate => self.open_batch_create(ctx),
+            UiRequest::NameNewFolder(path) => self.open_rename(path, super::rename_dialog::RenameMode::NewFolder, ctx),
             UiRequest::WorkspaceProfiles => {
                 self.ui.modals.workspace_profiles = Some(crate::workspace_profile::Editor::open());
                 Self::mark_modal_opened(ctx, UiModal::WorkspaceProfiles);
@@ -1352,6 +1415,9 @@ impl App {
             UiRequest::DiffFiles => self.open_diff(ctx),
             UiRequest::DiskTreemap => self.open_treemap(ctx),
             UiRequest::Find => self.open_find(ctx),
+            UiRequest::FindWithPaneFilter { recursive } => {
+                self.find_with_active_filter(ctx, recursive);
+            }
             UiRequest::FindIdentity {
                 root,
                 device,
@@ -1403,6 +1469,9 @@ impl App {
             }
             UiRequest::VerifyChecksum(paths) => self.start_checksum(paths, ctx),
             UiRequest::VerifyChecksumList(path) => self.open_checksum_list(path, ctx),
+            UiRequest::OpenClosedTabs => {
+                super::tabs::request_closed_tabs_menu(ctx, self.ws.active);
+            }
             UiRequest::OpenTabs => self.open_omnibar(ctx, "#".into()),
             UiRequest::OpenFavorites => self.open_omnibar(ctx, "@".into()),
             UiRequest::ImportFavoritesGtk => self.open_bookmark_import(),
@@ -1415,8 +1484,8 @@ impl App {
                 });
                 self.hex_viewer = Some(crate::hex_preview::HexViewer::new(path))
             }
-            UiRequest::HiddenFilesOutcome(outcome) => {
-                self.apply_hidden_files_outcome(outcome, ctx);
+            UiRequest::FolderViewOutcome(outcome) => {
+                self.apply_folder_view_outcome(outcome, ctx);
             }
             UiRequest::KeyboardHelp => {
                 self.ui.modals.keyboard_help = true;
@@ -1426,7 +1495,7 @@ impl App {
         }
     }
 
-    fn apply_hidden_files_outcome(
+    fn apply_folder_view_outcome(
         &mut self,
         outcome: crate::panel::ViewApplyOutcome,
         ctx: &egui::Context,
@@ -1441,8 +1510,8 @@ impl App {
                     ctx,
                     crate::toasts::ToastKind::Error,
                     format!(
-                        "Hidden files unchanged: {}",
-                        hidden_files_rejection_message(status)
+                        "Folder view unchanged: {}",
+                        folder_view_rejection_message(status)
                     ),
                     false,
                 );
@@ -1486,7 +1555,12 @@ impl App {
         if !paths.is_empty() {
             let other_root = self.ws.inactive_panel().current_path.clone();
             let text = crate::clipboard::format(&paths, style, Some(&other_root));
-            self.write_clipboard(&text, &copied_paths_label(style, paths.len()), ctx);
+            let copied = if style == crate::clipboard::PathStyle::ParentFileUrl {
+                text.lines().count()
+            } else {
+                paths.len()
+            };
+            self.write_clipboard(&text, &copied_paths_label(style, copied), ctx);
         }
     }
 
@@ -1704,6 +1778,8 @@ impl App {
         let name = unique_smart_folder_name(&self.smart_folders_mut().items, name, &root, &query);
         self.smart_folders_mut()
             .add(crate::smart_folder::Definition {
+                pinned: false,
+                result_limit: None,
                 name: name.clone(),
                 root,
                 query,
@@ -1845,13 +1921,13 @@ impl App {
                 .max_size(tree_max)
                 .frame(Frame::NONE.fill(t.bg_deep).inner_margin(Margin::same(0)))
                 .show(ui, |ui| {
-                    egui::ScrollArea::both()
+                    let tree_scroll = egui::ScrollArea::both()
                         .id_salt("global_tree_scroll")
                         .auto_shrink([false; 2])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.style_mut().interaction.selectable_labels = false;
-                            let tree_nav = self.render_global_tree(ui, &t);
+                            let tree_nav = self.render_global_tree(ui, &t, &dragged);
                             if let Some(path) = tree_nav {
                                 // A pane tool over the active side would hide
                                 // the navigation; return that pane to its list.
@@ -1862,6 +1938,9 @@ impl App {
                                 self.ws.active_panel().navigate_to(path);
                             }
                         });
+                    if dragging {
+                        super::tree::scroll_tree_during_drag(ui, &tree_scroll);
+                    }
                 });
             tree_actual_width = tree_resp.response.rect.width();
             // Persist a user resize; a width only clamped by a narrow window
@@ -2013,6 +2092,68 @@ impl App {
             self.write_clipboard(text, "displayed preview text", &ctx);
         }
 
+        if let Some(slot) = left_outcome.apply_column_preset_to_both
+            .or(right_outcome.apply_column_preset_to_both)
+        {
+            self.ws.execute(crate::command::Command::ApplyListingColumnsToBoth(slot));
+        }
+
+        for (side, preset) in [
+            (ActivePanel::Left, left_outcome.apply_column_preset_to_pane_tabs),
+            (ActivePanel::Right, right_outcome.apply_column_preset_to_pane_tabs),
+        ] {
+            if let Some(slot) = preset {
+                self.ws.apply_listing_column_preset_to_tabs(side, slot);
+            }
+        }
+
+        for report in [left_outcome.copy_column_preset, right_outcome.copy_column_preset]
+            .into_iter()
+            .flatten()
+        {
+            match report {
+                Ok(text) => self.write_clipboard(&text, "column preset JSON", &ctx),
+                Err(error) => self.toast(&ctx, crate::toasts::ToastKind::Error, error, false),
+            }
+        }
+
+        use super::miller_browser::FolderLocationAction;
+        for (source, location) in [
+            (ActivePanel::Left, left_outcome.folder_location),
+            (ActivePanel::Right, right_outcome.folder_location),
+        ] {
+            match location {
+                Some(FolderLocationAction::Search(folder)) => self.open_find_at(&ctx, folder),
+                Some(FolderLocationAction::FindTabs(folder)) => self.show_tabs_for_folder(&ctx, folder),
+                Some(FolderLocationAction::Copy(folder, url)) => {
+                    self.copy_folder_location(folder, url, &ctx);
+                }
+                Some(FolderLocationAction::OpenInOtherPane(folder)) => {
+                    self.open_folder_in_other_pane(source, &folder, &ctx);
+                }
+                Some(FolderLocationAction::OpenBackgroundInOtherPane(folder)) => {
+                    if self.ws.open_folder_at(
+                        source.other(),
+                        &folder,
+                        crate::workspace::FavoriteTarget::BackgroundTab,
+                    ) {
+                        ctx.request_repaint();
+                    } else {
+                        self.toast(
+                            &ctx,
+                            crate::toasts::ToastKind::Info,
+                            "Could not open background tab in the other pane",
+                            false,
+                        );
+                    }
+                }
+                Some(FolderLocationAction::Bookmark(folder)) => {
+                    self.bookmark_folder_location(folder, &ctx);
+                }
+                None => {}
+            }
+        }
+
         for (side, request) in [
             (ActivePanel::Left, left_outcome.folder_tab),
             (ActivePanel::Right, right_outcome.folder_tab),
@@ -2033,7 +2174,7 @@ impl App {
                     self.ws.tab_revision()
                 );
                 let opened = match request.origin {
-                    FolderOrigin::MillerAncestor => self.ws.open_miller_tab(
+                    FolderOrigin::MillerAncestor | FolderOrigin::MillerCurrent => self.ws.open_miller_tab(
                         side,
                         &request.owner,
                         request.generation,
@@ -2044,6 +2185,15 @@ impl App {
                         side,
                         &request.owner,
                         request.generation,
+                        request.folder,
+                        request.activate,
+                    ),
+                    FolderOrigin::History { revision, index } => self.ws.open_history_tab(
+                        side,
+                        &request.owner,
+                        request.generation,
+                        revision,
+                        index,
                         request.folder,
                         request.activate,
                     ),
@@ -2116,11 +2266,24 @@ impl App {
             return super::render::PanelRenderOutcome::default();
         }
         pane_viewport(ui, |ui| {
-            // Tab actions own focus above the body, including middle-close without activation.
-            if self.render_folder_tabs(ui, side) {
-                ui.ctx().request_repaint();
-                return super::render::PanelRenderOutcome::default();
-            }
+            // Give tab actions first refusal before routing pointer input to the listing.
+            let mut above_footer;
+            let ui = if self.folder_tabs_at_bottom {
+                let Some(body) = pane_above_footer(ui, |footer| {
+                    self.render_folder_tabs(footer, side, dragging)
+                }) else {
+                    ui.ctx().request_repaint();
+                    return super::render::PanelRenderOutcome::default();
+                };
+                above_footer = body;
+                &mut above_footer
+            } else {
+                if self.render_folder_tabs(ui, side, dragging) {
+                    ui.ctx().request_repaint();
+                    return super::render::PanelRenderOutcome::default();
+                }
+                ui
+            };
             if input_policy.allows_raw_input(
                 ui.is_enabled(),
                 !egui::Popup::is_any_open(ui.ctx())
@@ -2149,6 +2312,7 @@ impl App {
                 self.show_tree,
                 self.show_size_bars,
                 compare,
+                self.ws.staged_files.as_ref(),
                 opener,
                 dragging,
                 dragged,
@@ -2157,6 +2321,7 @@ impl App {
                 self.ws.nav_lock,
                 self.accessibility_preferences.high_contrast,
                 tab_revision,
+                &mut self.ws.listing_column_presets,
             )
         })
     }
@@ -2211,7 +2376,12 @@ impl App {
                 }
             });
         if close {
-            self.ui.tools = super::ui_state::PaneTools::default();
+            if self.ui.tools.diff.is_some() && self.ui.tools.sync.is_some() {
+                self.ui.tools.diff = None;
+                self.ui.tools.sync_compare_row = None;
+            } else {
+                self.ui.tools = super::ui_state::PaneTools::default();
+            }
         }
     }
 
@@ -2259,12 +2429,18 @@ impl App {
             return;
         }
         let ctx2 = ctx.clone();
-        let kind = if ctx.input(|input| input.modifiers.alt) {
-            TransferKind::Copy
-        } else {
-            TransferKind::Move
-        };
-        finish_drop(&mut self.ws, kind, move || ctx2.request_repaint());
+        use crate::operation_view::DragEffect;
+        match ctx.input(|input| drag_effect(input.modifiers)) {
+            DragEffect::Review => self
+                .ws
+                .review_dragged_transfer(move || ctx2.request_repaint()),
+            DragEffect::Copy => finish_drop(&mut self.ws, TransferKind::Copy, move || {
+                ctx2.request_repaint()
+            }),
+            DragEffect::Move => finish_drop(&mut self.ws, TransferKind::Move, move || {
+                ctx2.request_repaint()
+            }),
+        }
     }
 }
 

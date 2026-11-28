@@ -58,17 +58,30 @@ pub enum DatePosition {
     #[default]
     Prefix,
     Suffix,
+    Insert { offset: usize, from_end: bool },
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DateSource {
+    #[default]
+    Modified,
+    Created,
+    Accessed,
+    BatchStart,
+    Photographed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DateStamp {
     pub format: String,
+    pub source: DateSource,
     pub position: DatePosition,
 }
 impl Default for DateStamp {
     fn default() -> Self {
         Self {
             format: "%Y-%m-%d_".into(),
+            source: DateSource::Modified,
             position: DatePosition::Prefix,
         }
     }
@@ -411,6 +424,26 @@ impl InsertText {
     }
 }
 
+/// Placement is saved with the preset. Each dialog supplies its own label.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct BatchLabel {
+    pub suffix: bool,
+    #[serde(skip)]
+    pub value: String,
+}
+
+impl BatchLabel {
+    pub(crate) fn error(&self) -> Option<&'static str> {
+        if self.value.trim().is_empty() {
+            Some("Enter a batch label to continue")
+        } else if self.value.chars().any(|ch| ch == '/' || ch.is_control()) {
+            Some("The batch label cannot contain slashes or control characters")
+        } else {
+            None
+        }
+    }
+}
+
 /// A composable rename rule. Operations apply in a fixed, documented order:
 /// find/replace over the chosen name component, then split off the extension, then
 /// removal and insertion on the stem, independent case, prefix/suffix and counter.
@@ -470,6 +503,8 @@ pub struct RenameRule {
     pub stem_limit: Option<usize>,
     #[serde(skip_serializing_if = "ReplaceTarget::is_whole_name")]
     pub replace_target: ReplaceTarget,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_label: Option<BatchLabel>,
     pub prefix: String,
     pub suffix: String,
     pub case: CaseMode,
@@ -477,6 +512,9 @@ pub struct RenameRule {
     #[serde(skip_serializing_if = "ExtensionCase::is_keep")]
     pub extension_case: ExtensionCase,
     pub numbering: Option<Numbering>,
+    /// Restart the counter for each camera model and for entries without a model.
+    #[serde(skip_serializing_if = "crate::persistence::is_false")]
+    pub number_by_camera: bool,
     #[serde(skip_serializing_if = "NumberFormat::is_decimal")]
     pub number_format: NumberFormat,
     #[serde(skip_serializing_if = "NumberPosition::is_after")]
@@ -618,7 +656,7 @@ pub enum PlanStatus {
     Unchanged,
     /// Empty, contains '/', or is "." / "..".
     Invalid,
-    /// Captured modification time or its requested format is unavailable.
+    /// The chosen captured timestamp or its requested format is unavailable.
     DateUnavailable,
     FolderUnavailable,
     /// Two entries map to the same target, or the target collides with a
@@ -675,21 +713,32 @@ pub fn plan_batch_rename_with_dates(
     folding: crate::rename_order::NameFolding,
     modified: &HashMap<String, std::time::SystemTime>,
 ) -> Vec<RenamePlan> {
-    plan_batch_rename_in_folder(names, existing, rule, dirs, folding, modified, None)
+    plan_batch_rename_in_folder(names, existing, rule, dirs, folding, RenameTimestamps::PerName(modified), RenameFolder::default())
 }
-pub fn plan_batch_rename_in_folder(
+pub enum RenameTimestamps<'a> {
+    PerName(&'a HashMap<String, std::time::SystemTime>),
+    Shared(std::time::SystemTime),
+}
+
+#[derive(Default)]
+pub(crate) struct RenameFolder<'a> {
+    pub path: Option<&'a std::path::Path>,
+    pub camera_models: Option<&'a HashMap<String, String>>,
+}
+
+pub(crate) fn plan_batch_rename_in_folder(
     names: &[String],
     existing: &HashSet<String>,
     rule: &RenameRule,
     dirs: &HashSet<String>,
     folding: crate::rename_order::NameFolding,
-    modified: &HashMap<String, std::time::SystemTime>,
-    folder: Option<&std::path::Path>,
+    timestamps: RenameTimestamps<'_>,
+    folder: RenameFolder<'_>,
 ) -> Vec<RenamePlan> {
     let mut contextual = rule.clone();
     let mut folder_unavailable = false;
     if let Some(affix) = &rule.parent_affix {
-        if let Some(name) = folder.and_then(|folder| affix.folder_name(folder)) {
+        if let Some(name) = folder.path.and_then(|path| affix.folder_name(path)) {
             if affix.suffix {
                 contextual.suffix = format!("{}{}{name}", rule.suffix, affix.separator);
             } else {
@@ -700,7 +749,12 @@ pub fn plan_batch_rename_in_folder(
         }
     }
     let rule = &contextual;
-    let list_error = name_list_error(rule, names.len()).is_some();
+    let shared_stamp = match (&timestamps, &rule.date_stamp) {
+        (RenameTimestamps::Shared(time), Some(stamp)) => stamp.render(*time).ok(),
+        _ => None,
+    };
+    let invalid_rule = name_list_error(rule, names.len()).is_some()
+        || rule.batch_label.as_ref().and_then(BatchLabel::error).is_some();
     let listed = rule
         .name_list
         .as_deref()
@@ -712,26 +766,38 @@ pub fn plan_batch_rename_in_folder(
     let compiled = compile_find(rule).ok();
     let mut exceeded = Vec::with_capacity(names.len());
     let mut date_errors = Vec::with_capacity(names.len());
+    let mut camera_counters = HashMap::new();
+    let group_counters = rule.numbering.is_some() && rule.number_by_camera;
     let targets: Vec<String> = names
         .iter()
         .enumerate()
         .map(|(index, name)| {
-            let mut stamped;
-            let effective = if let Some(stamp) = &rule.date_stamp {
-                let date = modified.get(name).and_then(|time| stamp.render(*time).ok());
+            let counter_index = if group_counters {
+                let model = folder.camera_models.and_then(|models| models.get(name));
+                let next = camera_counters.entry(model.map(|name| name.to_lowercase())).or_insert(0);
+                let current = *next;
+                *next += 1;
+                current
+            } else {
+                index
+            };
+            let per_name_stamp;
+            let date = if let Some(stamp) = &rule.date_stamp {
+                let date = match &timestamps {
+                    RenameTimestamps::Shared(_) => shared_stamp.as_deref(),
+                    RenameTimestamps::PerName(times) => {
+                        per_name_stamp = times.get(name).and_then(|time| stamp.render(*time).ok());
+                        per_name_stamp.as_deref()
+                    }
+                };
                 let Some(date) = date else {
                     date_errors.push(true);
                     exceeded.push(false);
                     return name.clone();
                 };
-                stamped = rule.clone();
-                match stamp.position {
-                    DatePosition::Prefix => stamped.prefix = format!("{date}{}", rule.prefix),
-                    DatePosition::Suffix => stamped.suffix = format!("{}{date}", rule.suffix),
-                }
-                &stamped
+                Some((stamp.position, date))
             } else {
-                rule
+                None
             };
             date_errors.push(false);
             let seed = listed
@@ -742,9 +808,10 @@ pub fn plan_batch_rename_in_folder(
             match rename_one_checked(
                 seed,
                 dirs.contains(name),
-                index,
-                effective,
+                counter_index,
+                rule,
                 compiled.as_deref(),
+                date,
             ) {
                 Ok(target) => {
                     exceeded.push(false);
@@ -771,7 +838,7 @@ pub fn plan_batch_rename_in_folder(
         .zip(date_errors.iter())
         .map(|(((from, to), exceeded), date_error)| {
             let to_lower = folding.key(to);
-            let status = if list_error || invalid_replacement_error(rule).is_some() {
+            let status = if invalid_rule || invalid_replacement_error(rule).is_some() {
                 PlanStatus::Invalid
             } else if folder_unavailable {
                 PlanStatus::FolderUnavailable

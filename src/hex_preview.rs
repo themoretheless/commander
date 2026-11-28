@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 mod page;
+pub(crate) use page::byte_text;
 use page::*;
 mod encoding;
 use encoding::*;
@@ -62,7 +63,7 @@ fn recent_entry_ui(
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ByteFormat {
+pub(crate) enum ByteFormat {
     #[default]
     Hex,
     Decimal,
@@ -130,7 +131,7 @@ pub fn close_shortcut(input: &egui::InputState) -> bool {
         && (input.key_pressed(egui::Key::Escape) || input.key_pressed(egui::Key::F10))
 }
 
-fn parse_offset(input: &str, file_size: Option<u64>) -> Result<u64, &'static str> {
+pub(crate) fn parse_offset(input: &str, file_size: Option<u64>) -> Result<u64, &'static str> {
     let input = input.trim();
     if let Some(percent) = input.strip_suffix('%') {
         let percent = percent

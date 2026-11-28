@@ -58,6 +58,8 @@ fn hard_link_count_queries_preserve_integer_boundaries_modes_and_saved_definitio
             let rendered = Query::parse(&query.to_expression(), mode).unwrap();
             assert_eq!(query.predicates, rendered.predicates);
             let saved = crate::smart_folder::Definition {
+                pinned: false,
+                result_limit: None,
                 name: "Hard-linked files".into(),
                 root: "/records".into(),
                 query: query.clone(),
@@ -1757,7 +1759,7 @@ fn absolute_directory_query_masks_keep_lexical_root_and_member_boundaries() {
         assert_eq!(
             compile_directory_mask(pattern, false)
                 .unwrap()
-                .matches_directory(Path::new(path), root),
+                .matches_path(Path::new(path), root),
             expected,
             "{pattern}: {path}"
         );
@@ -1765,12 +1767,12 @@ fn absolute_directory_query_masks_keep_lexical_root_and_member_boundaries() {
     assert!(
         !compile_directory_mask("/scope/**/cache", false)
             .unwrap()
-            .matches_directory(Path::new("scope/vendor/cache"), Path::new(""))
+            .matches_path(Path::new("scope/vendor/cache"), Path::new(""))
     );
     assert!(
         !compile_directory_mask("/scope/CACHE", true)
             .unwrap()
-            .matches_directory(Path::new("/scope/cache"), root)
+            .matches_path(Path::new("/scope/cache"), root)
     );
     for mode in MatchMode::ALL {
         let query = Query::parse(r#"excludedir:"/scope/build cache/**""#, mode).unwrap();
@@ -1819,17 +1821,17 @@ fn relative_directory_query_masks_are_component_aware_and_rooted() {
     ] {
         let mask = compile_directory_mask(pattern, false).unwrap();
         assert_eq!(
-            mask.matches_directory(Path::new(path), root),
+            mask.matches_path(Path::new(path), root),
             expected,
             "{pattern}: {path}"
         );
     }
     let mask = compile_directory_mask("vendor/CACHE", true).unwrap();
-    assert!(!mask.matches_directory(Path::new("/scope/vendor/cache"), root));
+    assert!(!mask.matches_path(Path::new("/scope/vendor/cache"), root));
     assert!(
         compile_directory_mask("vendor/CACHE", false)
             .unwrap()
-            .matches_directory(Path::new("/scope/vendor/cache"), root)
+            .matches_path(Path::new("/scope/vendor/cache"), root)
     );
     for mode in MatchMode::ALL {
         for expression in [
@@ -2184,10 +2186,14 @@ fn literal_panel_filter_exports_its_original_matching_semantics() {
     let query = from_panel_filter("'a b ", &crate::panel::FacetSet::default());
     assert_eq!(query.mode, MatchMode::Exact);
     assert_eq!(query.predicates, [Predicate::NameFilter("'a b ".into())]);
-    assert_eq!(
-        from_panel_filter("'", &crate::panel::FacetSet::default()).predicates,
-        [Predicate::NameFilter("'".into())]
+    assert!(
+        from_panel_filter("'", &crate::panel::FacetSet::default())
+            .predicates
+            .is_empty()
     );
+    let regex = from_panel_filter(r"regex:^a[0-9]+\.txt$", &crate::panel::FacetSet::default());
+    assert!(regex.matches(&entry("A42.txt", false, 1, None), SystemTime::UNIX_EPOCH));
+    assert!(!regex.matches(&entry("a.txt", false, 1, None), SystemTime::UNIX_EPOCH));
 }
 
 #[test]
@@ -2244,7 +2250,7 @@ fn grammar_parses_fields_quotes_ranges_and_units() {
 
 #[test]
 fn grammar_rejects_unknown_fields_and_invalid_regex() {
-    assert!(Query::parse("owner:me", MatchMode::Exact).is_err());
+    assert!(Query::parse("unknownfield:value", MatchMode::Exact).is_err());
     assert!(Query::parse("name:[", MatchMode::Regex).is_err());
     assert!(Query::parse("path:\"unfinished", MatchMode::Exact).is_err());
 }
@@ -2503,10 +2509,307 @@ fn date_units_reject_overflow_and_treat_m_as_months() {
 }
 
 #[test]
+fn ownership_panel_filter_preserves_zero_ids_and_rejects_unknowns() {
+    let facets = crate::panel::FacetSet {
+        owner_uid: Some((0, false)),
+        group_gid: Some((42, false)),
+        ..Default::default()
+    };
+    let query = from_panel_filter("", &facets);
+    let restored = Query::parse(&query.to_expression(), query.mode).unwrap();
+    let mut row = entry("file.txt", false, 1, None);
+    for (uid, gid, expected) in [
+        (Some(0), Some(42), true),
+        (Some(0), None, false),
+        (None, Some(42), false),
+        (Some(1), Some(42), false),
+    ] {
+        row.owner_uid = uid;
+        row.owner_gid = gid;
+        assert_eq!(
+            crate::panel::facet_matches(&row, &facets, SystemTime::UNIX_EPOCH),
+            expected
+        );
+        assert_eq!(restored.matches(&row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn ownership_exclusion_filter_preserves_unknowns_as_nonmatches() {
+    let facets = crate::panel::FacetSet {
+        owner_uid: Some((0, true)),
+        ..Default::default()
+    };
+    let query = from_panel_filter("", &facets);
+    assert_eq!(query.to_expression(), "uid:!0");
+    let restored = Query::parse(&query.to_expression(), query.mode).unwrap();
+    let mut row = entry("file.txt", false, 1, None);
+    for (uid, expected) in [(None, false), (Some(0), false), (Some(1), true)] {
+        row.owner_uid = uid;
+        assert_eq!(
+            crate::panel::facet_matches(&row, &facets, SystemTime::UNIX_EPOCH),
+            expected
+        );
+        assert_eq!(restored.matches(&row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn modified_date_panel_filter_roundtrips_calendar_bounds() {
+    let facets = crate::panel::FacetSet {
+        modified_after: chrono::NaiveDate::from_ymd_opt(2025, 1, 1),
+        modified_before: chrono::NaiveDate::from_ymd_opt(2025, 1, 3),
+        ..Default::default()
+    };
+    let query = from_panel_filter("", &facets);
+    let restored = Query::parse(&query.to_expression(), query.mode).unwrap();
+    for (date, expected) in [
+        (None, false),
+        (Some("2025-01-01"), false),
+        (Some("2025-01-02"), true),
+        (Some("2025-01-03"), false),
+    ] {
+        let row = entry(
+            "file.txt",
+            false,
+            1,
+            date.map(|date| parse_absolute_time(date).unwrap()),
+        );
+        assert_eq!(
+            crate::panel::facet_matches(&row, &facets, SystemTime::UNIX_EPOCH),
+            expected
+        );
+        assert_eq!(restored.matches(&row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn created_and_changed_panel_filters_compose_and_roundtrip() {
+    let facets = crate::panel::FacetSet {
+        created_after: chrono::NaiveDate::from_ymd_opt(2025, 1, 1),
+        changed_before: chrono::NaiveDate::from_ymd_opt(2025, 2, 1),
+        ..Default::default()
+    };
+    let query = from_panel_filter("", &facets);
+    let restored = Query::parse(&query.to_expression(), query.mode).unwrap();
+    let mut row = entry("file.txt", false, 1, None);
+    row.created = Some(parse_absolute_time("2025-01-02").unwrap());
+    for (changed, expected) in [
+        (None, false),
+        (Some("2025-01-31"), true),
+        (Some("2025-02-01"), false),
+    ] {
+        row.changed = changed.map(|date| parse_absolute_time(date).unwrap());
+        assert_eq!(
+            crate::panel::facet_matches(&row, &facets, SystemTime::UNIX_EPOCH),
+            expected
+        );
+        assert_eq!(restored.matches(&row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn accessed_date_panel_filter_roundtrips_exclusive_utc_boundaries() {
+    let facets = crate::panel::FacetSet {
+        accessed_after: chrono::NaiveDate::from_ymd_opt(2025, 1, 1),
+        accessed_before: chrono::NaiveDate::from_ymd_opt(2025, 1, 3),
+        ..Default::default()
+    };
+    let query = from_panel_filter("", &facets);
+    let restored = Query::parse(&query.to_expression(), query.mode).unwrap();
+    let mut row = entry("file.txt", false, 1, None);
+    for (value, expected) in [
+        (None, false),
+        (Some("2025-01-01"), false),
+        (Some("2025-01-02"), true),
+        (Some("2025-01-03"), false),
+    ] {
+        row.accessed = value.map(|date| parse_absolute_time(date).unwrap());
+        assert_eq!(
+            crate::panel::facet_matches(&row, &facets, SystemTime::UNIX_EPOCH),
+            expected
+        );
+        assert_eq!(restored.matches(&row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn link_count_panel_filter_roundtrips_inclusive_bounds() {
+    let facets = crate::panel::FacetSet {
+        min_links: Some(2),
+        max_links: Some(4),
+        ..Default::default()
+    };
+    let query = from_panel_filter("", &facets);
+    let restored = Query::parse(&query.to_expression(), query.mode).unwrap();
+    let mut row = entry("file.txt", false, 1, None);
+    for (count, expected) in [
+        (None, false),
+        (Some(1), false),
+        (Some(2), true),
+        (Some(4), true),
+        (Some(5), false),
+    ] {
+        row.hard_links = count;
+        assert_eq!(
+            crate::panel::facet_matches(&row, &facets, SystemTime::UNIX_EPOCH),
+            expected
+        );
+        assert_eq!(restored.matches(&row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn allocated_panel_filter_keeps_known_zero_and_rejects_unknown_sizes() {
+    let facets = crate::panel::FacetSet {
+        max_allocated: Some(0),
+        ..Default::default()
+    };
+    let query = from_panel_filter("", &facets);
+    let restored = Query::parse(&query.to_expression(), query.mode).unwrap();
+    let mut row = entry("sparse.bin", false, 1 << 30, None);
+    for (allocated, expected) in [(None, false), (Some(0), true), (Some(1), false)] {
+        row.allocated_size = allocated;
+        assert_eq!(
+            crate::panel::facet_matches(&row, &facets, SystemTime::UNIX_EPOCH),
+            expected
+        );
+        assert_eq!(restored.matches(&row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn panel_excluded_extensions_match_saved_search() {
+    let facets = crate::panel::FacetSet {
+        extensions: vec!["gz".into()].into(),
+        excluded_extensions: vec!["tar.gz".into()].into(),
+        ..Default::default()
+    };
+    let query = from_panel_filter("", &facets);
+    for (name, expected) in [
+        ("backup.TAR.GZ", false),
+        ("data.gz", true),
+        ("notes.txt", false),
+    ] {
+        let row = entry(name, false, 1, None);
+        assert_eq!(
+            crate::panel::facet_matches(&row, &facets, SystemTime::UNIX_EPOCH),
+            expected
+        );
+        assert_eq!(query.matches(&row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn panel_extension_exclusions_round_trip_with_literal_unicode_suffixes() {
+    let facets = crate::panel::FacetSet {
+        excluded_extensions: vec!["tar.gz".into(), "i\u{307}".into()].into(),
+        ..Default::default()
+    };
+    let query = from_panel_filter("", &facets);
+    let restored = Query::parse(&query.to_expression(), query.mode).unwrap();
+    assert_eq!(restored, query);
+    restored.validate().unwrap();
+
+    for (name, directory, expected) in [
+        ("backup.TAR.GZ", false, false),
+        ("report.İ", false, false),
+        ("report.I", false, true),
+        ("backup.gz", false, true),
+        ("folder.TAR.GZ", true, true),
+    ] {
+        let row = entry(name, directory, 1, None);
+        assert_eq!(
+            crate::panel::facet_matches(&row, &facets, SystemTime::UNIX_EPOCH),
+            expected
+        );
+        assert_eq!(restored.matches(&row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn panel_extension_filter_matches_compound_suffixes_in_saved_search() {
+    let facets = crate::panel::FacetSet {
+        extensions: vec!["tar.gz".into(), "png".into()].into(),
+        ..Default::default()
+    };
+    let query = from_panel_filter("", &facets);
+    for (name, directory, expected) in [
+        ("backup.TAR.GZ", false, true),
+        ("image.PNG", false, true),
+        ("backup.gz", false, false),
+        ("folder.png", true, false),
+    ] {
+        let row = entry(name, directory, 1, None);
+        assert_eq!(
+            crate::panel::facet_matches(&row, &facets, SystemTime::UNIX_EPOCH),
+            expected
+        );
+        assert_eq!(query.matches(&row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn combined_panel_categories_match_either_kind_in_saved_search() {
+    let facets = crate::panel::FacetSet {
+        kinds: [false, true, false, false, true, false, false, false],
+        ..Default::default()
+    };
+    let query = from_panel_filter("", &facets);
+    for (name, expected) in [("photo.png", true), ("notes.txt", true), ("main.rs", false)] {
+        let row = entry(name, false, 1, None);
+        assert_eq!(
+            crate::panel::facet_matches(&row, &facets, SystemTime::UNIX_EPOCH),
+            expected
+        );
+        assert_eq!(query.matches(&row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn empty_files_panel_filter_excludes_folders_in_saved_search() {
+    let query = from_panel_filter(
+        "",
+        &crate::panel::FacetSet {
+            kind: Some(crate::panel::KindFacet::EmptyFiles),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        query.predicates,
+        [Predicate::FilesOnly, Predicate::MaxSize(0)]
+    );
+    assert!(query.matches(&entry("empty.txt", false, 0, None), SystemTime::UNIX_EPOCH));
+    assert!(!query.matches(&entry("folder", true, 0, None), SystemTime::UNIX_EPOCH));
+    assert!(!query.matches(&entry("full.txt", false, 1, None), SystemTime::UNIX_EPOCH));
+}
+
+#[test]
 fn panel_filter_converts_to_smart_folder_query() {
     let facets = crate::panel::FacetSet {
         kind: Some(crate::panel::KindFacet::Images),
+        kinds: [false; 8],
+        extensions: Default::default(),
+        excluded_extensions: Default::default(),
+        excluded_names: Default::default(),
+        excluded_directories: Default::default(),
         min_size: Some(1 << 20),
+        permissions: None,
+        owner_uid: None,
+        group_gid: None,
+        max_size: Some(100 << 20),
+        min_allocated: None,
+        max_allocated: None,
+        min_links: None,
+        max_links: None,
+        accessed_after: None,
+        accessed_before: None,
+        created_after: None,
+        created_before: None,
+        changed_after: None,
+        changed_before: None,
+        modified_after: None,
+        modified_before: None,
         max_age_days: Some(7),
         min_age_days: Some(30),
     };
@@ -2518,8 +2821,84 @@ fn panel_filter_converts_to_smart_folder_query() {
             Predicate::NameFilter("raw".into()),
             Predicate::Kind(Kind::Image),
             Predicate::MinSize(1 << 20),
+            Predicate::MaxSize(100 << 20),
             Predicate::MaxAgeDays(7),
             Predicate::MinAgeDays(30),
         ]
     );
+}
+
+
+#[test]
+fn search_path_globs_anchor_to_the_root_and_round_trip_quoted_patterns() {
+    let root = Path::new("/scope");
+    let query = Query::parse(
+        r#"case:smart pathglob:"Team files/**/*.txt" notpathglob:**/draft?.txt"#,
+        MatchMode::Exact,
+    ).unwrap();
+    assert_eq!(Query::parse(&query.to_expression(), MatchMode::Exact).unwrap(), query);
+    assert!(query.case_sensitive());
+    let direct = compile_search_path_mask("*.txt", false).unwrap();
+    assert!(direct.matches_path(Path::new("/scope/REPORT.TXT"), root));
+    assert!(!direct.matches_path(Path::new("/scope/sub/report.txt"), root));
+    let recursive = compile_search_path_mask("**/*.txt", false).unwrap();
+    assert!(recursive.matches_path(Path::new("/scope/report.txt"), root));
+    assert!(recursive.matches_path(Path::new("/scope/sub/report.txt"), root));
+    assert!(!recursive.matches_path(Path::new("/outside/report.txt"), root));
+    assert!(Query::parse("pathglob:../*.txt", MatchMode::Exact).is_err());
+    let folded = Query::parse("case:smart name:report ipathglob:**/REPORT.TXT notipathglob:**/OLD/**", MatchMode::Exact).unwrap();
+    assert!(!folded.case_sensitive());
+    assert_eq!(Query::parse(&folded.to_expression(), MatchMode::Exact).unwrap(), folded);
+}
+
+#[test]
+fn search_date_accepts_signed_unix_seconds_and_rejects_invalid_values() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    assert_eq!(parse_search_time("@0").unwrap(), UNIX_EPOCH);
+    assert_eq!(parse_search_time("@-1").unwrap(), UNIX_EPOCH - Duration::from_secs(1));
+    assert_eq!(parse_search_time("@1").unwrap(), UNIX_EPOCH + Duration::from_secs(1));
+    for value in ["@", "@1.5", "@9223372036854775808", "@yesterday"] {
+        assert!(Query::parse(&format!("after:{value}"), MatchMode::Exact).is_err());
+    }
+    let query = Query::parse(
+        "after:@-1 before:@1 accessed-after:@0 created-before:@1 changed-after:@0",
+        MatchMode::Exact,
+    ).unwrap();
+    assert_eq!(Query::parse(&query.to_expression(), MatchMode::Exact).unwrap().predicates, query.predicates);
+}
+
+#[test]
+fn compound_age_durations_roundtrip_as_exact_seconds() {
+    for input in ["age:2h30m", r#"age:"2 hours 30 minutes""#] {
+        let query = Query::parse(input, MatchMode::Exact).unwrap();
+        assert_eq!(query.to_expression(), "age:<=9000s");
+        assert_eq!(
+            Query::parse(&query.to_expression(), MatchMode::Exact).unwrap().predicates,
+            query.predicates,
+        );
+    }
+    let query = Query::parse("age:>1w2d3h", MatchMode::Exact).unwrap();
+    assert_eq!(query.to_expression(), "age:>788400s");
+    for input in ["age:2h30", "age:2h+30m", "age:18446744073709551615s1s", "age:1h2fortnights"] {
+        assert!(Query::parse(input, MatchMode::Exact).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn owner_query_combines_user_and_group_and_preserves_negation() {
+    let query = Query::parse("owner:501:!20 owner::80", MatchMode::Exact).unwrap();
+    assert_eq!(query.to_expression(), "uid:501 gid:!20 gid:80");
+    assert!(Query::parse("owner::", MatchMode::Exact).is_err());
+    assert!(Query::parse("owner:501:20:40", MatchMode::Exact).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_query_resolves_native_account_names() {
+    assert_eq!(
+        Query::parse("owner:root:!20", MatchMode::Exact).unwrap().to_expression(),
+        "uid:0 gid:!20",
+    );
+    assert!(Query::parse("owner:__commander_nonexistent_account_231__", MatchMode::Exact).is_err());
 }

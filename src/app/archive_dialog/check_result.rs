@@ -8,7 +8,7 @@ pub(super) struct CheckResultActions {
     pub(super) select_content_groups: bool,
     pub(super) select_content_group: Option<(usize, bool)>,
     pub(super) select_shown_groups: Option<(Vec<usize>, bool)>,
-    pub(super) select_redundant_groups: Option<Option<usize>>,
+    pub(super) select_redundant_groups: Option<Option<Vec<usize>>>,
     pub(super) copy_check_report: Option<Result<String, String>>,
 }
 
@@ -79,6 +79,15 @@ pub(super) fn check_result_ui(ui: &mut egui::Ui, state: &mut ArchiveState) -> Ch
             }
             ui.small("Extra payload assumes one keeper per group; not compressed disk savings.");
             ui.horizontal_wrapped(|ui| {
+                let copies = ui
+                    .add_enabled(
+                        keep_valid && !order.is_empty() && state.content_group_view.error.is_none(),
+                        egui::Button::new("Select copies in shown groups"),
+                    )
+                    .on_hover_text("Apply the current keeper rules to every filtered group across all pages.");
+                if copies.clicked() {
+                    actions.select_redundant_groups = Some(Some(order.clone()));
+                }
                 for (select,label) in [(true,"Select shown groups"),(false,"Deselect shown groups")] {
                     let button=ui.add_enabled(!order.is_empty() && state.content_group_view.error.is_none(),egui::Button::new(label))
                         .on_hover_text("Change every member of the currently shown groups, including members that do not match the search and other group pages. Hidden groups and unrelated selections remain unchanged. Does not apply keeper rules or change files.");
@@ -124,7 +133,7 @@ pub(super) fn check_result_ui(ui: &mut egui::Ui, state: &mut ArchiveState) -> Ch
                     let redundant=ui.add_enabled(keep_valid,egui::Button::new(format!("Select copies; keep {}",state.content_keep.label())).small()).on_hover_text("Apply the configured keep count and keep order to this group. Kept entries are deselected; other groups and unrelated selections stay unchanged. Includes hidden members and every page. No files are changed.");
                     #[cfg(feature="visual-qa")]
                     ui.ctx().data_mut(|d|{d.insert_temp(egui::Id::new(("archive-select-redundant-group",_rank)),redundant.rect);d.insert_temp(egui::Id::new(("archive-select-redundant-group-enabled",_rank)),redundant.enabled());});
-                    if redundant.clicked(){actions.select_redundant_groups=Some(Some(_rank));}
+                    if redundant.clicked(){actions.select_redundant_groups=Some(Some(vec![_rank]));}
                     for (format,label) in [(crate::archive_check_export::Format::Text,"Copy group report"),(crate::archive_check_export::Format::Json,"Copy group JSON"),(crate::archive_check_export::Format::Csv,"Copy group CSV")] {
                         let button=ui.small_button(label).on_hover_text("Copy every retained member of this group, including other pages. Scan totals remain complete-scan metadata; the report identifies this group's original index.");
                         #[cfg(feature="visual-qa")]

@@ -297,6 +297,8 @@ pub enum ContextMenuResult {
     GetInfoRequested,
     RevealRequested,
     CopyPathRequested,
+    SearchFolderRequested,
+    FindFolderTabsRequested,
     MoveToTrashRequested,
     RenameRequested,
     DeferredActionRequested(ContextMenuAction),

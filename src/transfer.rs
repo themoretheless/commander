@@ -35,6 +35,10 @@ pub enum OverwritePolicy {
     /// Write the incoming entry under a fresh "name copy" name, keeping the
     /// existing destination intact (Finder's "Keep Both").
     KeepBoth,
+    /// Replace a captured destination file, refusing a missing landing.
+    OverwriteExisting,
+    /// Only replace a regular file if its captured timestamp predates the source.
+    OverwriteOlder,
 }
 
 /// Copy strategy.

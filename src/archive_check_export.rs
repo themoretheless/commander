@@ -51,6 +51,8 @@ struct JsonReport<'a> {
     strict_headers: Option<bool>,
     members: Option<usize>,
     decoded_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_scope: Option<&'static str>,
     error: Option<&'a str>,
     content_comparison: Option<&'static str>,
     content_groups: Option<Vec<&'a crate::archive_check::ContentGroup>>,
@@ -153,6 +155,7 @@ fn format_scoped(
     } else {
         "incomplete"
     };
+    let member_scope = result.as_ref().ok().and_then(|report| report.member_scope);
     let at = recorded_at.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     let group_index = if let Scope::One(rank) = scope {
         Some(rank)
@@ -223,6 +226,7 @@ fn format_scoped(
                 strict_headers: strict,
                 members,
                 decoded_bytes: decoded,
+                scan_scope: member_scope.map(crate::archive_check::MemberCheckScope::export_name),
                 error,
                 content_comparison: groups.as_ref().map(|_| "sha256_and_size"),
                 content_groups: groups
@@ -266,7 +270,10 @@ fn format_scoped(
             ])
             .map_err(|e| e.to_string())?;
             let scope = match scope {
-                Scope::All => "all_scan",
+                Scope::All => member_scope.map_or(
+                    "all_scan",
+                    crate::archive_check::MemberCheckScope::export_name,
+                ),
                 Scope::One(_) => "single_group",
                 Scope::Shown(_) => "shown_groups",
             };
@@ -322,6 +329,9 @@ fn format_scoped(
                 .map_err(|e| e.to_string())?;
             serde_json::to_writer(&mut output, path_text).map_err(|e| e.to_string())?;
             write!(&mut output,"\nFormat: {}\nRecorded at: {}\nStatus: {status}\nStrict ZIP headers: {}\nMembers: {}\nDecoded bytes: {}\n",kind.unwrap_or("unavailable"),at.as_deref().unwrap_or("unavailable"),strict.map(|v|v.to_string()).as_deref().unwrap_or("unavailable"),members.map(|v|v.to_string()).as_deref().unwrap_or("unavailable"),decoded.map(|v|v.to_string()).as_deref().unwrap_or("unavailable")).map_err(|e|e.to_string())?;
+            if let Some(scope) = member_scope {
+                writeln!(&mut output, "Scope: {}", scope.label()).map_err(|e| e.to_string())?;
+            }
             if let Some(rank) = group_index {
                 writeln!(
                     &mut output,
@@ -386,6 +396,7 @@ mod tests {
     fn grouped_report() -> Result<Report, String> {
         Ok(Report {
             kind: crate::archive::ArchiveKind::Zip,
+            member_scope: None,
             members: 2,
             decoded: 6,
             strict_headers: true,
@@ -877,6 +888,7 @@ mod tests {
     fn successful_report_exports_actual_mode_counts_and_timestamp() {
         let report = Ok(Report {
             kind: crate::archive::ArchiveKind::Zip,
+            member_scope: None,
             members: 2,
             decoded: 8704,
             strict_headers: true,

@@ -5,9 +5,9 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 mod tar_archive;
 pub use tar_archive::*;
@@ -49,6 +49,7 @@ impl ArchiveKind {
 /// Central-directory metadata, available without opening or decoding payloads.
 #[derive(Clone, Debug)]
 pub struct ZipMemberInfo {
+    pub comment: String,
     pub compression: String,
     pub encrypted: bool,
     pub encryption: String,
@@ -82,6 +83,7 @@ pub struct ArchiveMember {
 
 #[derive(Clone, Debug)]
 pub struct ArchiveListing {
+    pub zip_comment: Box<[u8]>,
     pub tree: Result<Arc<crate::archive_tree::Tree>, String>,
     pub kind: ArchiveKind,
     pub members: Vec<ArchiveMember>,
@@ -108,6 +110,7 @@ pub struct SearchBudget {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VisitSummary {
+    zip_comment: Box<[u8]>,
     pub declared_members: usize,
     pub declared_uncompressed_bytes: u128,
     pub emitted: usize,
@@ -122,7 +125,9 @@ pub struct VisitSummary {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtractReport {
     pub extracted: usize,
+    pub renamed: usize,
     pub skipped_dirs: usize,
+    pub skipped_links: usize,
     pub skipped_existing: usize,
     pub errors: Vec<String>,
 }
@@ -161,6 +166,12 @@ pub fn virtual_member_path(archive: &Path, member: &Path) -> PathBuf {
     PathBuf::from(archive_marker).join(member)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchContent {
+    None,
+    Text(crate::search_text::ReadOptions),
+}
+
 pub fn visit_members(
     archive_path: &Path,
     needs_content: bool,
@@ -176,6 +187,36 @@ pub fn visit_members_with_password(
     needs_content: bool,
     budget: &mut SearchBudget,
     password: Option<&[u8]>,
+    cancelled: impl Fn() -> bool,
+    emit: impl FnMut(SearchMember) -> bool,
+) -> Result<VisitSummary, String> {
+    visit_members_with_content(
+        archive_path,
+        if needs_content { SearchContent::Text(Default::default()) } else { SearchContent::None },
+        budget,
+        password,
+        cancelled,
+        emit,
+    )
+}
+
+pub(crate) fn visit_members_with_content(
+    archive_path: &Path,
+    content: SearchContent,
+    budget: &mut SearchBudget,
+    password: Option<&[u8]>,
+    cancelled: impl Fn() -> bool,
+    emit: impl FnMut(SearchMember) -> bool,
+) -> Result<VisitSummary, String> {
+    visit_archive_members(archive_path, content, budget, password, false, cancelled, emit)
+}
+
+fn visit_archive_members(
+    archive_path: &Path,
+    search_content: SearchContent,
+    budget: &mut SearchBudget,
+    password: Option<&[u8]>,
+    include_comments: bool,
     cancelled: impl Fn() -> bool,
     mut emit: impl FnMut(SearchMember) -> bool,
 ) -> Result<VisitSummary, String> {
@@ -200,7 +241,7 @@ pub fn visit_members_with_password(
             return visit_tar(
                 archive_path,
                 kind,
-                needs_content,
+                search_content,
                 MAX_TAR_STREAM_BYTES,
                 budget,
                 cancelled,
@@ -237,10 +278,16 @@ pub fn visit_members_with_password(
     }
 
     let mut summary = VisitSummary {
+        zip_comment: if include_comments {
+            archive.comment().into()
+        } else {
+            Box::default()
+        },
         declared_members: archive.len(),
         declared_uncompressed_bytes: archive.decompressed_size().unwrap_or_default(),
         ..Default::default()
     };
+    let mut comment_budget = if include_comments { 256 * 1024 } else { 0 };
     for index in 0..archive.len() {
         if cancelled() {
             summary.cancelled = true;
@@ -292,6 +339,7 @@ pub fn visit_members_with_password(
                 size: raw.size(),
                 compressed_size: raw.compressed_size(),
                 zip_info: Some(ZipMemberInfo {
+                    comment: member_comment(raw.comment(), &mut comment_budget),
                     compression: if raw.compression() == zip::CompressionMethod::LZMA {
                         "Lzma".into()
                     } else if raw.compression() == zip::CompressionMethod::XZ {
@@ -314,8 +362,8 @@ pub fn visit_members_with_password(
             }
         };
 
-        let content = if needs_content && !member.is_dir {
-            match read_member_text(&mut archive, &member, budget, password) {
+        let content = if let SearchContent::Text(options) = search_content && !member.is_dir {
+            match read_member_text(&mut archive, &member, budget, password, options) {
                 Ok(Some(content)) => Some(content),
                 Ok(None) | Err(_) => {
                     summary.content_skipped += 1;
@@ -367,6 +415,7 @@ fn read_member_text<R: Read + std::io::Seek>(
     member: &ArchiveMember,
     budget: &mut SearchBudget,
     password: Option<&[u8]>,
+    options: crate::search_text::ReadOptions,
 ) -> Result<Option<Arc<str>>, String> {
     if matches!(
         member.file_type_bits,
@@ -385,11 +434,11 @@ fn read_member_text<R: Read + std::io::Seek>(
     let result = file.take(read_limit + 1).read_to_end(&mut bytes);
     budget.content_bytes = budget.content_bytes.saturating_add(bytes.len() as u64);
     result.map_err(|error| format!("Could not decompress archive member: {error}"))?;
-    if bytes.len() as u64 > read_limit || crate::search_text::binary_head(&bytes) {
+    if bytes.len() as u64 > read_limit || options.rejects(&bytes) {
         return Ok(None);
     }
     Ok(Some(Arc::from(
-        crate::search_text::decode(&bytes).into_owned(),
+        options.encoding.decode(&bytes).into_owned(),
     )))
 }
 
@@ -398,15 +447,34 @@ fn suspicious_ratio(size: u64, compressed_size: u64) -> bool {
         && (compressed_size == 0 || size / compressed_size.max(1) > MAX_COMPRESSION_RATIO)
 }
 
+fn member_comment(text: &str, budget: &mut usize) -> String {
+    let limit = (*budget).min(2048);
+    if limit == 0 || text.is_empty() {
+        return String::new();
+    }
+    let comment = if text.len() <= limit {
+        text.to_owned()
+    } else if limit >= '…'.len_utf8() {
+        let end = text.floor_char_boundary(limit - '…'.len_utf8());
+        format!("{}…", &text[..end])
+    } else {
+        String::new()
+    };
+    *budget -= comment.len();
+    comment
+}
+
 fn list_archive(path: PathBuf, cancelled: &AtomicBool) -> Result<ArchiveListing, String> {
     let kind =
         kind_of(&path).ok_or_else(|| format!("Unsupported archive format: {}", path.display()))?;
     let mut budget = SearchBudget::default();
     let mut members = Vec::new();
-    let summary = visit_members(
+    let summary = visit_archive_members(
         &path,
-        false,
+        SearchContent::None,
         &mut budget,
+        None,
+        true,
         || cancelled.load(Ordering::Acquire),
         |member| {
             members.push(member.member);
@@ -422,6 +490,7 @@ fn list_archive(path: PathBuf, cancelled: &AtomicBool) -> Result<ArchiveListing,
         return Err("Archive listing cancelled".into());
     }
     Ok(ArchiveListing {
+        zip_comment: summary.zip_comment,
         tree,
         kind,
         members,
@@ -433,6 +502,7 @@ fn list_archive(path: PathBuf, cancelled: &AtomicBool) -> Result<ArchiveListing,
     })
 }
 
+#[cfg(test)]
 pub fn extract_members(
     archive_path: &Path,
     dest_dir: &Path,
@@ -444,6 +514,7 @@ pub fn extract_members(
 
 /// Extract using an ephemeral password. The caller owns the password lifetime;
 /// reports contain member names and decoder errors, never password contents.
+#[cfg(test)]
 pub fn extract_members_with_password(
     archive_path: &Path,
     dest_dir: &Path,
@@ -451,8 +522,38 @@ pub fn extract_members_with_password(
     cancelled: &AtomicBool,
     password: Option<&[u8]>,
 ) -> Result<ExtractReport, String> {
+    extract_with_options(
+        archive_path,
+        dest_dir,
+        member_indexes,
+        cancelled,
+        password,
+        ExtractOptions::default(),
+        None,
+    )
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtractOptions {
+    pub rename_existing: bool,
+    pub flatten: bool,
+}
+
+fn extract_with_options(
+    archive_path: &Path,
+    dest_dir: &Path,
+    member_indexes: &[usize],
+    cancelled: &AtomicBool,
+    password: Option<&[u8]>,
+    options: ExtractOptions,
+    progress: Option<&ExtractProgressState>,
+) -> Result<ExtractReport, String> {
     if member_indexes.is_empty() {
         return Ok(ExtractReport::default());
+    }
+    let kind = kind_of(archive_path);
+    if options.flatten && kind != Some(ArchiveKind::Zip) {
+        return Err("Extraction without folders is available for ZIP archives only".into());
     }
     fs::create_dir_all(dest_dir).map_err(|error| {
         format!(
@@ -460,17 +561,29 @@ pub fn extract_members_with_password(
             dest_dir.display()
         )
     })?;
-    match kind_of(archive_path) {
-        Some(ArchiveKind::Zip) => {
-            extract_zip_members(archive_path, dest_dir, member_indexes, cancelled, password)
-        }
+    match kind {
+        Some(ArchiveKind::Zip) => extract_zip_members(
+            archive_path,
+            dest_dir,
+            member_indexes,
+            cancelled,
+            password,
+            options,
+            progress,
+        ),
         Some(
             ArchiveKind::TarGz
             | ArchiveKind::TarBz2
             | ArchiveKind::TarXz
             | ArchiveKind::TarZstd
             | ArchiveKind::Tar,
-        ) => extract_tar_members(archive_path, dest_dir, member_indexes, cancelled),
+        ) => extract_tar_members(
+            archive_path,
+            dest_dir,
+            member_indexes,
+            cancelled,
+            progress.map(|progress| &progress.tar_stage),
+        ),
         None => Err(format!(
             "Unsupported archive format: {}",
             archive_path.display()
@@ -478,12 +591,69 @@ pub fn extract_members_with_password(
     }
 }
 
+#[derive(Default)]
+struct ExtractProgressState {
+    zip: Mutex<ZipExtractProgress>,
+    zip_bytes_written: AtomicU64,
+    tar_stage: AtomicUsize,
+}
+
+#[derive(Default)]
+struct ZipExtractProgress {
+    processed: usize,
+    current: Option<String>,
+}
+
 pub struct ExtractRun {
+    progress: Arc<ExtractProgressState>,
+    zip_total: Option<usize>,
     receiver: Receiver<Result<ExtractReport, String>>,
     cancelled: Arc<AtomicBool>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExtractProgress {
+    Zip {
+        processed: usize,
+        total: usize,
+        current: Option<String>,
+        bytes_written: u64,
+    },
+    Tar(TarExtractStage),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum TarExtractStage {
+    Reading = 0,
+    Decoding = 1,
+    Extracting = 2,
+}
+
 impl ExtractRun {
+    pub fn progress(&self) -> ExtractProgress {
+        if let Some(total) = self.zip_total {
+            let progress = self
+                .progress
+                .zip
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            ExtractProgress::Zip {
+                processed: progress.processed,
+                total,
+                current: progress.current.clone(),
+                bytes_written: self.progress.zip_bytes_written.load(Ordering::Relaxed),
+            }
+        } else {
+            let value = self.progress.tar_stage.load(Ordering::Relaxed);
+            ExtractProgress::Tar(match value {
+                1 => TarExtractStage::Decoding,
+                2 => TarExtractStage::Extracting,
+                _ => TarExtractStage::Reading,
+            })
+        }
+    }
+
     pub fn try_recv(&self) -> Result<Result<ExtractReport, String>, TryRecvError> {
         self.receiver.try_recv()
     }
@@ -495,32 +665,58 @@ impl Drop for ExtractRun {
     }
 }
 
+pub enum ExtractTarget {
+    Folder(PathBuf),
+    NewFolder(PathBuf),
+}
+
 pub fn start_extract(
     archive: PathBuf,
-    dest: PathBuf,
+    target: ExtractTarget,
     member_indexes: Vec<usize>,
     password: Option<zeroize::Zeroizing<String>>,
+    options: ExtractOptions,
     notify: Notify,
 ) -> ExtractRun {
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = Arc::clone(&cancelled);
+    let zip_total = (kind_of(&archive) == Some(ArchiveKind::Zip)).then_some(member_indexes.len());
+    let progress = Arc::new(ExtractProgressState::default());
+    let worker_progress = Arc::clone(&progress);
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = if let Some(password) = password {
-            extract_members_with_password(
+        let result = (|| {
+            let dest = match target {
+                ExtractTarget::Folder(path) => path,
+                ExtractTarget::NewFolder(path) => {
+                    if member_indexes.is_empty() || worker_cancelled.load(Ordering::Acquire) {
+                        return Ok(ExtractReport::default());
+                    }
+                    fs::create_dir(&path).map_err(|error| {
+                        format!(
+                            "Could not create new extract folder {}: {error}",
+                            path.display()
+                        )
+                    })?;
+                    path
+                }
+            };
+            extract_with_options(
                 &archive,
                 &dest,
                 &member_indexes,
                 &worker_cancelled,
-                Some(password.as_bytes()),
+                password.as_ref().map(|value| value.as_bytes()),
+                options,
+                Some(&worker_progress),
             )
-        } else {
-            extract_members(&archive, &dest, &member_indexes, &worker_cancelled)
-        };
+        })();
         let _ = sender.send(result);
         notify();
     });
     ExtractRun {
+        progress,
+        zip_total,
         receiver,
         cancelled,
     }

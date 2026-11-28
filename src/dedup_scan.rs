@@ -188,6 +188,7 @@ pub fn spawn_filtered_at(
         Some(candidates),
         Some(RootScan {
             paths: vec![root],
+            excluded: Vec::new(),
             cross_only: false,
             fresh: false,
         }),
@@ -217,6 +218,7 @@ pub fn spawn_filtered(
         notify,
     )
 }
+#[cfg(test)]
 pub fn spawn_tree_filtered(
     root: PathBuf,
     sizes: SizeRange,
@@ -229,6 +231,7 @@ pub fn spawn_tree_filtered(
 }
 
 /// Fresh enumeration of a union of roots; bounds are relative to each root.
+#[cfg(test)]
 pub fn spawn_roots_filtered(
     roots: Vec<PathBuf>,
     sizes: SizeRange,
@@ -240,6 +243,7 @@ pub fn spawn_roots_filtered(
     spawn_roots_selected(roots, sizes, names, max_depth, min_copies, false, notify)
 }
 
+#[cfg(test)]
 pub fn spawn_roots_selected(
     roots: Vec<PathBuf>,
     sizes: SizeRange,
@@ -249,13 +253,8 @@ pub fn spawn_roots_selected(
     cross_only: bool,
     notify: impl Fn() + Send + 'static,
 ) -> DupScan {
-    spawn_work(
-        None,
-        Some(RootScan {
-            paths: roots,
-            cross_only,
-            fresh: true,
-        }),
+    spawn_roots_with_exclusions(
+        RootScan::fresh(roots, Vec::new(), cross_only),
         sizes,
         names,
         max_depth,
@@ -263,10 +262,38 @@ pub fn spawn_roots_selected(
         notify,
     )
 }
-struct RootScan {
+
+pub(crate) fn spawn_roots_with_exclusions(
+    roots: RootScan,
+    sizes: SizeRange,
+    names: crate::duplicate_name_filter::Filter,
+    max_depth: Option<u32>,
+    min_copies: MinCopies,
+    notify: impl Fn() + Send + 'static,
+) -> DupScan {
+    spawn_work(None, Some(roots), sizes, names, max_depth, min_copies, notify)
+}
+
+pub(crate) struct RootScan {
     fresh: bool,
     paths: Vec<PathBuf>,
+    excluded: Vec<PathBuf>,
     cross_only: bool,
+}
+
+impl RootScan {
+    pub(crate) fn fresh(paths: Vec<PathBuf>, excluded: Vec<PathBuf>, cross_only: bool) -> Self {
+        Self {
+            fresh: true,
+            paths,
+            excluded,
+            cross_only,
+        }
+    }
+
+    fn excludes(&self, path: &std::path::Path) -> bool {
+        self.excluded.iter().any(|folder| path.starts_with(folder))
+    }
 }
 
 /// Assign overlapping paths to the most specific root, as the UI labels do.
@@ -342,7 +369,7 @@ fn spawn_work(
     std::thread::spawn(move || {
         let mut candidates = match roots.as_ref().filter(|r| r.fresh) {
             Some(roots) => tree_candidates_roots(
-                &roots.paths,
+                roots,
                 sizes,
                 &names,
                 max_depth,
@@ -431,7 +458,7 @@ fn tree_candidates_filtered(
     issues: &AtomicUsize,
 ) -> Vec<FileEntry> {
     tree_candidates_roots(
-        &[root.to_path_buf()],
+        &RootScan::fresh(vec![root.to_path_buf()], Vec::new(), false),
         sizes,
         names,
         max_depth,
@@ -440,7 +467,7 @@ fn tree_candidates_filtered(
     )
 }
 fn tree_candidates_roots(
-    roots: &[PathBuf],
+    roots: &RootScan,
     sizes: SizeRange,
     names: &crate::duplicate_name_filter::Filter,
     max_depth: Option<u32>,
@@ -452,11 +479,11 @@ fn tree_candidates_roots(
     }
     let mut pending = Vec::new();
     let mut unique_roots = std::collections::HashSet::new();
-    for root in roots {
+    for root in &roots.paths {
         if cancelled.load(Ordering::Acquire) {
             return Vec::new();
         }
-        if !unique_roots.insert(root.clone()) {
+        if roots.excludes(root) || !unique_roots.insert(root.clone()) {
             continue;
         }
         if std::fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir()) {
@@ -510,6 +537,9 @@ fn tree_candidates_roots(
                 }
             };
             let path = entry.path();
+            if roots.excludes(&path) {
+                continue;
+            }
             let meta = match std::fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
                 Err(_) => {
@@ -648,6 +678,35 @@ mod tests {
     fn entry(path: PathBuf) -> FileEntry {
         let meta = std::fs::metadata(&path).unwrap();
         FileEntry::from_meta(path, &meta).unwrap()
+    }
+
+    #[test]
+    fn excluded_folders_skip_descendants_and_overlapping_roots_before_hashing() {
+        let temp = TempDir::new();
+        let first = temp.file("a.txt", "same");
+        let sibling = temp.file("skip-copy/b.txt", "same");
+        temp.file("skip/c.txt", "same");
+        temp.file("skip/deep/d.txt", "same");
+        let excluded = temp.path().join("skip");
+        let scan = spawn_roots_with_exclusions(
+            RootScan::fresh(
+                vec![temp.path().to_path_buf(), excluded.join("deep")],
+                vec![excluded],
+                false,
+            ),
+            SizeRange::default(),
+            Default::default(),
+            None,
+            MinCopies::default(),
+            || {},
+        );
+        let groups = finish(&scan);
+        assert_eq!(scan.total(), 2);
+        assert_eq!(scan.hashed(), 2);
+        assert_eq!(scan.issues(), 0);
+        assert_eq!(groups.len(), 1);
+        let paths: Vec<_> = groups[0].files.iter().map(|file| &file.path).collect();
+        assert_eq!(paths, [&first, &sibling]);
     }
 
     #[test]

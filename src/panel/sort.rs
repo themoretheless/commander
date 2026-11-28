@@ -31,7 +31,7 @@ fn name_cmp(a: &FileEntry, b: &FileEntry, config: ViewConfig) -> Ordering {
 
 /// Borrow normalized name keys without allocating during comparison. Directory
 /// names keep their dots; files lose only their final extension.
-fn stem_key(key: &str, directory: bool) -> &str {
+pub(super) fn stem_key(key: &str, directory: bool) -> &str {
     if directory {
         key
     } else {
@@ -63,6 +63,14 @@ fn stem_cmp(a: &FileEntry, b: &FileEntry, config: ViewConfig) -> Ordering {
             stem_key(&b.name_lower, b.is_dir),
         )
     })
+}
+
+fn random_order_key(path: &std::path::Path, seed: u64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::hash::DefaultHasher::new();
+    seed.hash(&mut hash);
+    path.hash(&mut hash);
+    hash.finish()
 }
 
 pub(super) fn sort_entries(entries: &mut [FileEntry], config: ViewConfig) {
@@ -120,12 +128,31 @@ pub(super) fn sort_entries_with_sizes(
                 _ => {}
             }
         }
+        let observed_number = |entry: &FileEntry| match config.sort_column() {
+            SortColumn::Permissions => entry.lexical_unix_mode().map(u64::from),
+            SortColumn::Owner => entry.owner_uid,
+            SortColumn::Group => entry.owner_gid,
+            _ => None,
+        };
+        if matches!(config.sort_column(), SortColumn::Permissions | SortColumn::Owner | SortColumn::Group) {
+            match (observed_number(a), observed_number(b)) {
+                (Some(_), None) => return Ordering::Less,
+                (None, Some(_)) => return Ordering::Greater,
+                _ => {}
+            }
+        }
         let primary = match config.sort_column() {
+            SortColumn::Permissions | SortColumn::Owner | SortColumn::Group => {
+                observed_number(a).cmp(&observed_number(b))
+            }
             SortColumn::HardLinks => a.hard_link_count().cmp(&b.hard_link_count()),
             SortColumn::Inode => a.inode_sort_key().cmp(&b.inode_sort_key()),
             SortColumn::Allocated => a.allocated_bytes().cmp(&b.allocated_bytes()),
             SortColumn::Name => name_cmp(a, b, config),
             SortColumn::Stem => stem_cmp(a, b, config),
+            SortColumn::Random => random_order_key(&a.path, config.random_order_seed())
+                .cmp(&random_order_key(&b.path, config.random_order_seed())),
+            SortColumn::NameLength => a.name_byte_len().cmp(&b.name_byte_len()),
             SortColumn::Size => sizes
                 .map_or(a.size, |sizes| sizes.display_size(a))
                 .cmp(&sizes.map_or(b.size, |sizes| sizes.display_size(b))),
@@ -154,6 +181,78 @@ pub(super) fn sort_entries_with_sizes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_sort_is_stable_for_a_seed_and_preserves_folder_groups() {
+        let entries: Vec<_> = (0..24)
+            .map(|index| named(&format!("row{index}"), index < 4, 1))
+            .collect();
+        let config = ViewConfig::default()
+            .with_sort(SortColumn::Random, SortOrder::Asc)
+            .with_random_order_seed(42);
+        let first = sorted(entries.clone(), config);
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        assert_eq!(sorted(reversed, config), first);
+        assert_ne!(sorted(entries, config.with_random_order_seed(99)), first);
+        assert!(first[..4].iter().all(|name| ["row0", "row1", "row2", "row3"].contains(&name.as_str())));
+    }
+
+    #[test]
+    fn filename_length_sorts_encoded_bytes_and_keeps_name_ties_ascending() {
+        let rows = vec![named("bbb", false, 1), named("é", false, 1), named("aa", false, 1)];
+        for (order, expected) in [
+            (SortOrder::Asc, ["aa", "é", "bbb"]),
+            (SortOrder::Desc, ["bbb", "aa", "é"]),
+        ] {
+            let mut entries = rows.clone();
+            sort_entries(&mut entries, ViewConfig::default().with_sort(SortColumn::NameLength, order));
+            assert_eq!(entries.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn ownership_sort_uses_numeric_ids_and_keeps_unknowns_last() {
+        let mut a = named("a", false, 1);
+        a.owner_uid = Some(9);
+        a.owner_gid = Some(20);
+        let mut b = named("b", false, 1);
+        b.owner_uid = Some(10);
+        b.owner_gid = Some(2);
+        for (column, order, expected) in [
+            (SortColumn::Owner, SortOrder::Asc, ["a", "b", "unknown"]),
+            (SortColumn::Group, SortOrder::Asc, ["b", "a", "unknown"]),
+            (SortColumn::Group, SortOrder::Desc, ["a", "b", "unknown"]),
+        ] {
+            let mut rows = vec![named("unknown", false, 1), a.clone(), b.clone()];
+            sort_entries(&mut rows, ViewConfig::default().with_sort(column, order));
+            assert_eq!(rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_sort_orders_octal_bits_and_keeps_missing_modes_last() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut low = named("low", false, 1);
+        low.permissions = Some(std::fs::Permissions::from_mode(0o0600));
+        let mut high = named("high", false, 1);
+        high.permissions = Some(std::fs::Permissions::from_mode(0o4755));
+        let mut unknown = named("unknown", false, 1);
+        unknown.permissions = None;
+        for (order, expected) in [
+            (SortOrder::Asc, ["low", "high", "unknown"]),
+            (SortOrder::Desc, ["high", "low", "unknown"]),
+        ] {
+            let mut rows = vec![unknown.clone(), high.clone(), low.clone()];
+            sort_entries(
+                &mut rows,
+                ViewConfig::default().with_sort(SortColumn::Permissions, order),
+            );
+            assert_eq!(rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), expected);
+        }
+    }
 
     #[test]
     fn hard_link_count_sort_distinguishes_zero_unknown_full_width_and_name_ties() {

@@ -1,6 +1,6 @@
 //! Debounced, binding-checked directory probing for the go-to-path dialog.
 
-use crate::pathname::{DirInputError, DirectoryProbePort, parse_dir_input};
+use crate::pathname::{DirInputError, DirectoryProbePort, ProbedLocation, parse_dir_input};
 use crate::workload::{
     AbandonReason, AdmissionError, Priority, TaskHandle, TaskKind, TaskSpec, WorkloadHandle,
 };
@@ -20,6 +20,7 @@ pub enum ProbeStatus {
     Busy,
     Checking,
     Valid,
+    ValidEntry,
     Error(DirInputError),
     WorkerFailed(String),
 }
@@ -33,6 +34,7 @@ impl ProbeStatus {
             // A full sentence: this feeds a polite live region, where a bare
             // "\u{2713} folder" was read out as "check mark folder".
             Self::Valid => "Folder found. Press Enter to open it.".to_string(),
+            Self::ValidEntry => "Item found. Press Enter to show it in its folder.".to_string(),
             Self::Error(error) => error.to_string(),
             Self::WorkerFailed(message) => message.clone(),
         }
@@ -51,7 +53,7 @@ struct ProbeBinding {
 enum WorkerEvent {
     Completed {
         binding: ProbeBinding,
-        outcome: Result<PathBuf, DirInputError>,
+        outcome: Result<ProbedLocation, DirInputError>,
     },
     Cancelled {
         binding: ProbeBinding,
@@ -190,6 +192,12 @@ impl PathProbeController {
             .flatten()
     }
 
+    pub(crate) fn validated_entry(&self, exact_input: &str) -> Option<&Path> {
+        (self.raw_input == exact_input && self.status == ProbeStatus::ValidEntry)
+            .then_some(self.lexical_path.as_deref())
+            .flatten()
+    }
+
     pub(crate) fn drive(
         &mut self,
         now: f64,
@@ -243,7 +251,7 @@ impl PathProbeController {
                         binding: worker_binding,
                     }
                 } else {
-                    let outcome = probe.probe(&worker_binding.lexical_path);
+                    let outcome = probe.probe_location(&worker_binding.lexical_path);
                     if token.is_cancelled() {
                         WorkerEvent::Cancelled {
                             binding: worker_binding,
@@ -293,7 +301,7 @@ impl PathProbeController {
             ProbeStatus::Checking | ProbeStatus::Waiting | ProbeStatus::Busy => {
                 Some(PATH_PROBE_POLL)
             }
-            ProbeStatus::Valid | ProbeStatus::Error(_) | ProbeStatus::WorkerFailed(_) => None,
+            ProbeStatus::Valid | ProbeStatus::ValidEntry | ProbeStatus::Error(_) | ProbeStatus::WorkerFailed(_) => None,
         }
     }
 
@@ -332,11 +340,18 @@ impl PathProbeController {
         self.status = match terminal {
             ProbeTerminal::Event(event) if event.binding() == &binding => match event {
                 WorkerEvent::Completed {
-                    outcome: Ok(validated_path),
+                    outcome: Ok(ProbedLocation::Folder(validated_path)),
                     ..
                 } => {
                     self.lexical_path = Some(validated_path);
                     ProbeStatus::Valid
+                }
+                WorkerEvent::Completed {
+                    outcome: Ok(ProbedLocation::Entry(path)),
+                    ..
+                } => {
+                    self.lexical_path = Some(path);
+                    ProbeStatus::ValidEntry
                 }
                 WorkerEvent::Completed {
                     outcome: Err(error),
@@ -513,6 +528,63 @@ mod tests {
         let message = ProbeStatus::Valid.message();
         assert_eq!(message, "Folder found. Press Enter to open it.");
         assert!(message.is_ascii());
+    }
+
+    #[test]
+    fn file_url_probe_validates_the_decoded_folder_for_the_exact_input() {
+        let runtime = DeterministicWorkload::new(SchedulerLimits::default());
+        let probe = Arc::new(RecordingProbe::default());
+        #[cfg(windows)]
+        let (url, expected) = ("file:///C:/work/My%20Project%23", r"C:\work\My Project#");
+        #[cfg(not(windows))]
+        let (url, expected) = ("file:///work/My%20Project%23", "/work/My Project#");
+        let mut controller = controller(url);
+        controller.drive(0.2, &runtime.handle(), probe.clone(), silent_notify());
+        assert!(runtime.run_next());
+        controller.drive(0.3, &runtime.handle(), probe.clone(), silent_notify());
+        assert_eq!(controller.validated_path(url), Some(Path::new(expected)));
+        assert!(controller.validated_path(expected).is_none());
+
+        let remote = "file://server/work";
+        controller.replace_input(remote, 0.4);
+        controller.drive(0.7, &runtime.handle(), probe.clone(), silent_notify());
+        assert_eq!(
+            controller.status(),
+            &ProbeStatus::Error(DirInputError::InvalidFileUrl)
+        );
+        assert!(controller.validated_path(url).is_none());
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.stats().queued, 0);
+    }
+
+    #[test]
+    fn native_probe_binds_existing_file_to_exact_input_without_enabling_folder_actions() {
+        let temp = crate::testutil::TempDir::new();
+        let file = temp.file("My file.txt", "data");
+        let runtime = DeterministicWorkload::new(SchedulerLimits::default());
+        let probe = Arc::new(crate::pathname::FsDirectoryProbe);
+        let input = "'./My file.txt'";
+        let mut controller = PathProbeController::new_at(
+            1,
+            input.to_string(),
+            temp.path().to_path_buf(),
+            temp.path().to_path_buf(),
+            0.0,
+        );
+        controller.drive(0.2, &runtime.handle(), probe.clone(), silent_notify());
+        assert!(runtime.run_next());
+        controller.drive(0.3, &runtime.handle(), probe.clone(), silent_notify());
+        assert_eq!(controller.status(), &ProbeStatus::ValidEntry);
+        assert_eq!(controller.validated_entry(input), Some(file.as_path()));
+        assert!(controller.validated_path(input).is_none());
+        assert!(controller.validated_entry("./My file.txt").is_none());
+
+        controller.replace_input("./My file.txt/child", 1.0);
+        controller.drive(1.3, &runtime.handle(), probe.clone(), silent_notify());
+        assert!(runtime.run_next());
+        controller.drive(1.4, &runtime.handle(), probe, silent_notify());
+        assert!(matches!(controller.status(), ProbeStatus::Error(_)));
+        assert!(controller.validated_entry("./My file.txt/child").is_none());
     }
 
     #[test]

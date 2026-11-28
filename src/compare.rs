@@ -149,6 +149,8 @@ pub fn build_compare_map(entries: &[FileEntry]) -> CompareMap {
 pub enum CompareCriterion {
     /// Present in the other panel but newer here (by mtime).
     Newer,
+    /// Missing entries of the requested kind and newer matching files.
+    NewerOrUnique(crate::panel::SelectionTarget),
     /// Present in the other panel but differing in size or mtime.
     Differing,
     /// Absent from the other panel.
@@ -164,17 +166,27 @@ pub fn select_by_compare<'a>(
 ) -> HashSet<PathBuf> {
     entries
         .filter(|e| match other.get(e) {
-            None => criterion == CompareCriterion::Unique,
+            None => {
+                criterion == CompareCriterion::Unique
+                    || (matches!(criterion, CompareCriterion::NewerOrUnique(target) if target.accepts(e.is_dir))
+                        && !other.folded.contains_key(&e.name_lower))
+            }
             Some(fingerprint) => match criterion {
                 CompareCriterion::Unique => false,
                 CompareCriterion::Differing => {
                     fingerprint.is_dir != e.is_dir
                         || (!e.is_dir && FileDiff::of(fingerprint, e).any())
                 }
-                CompareCriterion::Newer if fingerprint.is_dir == e.is_dir && !e.is_dir => {
+                CompareCriterion::Newer if !fingerprint.is_dir && !e.is_dir =>
+                {
                     mtime_newer(e.modified, fingerprint.modified)
                 }
-                CompareCriterion::Newer => false,
+                CompareCriterion::NewerOrUnique(target)
+                    if target.accepts(false) && !fingerprint.is_dir && !e.is_dir =>
+                {
+                    mtime_newer(e.modified, fingerprint.modified)
+                }
+                CompareCriterion::Newer | CompareCriterion::NewerOrUnique(_) => false,
             },
         })
         .map(|e| e.path.clone())

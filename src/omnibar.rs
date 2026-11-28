@@ -8,6 +8,8 @@ pub enum OmnibarMode<'a> {
     Jump(&'a str),
     /// `>`: commands only.
     Command(&'a str),
+    /// `>saved:`: saved searches only.
+    SavedSearches(&'a str),
     /// `@`: Favorites only, searched across the full opening snapshot.
     Favorites(&'a str),
     /// `#`: existing tabs in both panes.
@@ -26,7 +28,12 @@ impl<'a> OmnibarMode<'a> {
         let trimmed = input.trim_start();
         let path_input = trimmed.trim_end();
         if let Some(rest) = trimmed.strip_prefix('>') {
-            Self::Command(rest.trim())
+            let query = rest.trim();
+            if let Some(saved) = query.strip_prefix("saved:") {
+                Self::SavedSearches(saved.trim())
+            } else {
+                Self::Command(query)
+            }
         } else if let Some(rest) = trimmed.strip_prefix('@') {
             Self::Favorites(rest.trim())
         } else if let Some(rest) = trimmed.strip_prefix('#') {
@@ -38,6 +45,7 @@ impl<'a> OmnibarMode<'a> {
         } else if trimmed.starts_with(['\'', '"'])
             || trimmed.starts_with('/')
             || trimmed.starts_with('~')
+            || crate::pathname::is_file_url(path_input)
             || std::path::Path::new(path_input).is_absolute()
             || is_windows_absolute_path(path_input)
             || is_relative_path(path_input)
@@ -58,6 +66,7 @@ impl<'a> OmnibarMode<'a> {
         match self {
             Self::Jump(_) => "Go",
             Self::Command(_) => "Command",
+            Self::SavedSearches(_) => "Saved searches",
             Self::Favorites(_) => "Favorites",
             Self::Tabs(_) => "Tabs",
             Self::Path(_) => "Path",
@@ -122,7 +131,7 @@ pub fn resolve_relative(input: &str, base: &std::path::Path) -> Option<std::path
 }
 
 /// Hint row shown under an empty omnibar.
-pub const GRAMMAR_HINT: &str = "folder name to jump  \u{00b7}  @ favorites  \u{00b7}  # tabs  \u{00b7}  /, ~, ./ or quoted path  \u{00b7}  > command  \u{00b7}  ? search  \u{00b7}  ! shell";
+pub const GRAMMAR_HINT: &str = "folder name to jump  \u{00b7}  @ favorites  \u{00b7}  # tabs  \u{00b7}  /, ~, ./, file:// or quoted path  \u{00b7}  > command  \u{00b7}  >saved: saved searches  \u{00b7}  ? search  \u{00b7}  ! shell";
 
 #[cfg(test)]
 mod tests {
@@ -191,6 +200,11 @@ mod tests {
         assert_eq!(OmnibarMode::parse(""), OmnibarMode::Jump(""));
         assert_eq!(OmnibarMode::parse("  docs "), OmnibarMode::Jump("docs"));
         assert_eq!(OmnibarMode::parse("> copy"), OmnibarMode::Command("copy"));
+        assert_eq!(OmnibarMode::parse(">saved:"), OmnibarMode::SavedSearches(""));
+        assert_eq!(
+            OmnibarMode::parse(" > saved: content:ERROR "),
+            OmnibarMode::SavedSearches("content:ERROR")
+        );
         assert_eq!(
             OmnibarMode::parse(" @ Проект "),
             OmnibarMode::Favorites("Проект")
@@ -204,6 +218,10 @@ mod tests {
         assert_eq!(OmnibarMode::parse("! ls -la"), OmnibarMode::Shell("ls -la"));
         assert_eq!(OmnibarMode::parse("~/Doc"), OmnibarMode::Path("~/Doc"));
         assert_eq!(OmnibarMode::parse("/tmp/"), OmnibarMode::Path("/tmp/"));
+        assert_eq!(
+            OmnibarMode::parse(" FILE:///work/My%20Project "),
+            OmnibarMode::Path("FILE:///work/My%20Project")
+        );
     }
 
     #[test]

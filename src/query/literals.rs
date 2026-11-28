@@ -73,7 +73,7 @@ pub(super) fn parse_kind(value: &str) -> Option<Kind> {
     }
 }
 
-pub(super) fn parse_depth(value: &str) -> Result<Vec<Predicate>, &'static str> {
+pub fn parse_depth(value: &str) -> Result<Vec<Predicate>, &'static str> {
     let number = |value: &str| {
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err("depth must be a non-negative integer");
@@ -133,7 +133,18 @@ pub(super) fn parse_links(value: &str) -> Result<Vec<Predicate>, &'static str> {
     }
 }
 
-pub(super) fn parse_size(value: &str) -> Result<Vec<Predicate>, &'static str> {
+pub fn parse_allocated(value: &str) -> Result<Vec<Predicate>, &'static str> {
+    Ok(parse_size(value)?
+        .into_iter()
+        .map(|bound| match bound {
+            Predicate::MinSize(bytes) => Predicate::MinAllocated(bytes),
+            Predicate::MaxSize(bytes) => Predicate::MaxAllocated(bytes),
+            _ => unreachable!("size parser only emits size bounds"),
+        })
+        .collect())
+}
+
+pub fn parse_size(value: &str) -> Result<Vec<Predicate>, &'static str> {
     if let Some(exact) = value.strip_prefix('=') {
         let bytes = parse_bytes(exact)?;
         return Ok(vec![Predicate::MinSize(bytes), Predicate::MaxSize(bytes)]);
@@ -164,7 +175,7 @@ pub(super) fn parse_size(value: &str) -> Result<Vec<Predicate>, &'static str> {
     }
 }
 
-fn parse_bytes(value: &str) -> Result<u64, &'static str> {
+pub fn parse_bytes(value: &str) -> Result<u64, &'static str> {
     let upper = value.trim().to_ascii_uppercase();
     let split = upper
         .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
@@ -222,28 +233,37 @@ pub(super) fn parse_age(value: &str) -> Result<Predicate, &'static str> {
             .map(|amount| (comparison, amount))
     })
     .unwrap_or((AgeComparison::AtMost, value));
+    let seconds = parse_age_seconds(amount)?;
+    Ok(Predicate::AgeSeconds { comparison, seconds })
+}
+
+pub(crate) fn parse_age_seconds(amount: &str) -> Result<u64, &'static str> {
     let amount = amount.trim().to_ascii_lowercase();
-    let split = amount
-        .find(|ch: char| !ch.is_ascii_digit())
-        .unwrap_or(amount.len());
-    let number = amount[..split]
-        .parse::<u64>()
-        .map_err(|_| "age expects an unsigned whole duration")?;
-    let multiplier = match amount[split..].trim() {
-        "s" | "sec" | "second" | "seconds" => 1,
-        "m" | "min" | "minute" | "minutes" => 60,
-        "h" | "hour" | "hours" => 3600,
-        "d" | "day" | "days" => 86400,
-        "w" | "week" | "weeks" => 604800,
-        _ => return Err("age expects seconds, minutes, hours, days or weeks"),
-    };
-    let seconds = number
-        .checked_mul(multiplier)
-        .ok_or("age duration is too large")?;
-    Ok(Predicate::AgeSeconds {
-        comparison,
-        seconds,
-    })
+    let mut rest = amount.as_str();
+    let mut seconds = 0u64;
+    if rest.is_empty() {
+        return Err("age expects an unsigned whole duration");
+    }
+    while !rest.is_empty() {
+        let split = rest.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(rest.len());
+        let number = rest[..split].parse::<u64>()
+            .map_err(|_| "age expects an unsigned whole duration")?;
+        let unit = rest[split..].trim_start();
+        let end = unit.find(|ch: char| !ch.is_ascii_alphabetic()).unwrap_or(unit.len());
+        let multiplier = match &unit[..end] {
+            "s" | "sec" | "second" | "seconds" => 1,
+            "m" | "min" | "minute" | "minutes" => 60,
+            "h" | "hour" | "hours" => 3600,
+            "d" | "day" | "days" => 86400,
+            "w" | "week" | "weeks" => 604800,
+            _ => return Err("age expects seconds, minutes, hours, days or weeks"),
+        };
+        seconds = number.checked_mul(multiplier)
+            .and_then(|part| seconds.checked_add(part))
+            .ok_or("age duration is too large")?;
+        rest = unit[end..].trim_start();
+    }
+    Ok(seconds)
 }
 
 pub(super) fn parse_date(value: &str) -> Result<Predicate, &'static str> {
@@ -281,7 +301,7 @@ fn split_operator(value: &str) -> (&str, &str) {
     ("", value)
 }
 
-pub(super) fn format_bytes(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
     for (unit, divisor) in [
         ("TB", 1_u64 << 40),
         ("GB", 1_u64 << 30),
@@ -303,5 +323,94 @@ pub(super) fn quote_if_needed(value: &str) -> String {
         value.to_string()
     } else {
         format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+
+pub(crate) fn parse_owner(value: &str) -> Result<Vec<Predicate>, QueryError> {
+    let (user, group) = value.split_once(':').unwrap_or((value, ""));
+    if user.is_empty() && group.is_empty() {
+        return Err(QueryError::new(value, "expected a user or group"));
+    }
+    [(user, false), (group, true)].into_iter()
+        .filter(|(part, _)| !part.is_empty())
+        .map(|(part, group)| {
+            let (name, exclude) = part.strip_prefix('!').map_or((part, false), |name| (name, true));
+            let id = if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()) {
+                parse_numeric_id(part, if group { "gid" } else { "uid" })?.0
+            } else {
+                lookup_owner_name(name, group).ok_or_else(|| QueryError::new(
+                    value, if group { "unknown group name" } else { "unknown user name" }
+                ))?
+            };
+            Ok(if group { Predicate::GroupId { id, exclude } } else { Predicate::OwnerId { id, exclude } })
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn lookup_owner_name(_: &str, _: bool) -> Option<u64> {
+    None
+}
+
+#[cfg(unix)]
+fn lookup_owner_name(name: &str, group: bool) -> Option<u64> {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+
+    // The Find dialog reparses a draft during rendering. Cache successes and
+    // misses briefly so editing a query does not repeatedly hit the OS database.
+    type Lookup = (String, bool, Instant, Option<u64>);
+    thread_local! {
+        static CACHE: RefCell<VecDeque<Lookup>> = const { RefCell::new(VecDeque::new()) };
+    }
+    if name.is_empty() || name.len() > 1024 {
+        return None;
+    }
+    CACHE.with_borrow_mut(|cache| {
+        cache.retain(|(_, _, time, _)| time.elapsed() < Duration::from_secs(30));
+        if let Some((_, _, _, id)) = cache.iter().find(|(key, kind, _, _)| key == name && *kind == group) {
+            return *id;
+        }
+        let native_name = std::ffi::CString::new(name).ok()?;
+        let id = resolve_owner_name(&native_name, group);
+        if cache.len() == 32 {
+            cache.pop_front();
+        }
+        cache.push_back((name.to_owned(), group, Instant::now(), id));
+        id
+    })
+}
+
+#[cfg(unix)]
+fn resolve_owner_name(name: &std::ffi::CStr, group: bool) -> Option<u64> {
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        // The reentrant calls write into our buffer and record. Only the
+        // numeric ID is copied out, after a successful non-null result.
+        let (status, id) = unsafe {
+            if group {
+                let mut entry = std::mem::MaybeUninit::<libc::group>::uninit();
+                let mut result = std::ptr::null_mut();
+                let status = libc::getgrnam_r(
+                    name.as_ptr(), entry.as_mut_ptr(), buffer.as_mut_ptr().cast(),
+                    buffer.len(), &mut result,
+                );
+                (status, (status == 0 && !result.is_null()).then(|| u64::from(entry.assume_init().gr_gid)))
+            } else {
+                let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+                let mut result = std::ptr::null_mut();
+                let status = libc::getpwnam_r(
+                    name.as_ptr(), entry.as_mut_ptr(), buffer.as_mut_ptr().cast(),
+                    buffer.len(), &mut result,
+                );
+                (status, (status == 0 && !result.is_null()).then(|| u64::from(entry.assume_init().pw_uid)))
+            }
+        };
+        if status != libc::ERANGE || buffer.len() >= 1024 * 1024 {
+            return id;
+        }
+        buffer.resize(buffer.len() * 2, 0);
     }
 }

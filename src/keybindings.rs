@@ -115,6 +115,8 @@ fn repeatable(command: Command) -> bool {
             | Command::CursorEnd
             | Command::CursorPageUp
             | Command::CursorPageDown
+            | Command::CursorHalfPageUp
+            | Command::CursorHalfPageDown
             | Command::ExtendSelectUp
             | Command::ExtendSelectDown
             | Command::ExtendSelectHome

@@ -21,6 +21,13 @@ fn saved_search_transition<T>(cancel_requested: bool, open: Option<T>) -> SavedS
     }
 }
 
+pub(super) fn matches_saved_search(definition: &crate::smart_folder::Definition, needle: &str) -> bool {
+    needle.is_empty()
+        || definition.name.to_lowercase().contains(needle)
+        || definition.root.to_string_lossy().to_lowercase().contains(needle)
+        || definition.query.to_expression().to_lowercase().contains(needle)
+}
+
 /// Temp-memory key of the saved search whose delete is armed.
 const DELETE_ARMED: &str = "saved_search_delete_armed";
 /// Temp-memory flag: the sheet was open last frame (detects the opening frame).
@@ -74,6 +81,24 @@ fn remove_and_save(
     }
 }
 
+fn pin_and_save(
+    store: &mut crate::smart_folder::SmartFolders,
+    name: &str,
+    pinned: bool,
+    save: impl FnOnce(&crate::smart_folder::SmartFolders) -> bool,
+) -> bool {
+    let Some(index) = store.items.iter().position(|definition| definition.name == name) else {
+        return false;
+    };
+    let previous = std::mem::replace(&mut store.items[index].pinned, pinned);
+    if save(store) {
+        true
+    } else {
+        store.items[index].pinned = previous;
+        false
+    }
+}
+
 /// The Find sheet's error for a saved search whose root folder is gone.
 fn missing_root_error(root: &std::path::Path, root_is_dir: bool) -> Option<String> {
     (!root_is_dir).then(|| {
@@ -96,9 +121,11 @@ impl App {
         let shown_id = egui::Id::new(SHEET_SHOWN);
         let armed_id = egui::Id::new(DELETE_ARMED);
         let renaming_id = egui::Id::new(RENAMING);
+        let filter_id = egui::Id::new("saved-search-filter");
         if !self.ui.modals.saved_search_open {
             ctx.data_mut(|data| {
                 data.remove::<bool>(shown_id);
+                data.remove::<String>(filter_id);
                 data.remove::<(String, String)>(renaming_id);
             });
             return;
@@ -114,6 +141,7 @@ impl App {
             super::ui_state::set_armed_row(ctx, armed_id, None);
         }
         let mut armed = super::ui_state::armed_row(ctx, armed_id);
+        let mut filter: String = ctx.data(|data| data.get_temp(filter_id).unwrap_or_default());
         let mut renaming: Option<(String, String)> = ctx.data(|data| data.get_temp(renaming_id));
         // Escape while renaming abandons the rename, not the whole sheet.
         let escape_requested = if escape_requested && renaming.is_some() {
@@ -125,18 +153,26 @@ impl App {
         let mut rename_action: Option<RenameAction> = None;
         let mut commit_rename: Option<(String, String)> = None;
         let t = self.colors;
-        let mut open_def: Option<crate::smart_folder::Definition> = None;
+        let mut open_def = None;
+        let mut copy_template = None;
+        let mut import_name = None;
+        let import_id = egui::Id::new("saved-search-template-import");
+        let (mut template_input, mut template_error): (String, Option<String>) = if just_opened {
+            Default::default()
+        } else {
+            ctx.data(|data| data.get_temp(import_id).unwrap_or_default())
+        };
+        let active_root = &self.ws.active_panel_ref().current_path;
+        let opposite_root = &self.ws.inactive_panel().current_path;
         let mut delete: Option<String> = None;
+        let mut pin = None;
         let mut open_find = false;
         let mut close = false;
 
         {
-            let empty: &[crate::smart_folder::Definition] = &[];
-            let items = self
-                .smart_folders
-                .as_ref()
-                .map(|s| s.items.as_slice())
-                .unwrap_or(empty);
+            let empty = crate::smart_folder::SmartFolders::default();
+            let store = self.smart_folders.as_ref().unwrap_or(&empty);
+            let items = &store.items;
 
             super::sheet_window("Saved searches", t, 14).show(ctx, |ui| {
                 ui.set_width(460.0);
@@ -166,11 +202,35 @@ impl App {
                     }
                     first_focus = Some(resp);
                 } else {
-                    egui::ScrollArea::vertical()
+                    let filter_input = ui.add(
+                        egui::TextEdit::singleline(&mut filter)
+                            .hint_text("Filter by name, folder or query")
+                            .desired_width(f32::INFINITY),
+                    );
+                    filter_input.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::TextEdit,
+                            true,
+                            "Filter saved searches by name, folder or query",
+                        )
+                    });
+                    let mut scroll = egui::ScrollArea::vertical()
                         .max_height(300.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for def in items {
+                        .auto_shrink([false, true]);
+                    if filter_input.changed() {
+                        armed = None;
+                        scroll = scroll.vertical_scroll_offset(0.0);
+                    }
+                    let needle = filter.trim().to_lowercase();
+                    let matching = store.ordered().filter(|def| {
+                        matches_saved_search(def, &needle)
+                            || renaming.as_ref().is_some_and(|(old, _)| old == &def.name)
+                    }).collect::<Vec<_>>();
+                    if matching.is_empty() {
+                        ui.label("No matching saved searches");
+                    }
+                    scroll.show(ui, |ui| {
+                            for def in matching {
                                 if let Some((old, draft)) =
                                     renaming.as_mut().filter(|(old, _)| *old == def.name)
                                 {
@@ -209,7 +269,7 @@ impl App {
                                 }
                                 ui.horizontal(|ui| {
                                     let text =
-                                        format!("{}   \u{00b7}   {}", def.name, def.root.display());
+                                        format!("{}{}   \u{00b7}   {}", if def.pinned { "Pinned · " } else { "" }, def.name, def.root.display());
                                     // A focusable button, so Tab and Enter
                                     // open it; it comes before the delete
                                     // button in the focus order.
@@ -233,8 +293,36 @@ impl App {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
                                     if resp.clicked() {
-                                        open_def = Some(def.clone());
+                                        open_def = Some((def.clone(), true));
                                     }
+                                    resp.context_menu(|ui| {
+                                        if ui.button(if def.pinned { "Unpin search" } else { "Pin search" }).clicked() {
+                                            pin = Some((def.name.clone(), !def.pinned));
+                                            ui.close();
+                                        }
+                                        if ui.button("Edit query before searching").clicked() {
+                                            open_def = Some((def.clone(), false));
+                                            ui.close();
+                                        }
+                                        if ui.button("Copy search template (JSON)").clicked() {
+                                            copy_template = Some(crate::smart_folder::export_template(def));
+                                            ui.close();
+                                        }
+                                        if &def.root != active_root || &def.root != opposite_root {
+                                            ui.separator();
+                                            for (label, root) in [
+                                                ("Run in active pane folder", active_root),
+                                                ("Run in opposite pane folder", opposite_root),
+                                            ] {
+                                                if ui.button(label).on_hover_text(root.display().to_string()).clicked() {
+                                                    let mut request = def.clone();
+                                                    request.root = root.clone();
+                                                    open_def = Some((request, true));
+                                                    ui.close();
+                                                }
+                                            }
+                                        }
+                                    });
                                     if first_focus.is_none() {
                                         first_focus = Some(resp);
                                     }
@@ -290,6 +378,32 @@ impl App {
                         });
                 }
 
+                ui.collapsing("Import search template", |ui| {
+                    if ui.add(egui::TextEdit::multiline(&mut template_input)
+                        .desired_rows(4)
+                        .hint_text("Paste a Commander search template"))
+                        .changed()
+                    {
+                        template_error = None;
+                    }
+                    if ui.add_enabled(!template_input.trim().is_empty(), egui::Button::new("Open template in active pane folder")).clicked() {
+                        match crate::smart_folder::import_template(&template_input, active_root.clone()) {
+                            Ok(definition) => {
+                                if !items.iter().any(|item| item.name == definition.name) {
+                                    import_name = Some(definition.name.clone());
+                                }
+                                open_def = Some((definition, false));
+                                template_input.clear();
+                                template_error = None;
+                            }
+                            Err(error) => template_error = Some(error),
+                        }
+                    }
+                    if let Some(error) = &template_error {
+                        ui.colored_label(t.accent_red, error);
+                    }
+                });
+
                 ui.add_space(10.0);
                 let close_resp = ui.add(super::dialog_button(
                     t,
@@ -303,6 +417,16 @@ impl App {
                     first_focus.unwrap_or(close_resp).request_focus();
                 }
             });
+        }
+        ctx.data_mut(|data| {
+            data.insert_temp(import_id, (template_input, template_error));
+            data.insert_temp(filter_id, filter);
+        });
+        if let Some(result) = copy_template {
+            match result {
+                Ok(text) => self.write_clipboard(&text, "search template JSON", ctx),
+                Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
+            }
         }
         super::ui_state::set_armed_row(ctx, armed_id, armed);
         match rename_action {
@@ -343,6 +467,11 @@ impl App {
             self.open_find(ctx);
             return;
         }
+        if let Some((name, pinned)) = pin
+            && !pin_and_save(self.smart_folders_mut(), &name, pinned, crate::smart_folder::save)
+        {
+            self.toast(ctx, crate::toasts::ToastKind::Error, "Could not save the search pin", false);
+        }
         if let Some(name) = delete
             && !remove_and_save(self.smart_folders_mut(), &name, crate::smart_folder::save)
         {
@@ -355,28 +484,45 @@ impl App {
                 false,
             );
         }
-        if let SavedSearchTransition::Open(def) = transition {
-            let mut state = FindState::from_definition(&def);
-            state.index_exclusions = super::find_dialog::format_index_exclusions(
-                &state.root,
-                &self.content_index.exclusions(&state.root),
-            );
-            if let Some(error) = missing_root_error(&state.root, state.root.is_dir()) {
-                // Searching a missing root would only show zero results.
-                state.error = Some(error);
-                state.pending_rerun = false;
+        if let SavedSearchTransition::Open((def, run)) = transition {
+            self.open_saved_search_definition(ctx, &def, run);
+            if let Some(name) = import_name
+                && let Some(state) = self.ui.modals.find.as_mut()
+            {
+                state.save_name = name;
             }
-            self.ui.modals.find = Some(state);
-            self.ui.modals.saved_search_open = false;
-            Self::mark_modal_opened(ctx, UiModal::Find);
         }
+    }
+
+    pub(super) fn open_saved_search_definition(
+        &mut self,
+        ctx: &egui::Context,
+        definition: &crate::smart_folder::Definition,
+        run: bool,
+    ) {
+        let mut state = FindState::from_definition(definition);
+        if !run {
+            state.pending_rerun = false;
+            state.auto_search = false;
+        }
+        state.index_exclusions = super::find_dialog::format_index_exclusions(
+            &state.root,
+            &self.content_index.exclusions(&state.root),
+        );
+        if let Some(error) = missing_root_error(&state.root, state.root.is_dir()) {
+            state.error = Some(error);
+            state.pending_rerun = false;
+        }
+        self.ui.modals.find = Some(state);
+        self.ui.modals.saved_search_open = false;
+        Self::mark_modal_opened(ctx, UiModal::Find);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        SavedSearchTransition, missing_root_error, remove_and_save, rename_and_save,
+        SavedSearchTransition, missing_root_error, pin_and_save, remove_and_save, rename_and_save,
         saved_search_transition,
     };
     use crate::smart_folder::{Definition, SmartFolders};
@@ -386,12 +532,35 @@ mod tests {
             items: names
                 .iter()
                 .map(|name| Definition {
+                    pinned: false,
+                    result_limit: None,
                     name: (*name).to_string(),
                     root: std::path::PathBuf::from("/tmp"),
                     query: crate::query::Query::default(),
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn saved_search_pin_moves_only_the_view_and_rolls_back_on_save_failure() {
+        let mut store = store(&["a", "b", "c"]);
+        assert!(!pin_and_save(&mut store, "b", true, |_| false));
+        assert!(!store.items[1].pinned);
+        assert!(pin_and_save(&mut store, "b", true, |_| true));
+        assert_eq!(
+            store.ordered().map(|def| def.name.as_str()).collect::<Vec<_>>(),
+            ["b", "a", "c"]
+        );
+        let mut replacement = store.items[1].clone();
+        replacement.pinned = false;
+        store.add(replacement);
+        assert!(store.items[1].pinned);
+        assert!(pin_and_save(&mut store, "b", false, |_| true));
+        assert_eq!(
+            store.ordered().map(|def| def.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
     }
 
     #[test]

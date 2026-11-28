@@ -38,6 +38,26 @@ fn folder_path(input: &str) -> Result<PathBuf, String> {
 }
 
 impl Tree {
+    /// Folder row indexes in path order. The tree bounds the result count.
+    pub fn find_folders(&self, query: &str) -> Vec<usize> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.directories
+            .iter()
+            .enumerate()
+            .filter_map(|(row, folder)| {
+                folder
+                    .path
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(&query)
+                    .then_some(row)
+            })
+            .collect()
+    }
+
     /// Resolve a virtual root-relative directory without consulting the host filesystem.
     pub fn resolve_folder(&self, input: &str) -> Result<PathBuf, String> {
         let path = folder_path(input)?;
@@ -153,6 +173,23 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_search_retains_nested_matches_beyond_the_first_page() {
+        let members: Vec<_> = (0..20)
+            .map(|index| member(&format!("project/Notes{index:02}/file.txt"), false))
+            .collect();
+        let tree = Tree::build(&members, || false).unwrap();
+        let rows = tree.find_folders(" notes ");
+        assert_eq!(rows.len(), 20);
+        assert_eq!(tree.directories[rows[0]].path, Path::new("project/Notes00"));
+        assert_eq!(
+            tree.directories[rows[12]].path,
+            Path::new("project/Notes12")
+        );
+        assert_eq!(tree.find_folders("NOTES19"), [rows[19]]);
+        assert!(tree.find_folders("file.txt").is_empty());
+        assert!(tree.find_folders(" ").is_empty());
+    }
     #[test]
     fn folder_completion_normalizes_prefix_and_returns_only_resolvable_indexed_folders() {
         let tree = Tree::build(

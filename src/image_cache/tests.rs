@@ -255,6 +255,7 @@ fn identity(path: impl Into<PathBuf>, size: u64) -> PreviewIdentity {
         path: path.into(),
         size,
         modified: None,
+        search_read_options: None,
     }
 }
 
@@ -1027,6 +1028,7 @@ fn office_preview_provider_uses_identity_guards_cancellation_and_distinct_input_
             path: path.clone(),
             size: metadata.len(),
             modified: metadata.modified().ok(),
+            search_read_options: None,
         };
         let stamp = super::TextPreviewProvider::fingerprint(&provider, &identity).unwrap();
         assert_eq!(
@@ -1103,6 +1105,7 @@ fn filesystem_provider_publishes_multi_book_document_under_one_fingerprint() {
         path: path.clone(),
         size: meta.len(),
         modified: meta.modified().ok(),
+        search_read_options: None,
     };
     let provider = FsTextPreviewProvider::default();
     let stamp = super::TextPreviewProvider::fingerprint(&provider, &identity).unwrap();
@@ -1144,6 +1147,7 @@ fn zipped_fb2_provider_uses_guarded_snapshot_and_package_budget() {
         path: path.clone(),
         size: metadata.len(),
         modified: metadata.modified().ok(),
+        search_read_options: None,
     };
     let provider = FsTextPreviewProvider::default();
     let stamp = super::TextPreviewProvider::fingerprint(&provider, &identity).unwrap();
@@ -1178,6 +1182,7 @@ fn rtf_preview_provider_extracts_text_after_identity_checks() {
         path: path.clone(),
         size: metadata.len(),
         modified: metadata.modified().ok(),
+        search_read_options: None,
     };
     let provider = FsTextPreviewProvider::default();
     let stamp = super::TextPreviewProvider::fingerprint(&provider, &identity).unwrap();
@@ -1216,6 +1221,7 @@ fn filesystem_provider_decodes_unicode_on_the_existing_bounded_read_path() {
                 path,
                 size: metadata.len(),
                 modified: metadata.modified().ok(),
+                search_read_options: None,
             };
             let expected = super::TextPreviewProvider::fingerprint(&provider, &request).unwrap();
             assert_eq!(
@@ -1294,6 +1300,7 @@ fn chunked_read_observes_cancellation_between_chunks() {
         path,
         size: metadata.len(),
         modified: metadata.modified().ok(),
+        search_read_options: None,
     };
     let cancelled = Arc::new(AtomicBool::new(false));
     let observer_cancelled = Arc::clone(&cancelled);
@@ -1326,6 +1333,7 @@ fn rewrite_during_chunked_read_is_rejected_without_sleeping() {
         path: path.clone(),
         size: metadata.len(),
         modified: metadata.modified().ok(),
+        search_read_options: None,
     };
     let reached_chunk = Arc::new(Barrier::new(2));
     let continue_read = Arc::new(Barrier::new(2));
@@ -1374,6 +1382,7 @@ fn same_size_rewrite_with_restored_mtime_changes_the_fingerprint() {
         path: path.clone(),
         size: original_metadata.len(),
         modified: Some(original_modified),
+        search_read_options: None,
     };
     let provider = FsTextPreviewProvider::default();
     let before = super::TextPreviewProvider::fingerprint(&provider, &request).unwrap();
@@ -1406,6 +1415,7 @@ fn symlinked_text_file_fingerprints_and_reads_its_target() {
         path: link,
         size: metadata.len(),
         modified: metadata.modified().ok(),
+        search_read_options: None,
     };
     let provider = FsTextPreviewProvider::default();
 
@@ -1736,6 +1746,7 @@ fn fingerprint_matches_request_only_when_path_size_and_known_mtime_agree() {
         path: PathBuf::from(path),
         size,
         modified,
+        search_read_options: None,
     };
 
     assert!(stamped.matches_request(&request("notes.txt", 5, Some(mtime))));
@@ -1919,4 +1930,27 @@ fn decode_timeout_keeps_the_permit_until_the_decoder_returns() {
         decoded
     )
     .is_ok()));
+}
+
+
+#[test]
+fn text_preview_uses_search_encoding_for_the_same_file() {
+    let tmp = crate::testutil::TempDir::new();
+    let path = tmp.path().join("legacy.txt");
+    let (bytes, _, had_errors) = encoding_rs::SHIFT_JIS.encode("first\n日本語\n");
+    assert!(!had_errors);
+    std::fs::write(&path, &bytes).unwrap();
+    let provider = FsTextPreviewProvider::default();
+    let mut request = identity(path, bytes.len() as u64);
+    let fingerprint = super::TextPreviewProvider::fingerprint(&provider, &request).unwrap();
+    assert_eq!(
+        super::TextPreviewProvider::read(&provider, &request, &fingerprint, &|| false),
+        Err(PreviewError::InvalidUtf8),
+    );
+    request.search_read_options = Some(crate::search_text::ReadOptions {
+        encoding: crate::search_text::SearchEncoding::parse("sjis").unwrap(),
+        include_binary: false,
+    });
+    let text = super::TextPreviewProvider::read(&provider, &request, &fingerprint, &|| false).unwrap();
+    assert_eq!(text.as_ref(), "first\n日本語\n");
 }

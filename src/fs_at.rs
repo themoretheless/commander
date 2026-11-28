@@ -100,6 +100,70 @@ impl BoundDirectory {
         }
     }
 
+    /// Open an immediate child without following a symbolic link.
+    pub fn open_child_directory(&self, name: &OsStr) -> io::Result<Self> {
+        let root = self.root.join(name);
+        #[cfg(unix)]
+        {
+            let name = relative_name(name)?;
+            let fd = unsafe {
+                libc::openat(
+                    self.directory.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { root, directory: unsafe { File::from_raw_fd(fd) } })
+        }
+        #[cfg(not(unix))]
+        {
+            relative_name(name)?;
+            Self::open(&root)
+        }
+    }
+
+    pub fn check_child_absent(&self, name: &OsStr) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let name = relative_name(name)?;
+            check_absent_at(self.directory.as_raw_fd(), &name)
+        }
+        #[cfg(not(unix))]
+        {
+            relative_name(name)?;
+            match std::fs::symlink_metadata(self.root.join(name)) {
+                Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    pub fn create_empty_file(&self, name: &OsStr) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let name = relative_name(name)?;
+            let fd = unsafe {
+                libc::openat(
+                    self.directory.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                    0o644,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            drop(unsafe { File::from_raw_fd(fd) });
+        }
+        #[cfg(not(unix))]
+        OpenOptions::new().write(true).create_new(true).open(self.root.join(name))?;
+        Ok(())
+    }
+
     pub fn write_file(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -335,6 +399,12 @@ fn renameat_noreplace_fallback(
     source: &CString,
     destination: &CString,
 ) -> io::Result<()> {
+    check_absent_at(dirfd, destination)?;
+    renameat_replace(dirfd, source, destination)
+}
+
+#[cfg(unix)]
+fn check_absent_at(dirfd: RawFd, destination: &std::ffi::CStr) -> io::Result<()> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     let rc = unsafe {
         libc::fstatat(
@@ -354,7 +424,21 @@ fn renameat_noreplace_fallback(
     if probe.kind() != io::ErrorKind::NotFound {
         return Err(probe);
     }
-    renameat_replace(dirfd, source, destination)
+    Ok(())
+}
+
+/// Publish a staged regular file with an atomic no-replace operation.
+pub fn publish_new_file(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let source = CString::new(from.as_os_str().as_bytes())?;
+        let destination = CString::new(to.as_os_str().as_bytes())?;
+        match exclusive_renameat(libc::AT_FDCWD, &source, &destination) {
+            Err(error) if is_exclusive_rename_unsupported(&error) => {}
+            result => return result,
+        }
+    }
+    std::fs::hard_link(from, to)
 }
 
 /// Rename `from` to `to` without ever replacing an existing destination.

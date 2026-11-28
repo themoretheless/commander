@@ -28,7 +28,7 @@ impl App {
                 ctx.pointer_latest_pos(),
                 ctx.content_rect().center(),
             );
-            self.fallback_menu = Some((request.panel, request.invocation.target.path.clone(), pos));
+            self.fallback_menu = Some((request.panel, request.invocation.target.clone(), pos));
             ctx.data_mut(|data| {
                 data.insert_temp(
                     egui::Id::new(FALLBACK_MENU_FOCUS),
@@ -64,10 +64,11 @@ impl App {
         if self.has_modal_surface() {
             self.fallback_menu = None;
         }
-        let Some((panel, path, pos)) = self.fallback_menu.clone() else {
+        let Some((panel, target, pos)) = self.fallback_menu.clone() else {
             ctx.data_mut(|data| data.remove::<FallbackMenuFocus>(focus_key));
             return;
         };
+        let path = &target.path;
         let t = self.colors;
         let mut effect: Option<Effect> = None;
         let mut items: Vec<egui::Id> = Vec::new();
@@ -123,12 +124,33 @@ impl App {
                             "Open",
                             Effect::Open(crate::ports::OpenRequest::OpenPath(path.clone())),
                         );
+                        if path.is_dir() {
+                            item(
+                                ui,
+                                "Search in this folder",
+                                Effect::SearchFolder(path.clone()),
+                            );
+                            item(
+                                ui,
+                                "Find tabs for this folder",
+                                Effect::FindFolderTabs(path.clone()),
+                            );
+                        }
                         item(
                             ui,
                             "Show in file manager",
                             Effect::Open(crate::ports::OpenRequest::Reveal(path.clone())),
                         );
                         item(ui, "Copy path", Effect::CopyPath(path.clone()));
+                        if target.expected.exists {
+                            item(
+                                ui,
+                                "Duplicate here",
+                                Effect::Perform(crate::ports::ContextMenuAction::Duplicate(
+                                    target.clone(),
+                                )),
+                            );
+                        }
                         item(ui, "Rename\u{2026}", Effect::Rename(path.clone()));
                         ui.separator();
                         item(ui, "Move to Trash", Effect::MoveToTrash(path.clone()));
@@ -229,6 +251,21 @@ impl App {
             crate::provider_runtime::ContextMenuUiEffect::Open(request) => {
                 self.open_external(request, ctx);
             }
+            crate::provider_runtime::ContextMenuUiEffect::SearchFolder(path) => {
+                if path.is_dir() {
+                    self.open_find_at(ctx, path);
+                } else {
+                    self.toast(
+                        ctx,
+                        crate::toasts::ToastKind::Info,
+                        "The search folder is unavailable",
+                        false,
+                    );
+                }
+            }
+            crate::provider_runtime::ContextMenuUiEffect::FindFolderTabs(path) => {
+                self.show_tabs_for_folder(ctx, path);
+            }
             crate::provider_runtime::ContextMenuUiEffect::CopyPath(path) => {
                 let text = crate::clipboard::format(
                     std::slice::from_ref(&path),
@@ -241,7 +278,7 @@ impl App {
                 self.ws.request_context_delete(panel, &path);
             }
             crate::provider_runtime::ContextMenuUiEffect::Rename(path) => {
-                self.open_rename(path, ctx);
+                self.open_rename(path, crate::app::rename_dialog::RenameMode::FullName, ctx);
             }
             crate::provider_runtime::ContextMenuUiEffect::Perform(action) => {
                 self.toast(

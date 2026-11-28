@@ -3,6 +3,7 @@
 //! validation lives in `pathname`.
 
 use super::*;
+use crate::pathname::rename_suffix;
 
 /// Committing `buffer` would leave the name as it is. The untrimmed buffer is
 /// checked too: for a name with edge spaces (" Foo.txt") the trimmed buffer
@@ -24,6 +25,45 @@ fn initial_selection_chars(name: &str, is_dir: bool) -> usize {
     match name.rfind('.') {
         Some(dot) if dot > 0 && !is_dir => name[..dot].chars().count(),
         _ => name.chars().count(),
+    }
+}
+
+fn opening_rename_selection(name: &str, is_dir: bool, full_name: bool) -> std::ops::Range<usize> {
+    let end = if full_name { name.chars().count() } else { initial_selection_chars(name, is_dir) };
+    0..end
+}
+
+fn next_rename_selection(
+    name: &str,
+    is_dir: bool,
+    current: Option<std::ops::Range<usize>>,
+) -> std::ops::Range<usize> {
+    let end = name.chars().count();
+    let stem = initial_selection_chars(name, is_dir);
+    if stem + 1 >= end {
+        return 0..end;
+    }
+    match current {
+        Some(range) if range == (0..stem) => 0..end,
+        Some(range) if range == (0..end) => (stem + 1)..end,
+        _ => 0..stem,
+    }
+}
+
+fn set_extension_lock(buffer: &mut String, suffix: &str, enabled: bool) {
+    if enabled {
+        if let Some(stem) = buffer.strip_suffix(suffix) {
+            buffer.truncate(stem.len());
+        }
+    } else {
+        buffer.push_str(suffix);
+    }
+}
+
+fn rename_candidate(buffer: &str, locked_suffix: Option<&str>) -> String {
+    match locked_suffix {
+        Some(suffix) => format!("{buffer}{suffix}"),
+        None => buffer.to_owned(),
     }
 }
 
@@ -53,9 +93,16 @@ fn shown_error(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenameMode {
+    FullName,
+    KeepExtension,
+    NewFolder,
+}
+
 impl App {
-    pub(crate) fn open_rename(&mut self, path: std::path::PathBuf, ctx: &egui::Context) {
-        let name = path
+    pub(crate) fn open_rename(&mut self, path: PathBuf, mode: RenameMode, ctx: &egui::Context) {
+        let mut name = path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
@@ -64,13 +111,24 @@ impl App {
             .flat_map(|panel| panel.entries())
             .find(|entry| entry.path == path)
             .is_some_and(|entry| entry.is_dir);
+        let keep_extension = if mode == RenameMode::KeepExtension {
+            let Some(suffix) = rename_suffix(&path).filter(|_| !is_dir) else {
+                return;
+            };
+            set_extension_lock(&mut name, suffix, true);
+            true
+        } else {
+            false
+        };
         let case_insensitive = path
             .parent()
             .is_some_and(crate::pathname::volume_is_case_insensitive);
         self.ui.modals.renaming = Some(RenameState {
             siblings: crate::workspace::Workspace::rename_siblings(&path),
             path,
+            new_folder: mode == RenameMode::NewFolder,
             buffer: name,
+            keep_extension,
             error: None,
         });
         ctx.data_mut(|data| {
@@ -91,11 +149,26 @@ impl App {
 
         let mut commit = false;
         let mut cancel = false;
+        let mut forgotten = None;
 
         super::sheet_window("Rename", t, 14).show(ctx, |ui| {
             ui.set_width(360.0);
+            let is_dir = state.new_folder || ui
+                .ctx()
+                .data(|data| data.get_temp::<bool>(egui::Id::new(RENAME_IS_DIR)))
+                .unwrap_or(false);
+            let suffix = (!is_dir).then(|| rename_suffix(&state.path)).flatten();
+            let mut extension_interaction = false;
+            if let Some(suffix) = suffix {
+                let lock = ui.checkbox(&mut state.keep_extension, format!("Keep extension {suffix}"));
+                extension_interaction = lock.has_focus() || lock.lost_focus() || lock.clicked();
+                if lock.changed() {
+                    set_extension_lock(&mut state.buffer, suffix, state.keep_extension);
+                }
+            }
+            let locked_suffix = suffix.filter(|_| state.keep_extension);
             let label = ui.label(
-                egui::RichText::new("Rename to:")
+                egui::RichText::new(if locked_suffix.is_some() { "Name without extension:" } else { "Rename to:" })
                     .size(12.0)
                     .color(t.text_muted),
             );
@@ -106,21 +179,44 @@ impl App {
                 .margin(egui::vec2(8.0, 6.0));
             let resp = ui.add(edit).labelled_by(label.id);
 
-            // Grab focus and select the basename on the first frame.
-            if Self::take_modal_opened(ui.ctx(), UiModal::Rename) {
+            let opened = Self::take_modal_opened(ui.ctx(), UiModal::Rename);
+            if opened {
                 resp.request_focus();
-                let is_dir = ui
-                    .ctx()
-                    .data(|data| data.get_temp::<bool>(egui::Id::new(RENAME_IS_DIR)))
-                    .unwrap_or(false);
-                let stem = initial_selection_chars(&state.buffer, is_dir);
+            }
+            let cycle = locked_suffix.is_none() && resp.has_focus()
+                && ui.input_mut(|input| {
+                    input.modifiers.is_none()
+                        && input.consume_key(egui::Modifiers::NONE, egui::Key::F2)
+                });
+            if opened || cycle {
                 let mut text_state =
                     egui::TextEdit::load_state(ui.ctx(), resp.id).unwrap_or_default();
+                let selection = if opened {
+                    opening_rename_selection(
+                        &state.buffer,
+                        is_dir,
+                        self.select_full_name_on_rename || locked_suffix.is_some(),
+                    )
+                } else {
+                    next_rename_selection(
+                        &state.buffer,
+                        is_dir,
+                        text_state.cursor.char_range().map(|range| {
+                            let range = range.as_sorted_char_range();
+                            range.start.0..range.end.0
+                        }),
+                    )
+                };
                 text_state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(stem),
+                    egui::text::CCursor::new(selection.start),
+                    egui::text::CCursor::new(selection.end),
                 )));
                 text_state.store(ui.ctx(), resp.id);
+            }
+            if let Some(suffix) = locked_suffix {
+                ui.small(format!("Result: {}", rename_candidate(&state.buffer, Some(suffix))));
+            } else if initial_selection_chars(&state.buffer, is_dir) + 1 < state.buffer.chars().count() {
+                ui.small("F2 switches between the name, full name, and extension.");
             }
 
             // Validate against the directory snapshot captured when the
@@ -130,15 +226,83 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let live_error = if rename_is_noop(&state.buffer, &old_name) {
+            let case_insensitive = ui
+                .ctx()
+                .data(|data| data.get_temp::<bool>(egui::Id::new(RENAME_CASE_INSENSITIVE)))
+                .unwrap_or(false);
+            let mut recent_name_interaction = false;
+            if state.new_folder {
+                let recent = &self.recent_folder_names;
+                let prefix = state.buffer.trim();
+                if !prefix.is_empty() && !rename_is_noop(prefix, &old_name) {
+                    let folded = prefix.to_lowercase();
+                    if let Some(name) = recent.iter().find(|name| {
+                        let name_folded = name.to_lowercase();
+                        name_folded != folded
+                            && name_folded.starts_with(&folded)
+                            && crate::pathname::validate_new_name_on_volume(
+                                name,
+                                &state.siblings,
+                                case_insensitive,
+                            )
+                            .is_ok()
+                    }) {
+                        let suggestion = ui.add(
+                            egui::Button::new(format!("Use {name}")).truncate(),
+                        );
+                        recent_name_interaction = suggestion.has_focus()
+                            || suggestion.lost_focus()
+                            || suggestion.clicked();
+                        if suggestion.clicked() {
+                            state.buffer.clone_from(name);
+                            resp.request_focus();
+                        }
+                    }
+                }
+                if !recent.is_empty() {
+                    let menu = ui.menu_button("Recent folder names", |ui| {
+                        ui.set_width(280.0);
+                        for name in recent {
+                            ui.push_id(name, |ui| ui.horizontal(|ui| {
+                                let available = crate::pathname::validate_new_name_on_volume(
+                                    name, &state.siblings, case_insensitive,
+                                ).is_ok();
+                                let recall = ui
+                                    .add_enabled(
+                                        available,
+                                        egui::Button::new(name).truncate().min_size(egui::vec2(208.0, 0.0)),
+                                    )
+                                    .on_disabled_hover_text("This name is unavailable in this folder.");
+                                let forget = ui.button("Forget");
+                                forget.widget_info(|| egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    format!("Forget recent folder name {name}"),
+                                ));
+                                if forget.clicked() {
+                                    forgotten = Some(name.clone());
+                                } else if recall.clicked() {
+                                    state.buffer.clone_from(name);
+                                    resp.request_focus();
+                                    ui.close();
+                                }
+                            }));
+                        }
+                    });
+                    recent_name_interaction |= menu.inner.is_some()
+                        || menu.response.has_focus()
+                        || menu.response.lost_focus()
+                        || menu.response.clicked();
+                }
+            }
+            let candidate = rename_candidate(&state.buffer, locked_suffix);
+            let live_error = if locked_suffix.is_some() && state.buffer.trim().is_empty() {
+                Some("Enter a name before the extension.".to_owned())
+            } else if rename_is_noop(&candidate, &old_name) {
                 None
             } else {
-                let case_insensitive = ui
-                    .ctx()
-                    .data(|data| data.get_temp::<bool>(egui::Id::new(RENAME_CASE_INSENSITIVE)))
-                    .unwrap_or(false);
                 crate::pathname::validate_new_name_on_volume(
-                    &state.buffer,
+                    &candidate,
                     &state.siblings,
                     case_insensitive,
                 )
@@ -149,7 +313,7 @@ impl App {
             let commit_error = ui
                 .ctx()
                 .data(|data| data.get_temp::<(String, String)>(egui::Id::new(COMMIT_ERROR)));
-            state.error = shown_error(live_error, commit_error.as_ref(), &state.buffer);
+            state.error = shown_error(live_error, commit_error.as_ref(), &candidate);
 
             if name_is_lossy(&state.path) {
                 ui.add_space(4.0);
@@ -200,7 +364,7 @@ impl App {
                 }
 
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if enter && can_commit {
+                if enter && can_commit && !recent_name_interaction && !extension_interaction {
                     commit = true;
                 }
                 if escape_requested {
@@ -209,23 +373,27 @@ impl App {
             });
         });
 
+        if let Some(forgotten) = forgotten {
+            self.recent_folder_names.retain(|name| name != &forgotten);
+            self.save_recent_folder_names();
+            ctx.request_repaint();
+        }
         if cancel {
             self.ui.modals.renaming = None;
             return;
         }
         if commit {
-            let (path, buffer, changed) = {
+            let (path, buffer, changed, new_folder) = {
                 let s = self.ui.modals.renaming.as_ref().unwrap();
                 let old_name = s
                     .path
                     .file_name()
                     .map(|name| name.to_string_lossy())
                     .unwrap_or_default();
-                (
-                    s.path.clone(),
-                    s.buffer.clone(),
-                    !rename_is_noop(&s.buffer, &old_name),
-                )
+                let locked_suffix = s.keep_extension.then(|| rename_suffix(&s.path)).flatten();
+                let candidate = rename_candidate(&s.buffer, locked_suffix);
+                let changed = !rename_is_noop(&candidate, &old_name);
+                (s.path.clone(), candidate, changed, s.new_folder)
             };
             if !changed {
                 self.ui.modals.renaming = None;
@@ -234,6 +402,14 @@ impl App {
             match self.ws.commit_rename(&path, &buffer) {
                 Ok(()) => {
                     self.ui.modals.renaming = None;
+                    if new_folder {
+                        let name = buffer.trim();
+                        self.recent_folder_names.retain(|previous| previous != name);
+                        self.recent_folder_names.insert(0, name.to_string());
+                        self.recent_folder_names
+                            .truncate(crate::session::RECENT_FOLDER_NAME_LIMIT);
+                        self.save_recent_folder_names();
+                    }
                     ctx.data_mut(|data| {
                         data.remove::<(String, String)>(egui::Id::new(COMMIT_ERROR))
                     });
@@ -260,11 +436,54 @@ impl App {
             }
         }
     }
+
+    fn save_recent_folder_names(&mut self) {
+        let session = self.to_session();
+        crate::persistence::report_save(
+            "Session",
+            crate::session::save_with(self.persistence.as_ref(), &session, &mut self.session_gate),
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{initial_selection_chars, name_is_lossy, rename_is_noop, shown_error};
+    use super::{
+        initial_selection_chars, name_is_lossy, next_rename_selection, opening_rename_selection, rename_is_noop, shown_error,
+    };
+
+    #[test]
+    fn locked_extension_round_trips_and_keeps_original_case() {
+        use super::{rename_candidate, rename_suffix, set_extension_lock};
+        use std::path::Path;
+
+        let suffix = rename_suffix(Path::new("archive.tar.GZ")).unwrap();
+        assert_eq!(suffix, ".GZ");
+        let mut buffer = "archive.tar.GZ".to_owned();
+        set_extension_lock(&mut buffer, suffix, true);
+        assert_eq!(buffer, "archive.tar");
+        buffer = "release.v2".to_owned();
+        assert_eq!(rename_candidate(&buffer, Some(suffix)), "release.v2.GZ");
+        set_extension_lock(&mut buffer, suffix, false);
+        assert_eq!(buffer, "release.v2.GZ");
+        assert_eq!(rename_suffix(Path::new(".gitignore")), None);
+        assert_eq!(rename_suffix(Path::new("README")), None);
+    }
+
+    #[test]
+    fn f2_cycles_unicode_stem_whole_name_and_extension() {
+        let name = "café.final.pdf";
+        let stem = next_rename_selection(name, false, None);
+        let whole = next_rename_selection(name, false, Some(stem.clone()));
+        let extension = next_rename_selection(name, false, Some(whole.clone()));
+        assert_eq!(stem, 0..10);
+        assert_eq!(whole, 0..14);
+        assert_eq!(extension, 11..14);
+        assert_eq!(next_rename_selection(name, false, Some(extension)), stem);
+        assert_eq!(next_rename_selection(".bashrc", false, None), 0..7);
+        assert_eq!(next_rename_selection("folder.ext", true, None), 0..10);
+        assert_eq!(next_rename_selection("file.", false, None), 0..5);
+    }
 
     #[test]
     fn unedited_name_with_edge_spaces_is_a_noop() {
@@ -306,6 +525,9 @@ mod tests {
 
     #[test]
     fn opening_selects_the_stem_of_files_only() {
+        assert_eq!(opening_rename_selection("café.pdf", false, false), 0..4);
+        assert_eq!(opening_rename_selection("café.pdf", false, true), 0..8);
+        assert_eq!(opening_rename_selection("café.pdf", true, false), 0..8);
         assert_eq!(initial_selection_chars("report.final.pdf", false), 12);
         assert_eq!(initial_selection_chars("caf\u{e9}.txt", false), 4);
         assert_eq!(initial_selection_chars(".bashrc", false), 7);

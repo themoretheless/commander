@@ -1,5 +1,39 @@
 //! Review projection and explicit direction edits; original plan identities are retained.
-use crate::sync::{SyncAction, SyncDirection, SyncStatus};
+use crate::{
+    name_filter::{ExtendedGlob, compile_extended_glob},
+    sync::{SyncAction, SyncDirection, SyncStatus},
+};
+use std::{cmp::Reverse, collections::VecDeque, ops::RangeInclusive};
+
+const FILTER_HISTORY_LIMIT: usize = 16;
+type FilterEdit = Vec<(usize, SyncDirection)>;
+
+pub enum BudgetOrder<'a> {
+    Plan,
+    Smallest,
+    Largest,
+    Oldest,
+    Newest,
+    Patterns(&'a [ExtendedGlob]),
+}
+
+pub fn compile_budget_patterns(input: &str) -> Result<Vec<ExtendedGlob>, String> {
+    let mut patterns = Vec::new();
+    for (line, pattern) in input.lines().map(str::trim).enumerate() {
+        if pattern.is_empty() {
+            continue;
+        }
+        if patterns.len() == 32 {
+            return Err("Use at most 32 priority patterns".into());
+        }
+        patterns.push(
+            compile_extended_glob(pattern, false).map_err(|error| {
+                format!("Invalid priority pattern on line {}: {error}", line + 1)
+            })?,
+        );
+    }
+    Ok(patterns)
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Scope {
     #[default]
@@ -10,13 +44,16 @@ pub enum Scope {
     OneSided,
     PairedFiles,
     MatchingMetadata,
+    SizeChanged,
+    ModifiedTimeChanged,
+    ModifiedTimeUnavailable,
     Folders,
     SameContents,
     DifferentContents,
     UnverifiedContents,
 }
 impl Scope {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::All,
         Self::Planned,
         Self::Skipped,
@@ -24,6 +61,9 @@ impl Scope {
         Self::OneSided,
         Self::PairedFiles,
         Self::MatchingMetadata,
+        Self::SizeChanged,
+        Self::ModifiedTimeChanged,
+        Self::ModifiedTimeUnavailable,
         Self::Folders,
         Self::SameContents,
         Self::DifferentContents,
@@ -38,6 +78,9 @@ impl Scope {
             Self::OneSided => "One-sided",
             Self::PairedFiles => "Paired files",
             Self::MatchingMetadata => "Matching metadata",
+            Self::SizeChanged => "Size changed",
+            Self::ModifiedTimeChanged => "Modified time changed",
+            Self::ModifiedTimeUnavailable => "Modified time unavailable",
             Self::Folders => "Folder pairs",
             Self::SameContents => "Same contents",
             Self::DifferentContents => "Different contents",
@@ -67,6 +110,12 @@ impl Scope {
             Self::MatchingMetadata => {
                 row.status == SyncStatus::Identical
                     && row.content == crate::sync_content::Comparison::Unchecked
+            }
+            Self::SizeChanged => row.metadata_changes().0 == Some(true),
+            Self::ModifiedTimeChanged => row.metadata_changes().1 == Some(true),
+            Self::ModifiedTimeUnavailable => {
+                let (size, modified) = row.metadata_changes();
+                size.is_some() && modified.is_none()
             }
             Self::SameContents => row.content == crate::sync_content::Comparison::Equal,
             Self::DifferentContents => row.content == crate::sync_content::Comparison::Different,
@@ -109,15 +158,23 @@ pub enum Sort {
     Name,
     Status,
     Direction,
+    SourceSize,
 }
 impl Sort {
-    pub const ALL: [Self; 4] = [Self::PlanOrder, Self::Name, Self::Status, Self::Direction];
+    pub const ALL: [Self; 5] = [
+        Self::PlanOrder,
+        Self::Name,
+        Self::Status,
+        Self::Direction,
+        Self::SourceSize,
+    ];
     pub const fn label(self) -> &'static str {
         match self {
             Self::PlanOrder => "Plan order",
             Self::Name => "Name",
             Self::Status => "Status",
             Self::Direction => "Direction",
+            Self::SourceSize => "Source size",
         }
     }
     pub const fn key(self) -> &'static str {
@@ -126,6 +183,7 @@ impl Sort {
             Self::Name => "name",
             Self::Status => "status",
             Self::Direction => "direction",
+            Self::SourceSize => "source_size",
         }
     }
 }
@@ -166,6 +224,8 @@ struct Key {
 #[derive(Default)]
 pub struct Review {
     pub query: String,
+    pub min_copy_size: String,
+    pub max_copy_size: String,
     pub masks: bool,
     pub scope: Scope,
     pub sort: Sort,
@@ -173,8 +233,190 @@ pub struct Review {
     pub indices: Vec<usize>,
     pub hidden_planned: usize,
     key: Option<Key>,
+    filter_undo: VecDeque<FilterEdit>,
+    filter_redo: Vec<FilterEdit>,
 }
 impl Review {
+    pub fn copy_size_range(&self) -> Result<Option<RangeInclusive<u64>>, &'static str> {
+        let min = self.min_copy_size.trim();
+        let max = self.max_copy_size.trim();
+        if min.is_empty() && max.is_empty() {
+            return Ok(None);
+        }
+        let min = if min.is_empty() {
+            0
+        } else {
+            crate::query::parse_bytes(min)?
+        };
+        let max = if max.is_empty() {
+            u64::MAX
+        } else {
+            crate::query::parse_bytes(max)?
+        };
+        if min > max {
+            return Err("Minimum file size exceeds maximum file size.");
+        }
+        Ok(Some(min..=max))
+    }
+
+    pub fn skip_copies_outside_size(
+        &mut self,
+        actions: &mut [SyncAction],
+        range: RangeInclusive<u64>,
+    ) -> usize {
+        let outside: Vec<_> = actions
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| {
+                action
+                    .planned_file_bytes()
+                    .is_some_and(|bytes| !range.contains(&bytes))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        self.skip_filtered_copies(actions, &outside)
+    }
+
+    pub fn fit_copy_budget(
+        &mut self,
+        actions: &mut [SyncAction],
+        mut remaining: u64,
+        order: BudgetOrder<'_>,
+    ) -> usize {
+        let mut candidates: Vec<_> = actions
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| action.direction != SyncDirection::Skip)
+            .map(|(index, action)| (index, action.planned_file_bytes()))
+            .collect();
+        match order {
+            BudgetOrder::Plan => {}
+            BudgetOrder::Smallest => {
+                candidates.sort_unstable_by_key(|&(index, bytes)| (bytes.is_none(), bytes, index));
+            }
+            BudgetOrder::Largest => {
+                candidates.sort_unstable_by_key(|&(index, bytes)| {
+                    (bytes.is_none(), Reverse(bytes), index)
+                });
+            }
+            BudgetOrder::Oldest => {
+                candidates.sort_unstable_by_key(|&(index, _)| {
+                    let modified = actions[index].planned_source_modified();
+                    (modified.is_none(), modified, index)
+                });
+            }
+            BudgetOrder::Newest => {
+                candidates.sort_unstable_by_key(|&(index, _)| {
+                    let modified = actions[index].planned_source_modified();
+                    (modified.is_none(), Reverse(modified), index)
+                });
+            }
+            BudgetOrder::Patterns(patterns) => {
+                candidates.sort_by_cached_key(|&(index, _)| {
+                    let rank = patterns
+                        .iter()
+                        .position(|pattern| pattern.is_match(&actions[index].name));
+                    (rank.unwrap_or(patterns.len()), index)
+                });
+            }
+        }
+        let mut outside = Vec::new();
+        for (index, bytes) in candidates {
+            if let Some(next) = bytes.and_then(|size| remaining.checked_sub(size)) {
+                remaining = next;
+            } else {
+                outside.push(index);
+            }
+        }
+        self.skip_filtered_copies(actions, &outside)
+    }
+
+    pub fn skip_filtered_copies(&mut self, actions: &mut [SyncAction], indices: &[usize]) -> usize {
+        let mut undo = Vec::new();
+        for &index in indices {
+            let action = &mut actions[index];
+            if action.direction != SyncDirection::Skip {
+                undo.push((index, action.direction));
+                action.direction = SyncDirection::Skip;
+            }
+        }
+        let skipped = undo.len();
+        if skipped != 0 {
+            self.record_filter_edit(undo);
+            self.filter_redo.clear();
+            self.refresh(actions);
+        }
+        skipped
+    }
+
+    pub fn has_filter_undo(&self) -> bool {
+        !self.filter_undo.is_empty()
+    }
+
+    pub fn has_filter_redo(&self) -> bool {
+        !self.filter_redo.is_empty()
+    }
+
+    pub fn clear_filter_history(&mut self) {
+        self.filter_undo.clear();
+        self.filter_redo.clear();
+    }
+
+    fn record_filter_edit(&mut self, edit: FilterEdit) {
+        if self.filter_undo.len() == FILTER_HISTORY_LIMIT {
+            self.filter_undo.pop_front();
+        }
+        self.filter_undo.push_back(edit);
+    }
+
+    pub fn undo_filter(
+        &mut self,
+        actions: &mut [SyncAction],
+        policy: crate::sync::SyncPolicy,
+    ) -> usize {
+        let Some(mut edit) = self.filter_undo.pop_back() else {
+            return 0;
+        };
+        edit.retain(|&(index, direction)| {
+            let Some(action) = actions.get_mut(index) else {
+                return false;
+            };
+            if action.direction != SyncDirection::Skip || !action.allows_under(direction, policy) {
+                return false;
+            }
+            action.direction = direction;
+            true
+        });
+        let restored = edit.len();
+        if restored != 0 {
+            self.filter_redo.push(edit);
+            self.refresh(actions);
+        }
+        restored
+    }
+
+    pub fn redo_filter(&mut self, actions: &mut [SyncAction]) -> usize {
+        let Some(mut edit) = self.filter_redo.pop() else {
+            return 0;
+        };
+        edit.retain(|&(index, direction)| {
+            let Some(action) = actions.get_mut(index) else {
+                return false;
+            };
+            if action.direction != direction {
+                return false;
+            }
+            action.direction = SyncDirection::Skip;
+            true
+        });
+        let skipped = edit.len();
+        if skipped != 0 {
+            self.record_filter_edit(edit);
+            self.refresh(actions);
+        }
+        skipped
+    }
+
     pub fn refresh(&mut self, actions: &[SyncAction]) -> bool {
         if self.key.as_ref().is_some_and(|key| {
             key.query == self.query
@@ -224,6 +466,15 @@ impl Review {
                 Sort::Status => status_rank(&actions[*a]).cmp(&status_rank(&actions[*b])),
                 Sort::Direction => direction_rank(actions[*a].direction)
                     .cmp(&direction_rank(actions[*b].direction)),
+                Sort::SourceSize => {
+                    let a = actions[*a].planned_file_bytes();
+                    let b = actions[*b].planned_file_bytes();
+                    let unknown_order = a.is_none().cmp(&b.is_none());
+                    if unknown_order != std::cmp::Ordering::Equal {
+                        return unknown_order;
+                    }
+                    a.cmp(&b)
+                }
             };
             let primary = if self.descending {
                 primary.reverse()
@@ -278,7 +529,7 @@ impl Review {
                     }
                 }
             };
-            if row.direction != target && row.allows(target) {
+            if row.direction != target && row.allows_under(target, policy) {
                 row.direction = target;
                 changed += 1;
             }
@@ -340,7 +591,7 @@ impl Review {
         ui.horizontal_wrapped(|ui| {
             ui.label("Sort rows");
             for sort in Sort::ALL {
-                let response=ui.selectable_value(&mut self.sort,sort,sort.label()).on_hover_text(match sort {Sort::Status=>"Conflicts, one-sided rows, newer files, folder pairs, then metadata matches. Names break ties.",Sort::Direction=>"To left, to right, then skipped. Names break ties.",_=>"Changes the review order only; the original plan stays unchanged."});
+                let response=ui.selectable_value(&mut self.sort,sort,sort.label()).on_hover_text(match sort {Sort::Status=>"Conflicts, one-sided rows, newer files, folder pairs, then metadata matches. Names break ties.",Sort::Direction=>"To left, to right, then skipped. Names break ties.",Sort::SourceSize=>"Order by the planned source file size. Rows without a source file size stay last.",_=>"Changes the review order only; the original plan stays unchanged."});
                 #[cfg(any(test,feature="visual-qa"))]
                 ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new(("sync-sort",sort.key())),response.rect));
                 #[cfg(not(any(test,feature="visual-qa")))]
@@ -372,6 +623,42 @@ impl Review {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sync_filter_undo_restores_only_still_skipped_rows_and_is_consumed_once() {
+        use crate::sync::{
+            SyncDirection::{Skip, ToLeft, ToRight},
+            SyncPolicy, SyncStatus, test_action,
+        };
+        let mut actions = [
+            test_action("a", SyncStatus::LeftNewer, ToRight),
+            test_action("b", SyncStatus::RightNewer, ToLeft),
+            test_action("c", SyncStatus::Identical, Skip),
+        ];
+        let mut review = super::Review::default();
+        assert_eq!(review.skip_filtered_copies(&mut actions, &[0, 1, 2]), 2);
+        assert_eq!(review.skip_filtered_copies(&mut actions, &[2]), 0);
+        actions[0].direction = ToLeft;
+        assert_eq!(review.undo_filter(&mut actions, SyncPolicy::TwoWay), 1);
+        assert_eq!(
+            actions.each_ref().map(|action| action.direction),
+            [ToLeft, ToLeft, Skip]
+        );
+        assert!(!review.has_filter_undo());
+        assert!(review.has_filter_redo());
+        assert_eq!(review.redo_filter(&mut actions), 1);
+        assert_eq!(
+            actions.each_ref().map(|action| action.direction),
+            [ToLeft, Skip, Skip]
+        );
+        assert_eq!(review.skip_filtered_copies(&mut actions, &[0]), 1);
+        assert_eq!(review.undo_filter(&mut actions, SyncPolicy::TwoWay), 1);
+        assert_eq!(review.undo_filter(&mut actions, SyncPolicy::TwoWay), 1);
+        assert_eq!(review.skip_filtered_copies(&mut actions, &[0]), 1);
+        assert!(!review.has_filter_redo());
+        review.clear_filter_history();
+        assert!(!review.has_filter_undo());
+    }
+
     use super::*;
     fn rows() -> Vec<SyncAction> {
         use crate::sync::test_action;

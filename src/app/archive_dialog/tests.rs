@@ -205,6 +205,7 @@ fn archive_shown_group_actions_preserve_hidden_selection_and_validate_every_iden
     }
     let mut report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 5,
         decoded: 15,
         strict_headers: false,
@@ -301,6 +302,7 @@ fn preferred_fixture() -> (crate::archive::ArchiveListing, crate::archive_check:
     }
     let report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 5,
         decoded: 15,
         strict_headers: false,
@@ -332,7 +334,7 @@ fn archive_preferred_keepers_rank_without_overriding_counts_protection_or_cutoff
                 ..Default::default()
             };
             let mut selected = BTreeSet::from([4]);
-            apply(&report, &listing, scope, &keep, &mut selected).unwrap();
+            apply(&report, &listing, scope.as_ref().map(std::slice::from_ref), &keep, &mut selected).unwrap();
             let keeper = if order == O::Last { 1 } else { 2 };
             assert_eq!(
                 selected,
@@ -355,7 +357,7 @@ fn archive_preferred_keepers_rank_without_overriding_counts_protection_or_cutoff
                 ..Default::default()
             };
             let mut selected = BTreeSet::from([4]);
-            apply(&report, &listing, scope, &keep, &mut selected).unwrap();
+            apply(&report, &listing, scope.as_ref().map(std::slice::from_ref), &keep, &mut selected).unwrap();
             assert_eq!(selected.into_iter().collect::<Vec<_>>(), wanted);
         }
         let keep = ContentKeep {
@@ -364,7 +366,7 @@ fn archive_preferred_keepers_rank_without_overriding_counts_protection_or_cutoff
             ..Default::default()
         };
         let mut selected = BTreeSet::from([2, 4]);
-        apply(&report, &listing, scope, &keep, &mut selected).unwrap();
+        apply(&report, &listing, scope.as_ref().map(std::slice::from_ref), &keep, &mut selected).unwrap();
         assert_eq!(selected, BTreeSet::from([2, 4]));
     }
 }
@@ -482,6 +484,7 @@ fn archive_priority_chains_resolve_ties_in_order_with_stable_fallback_and_atomic
     }
     let report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 6,
         decoded: 18,
         strict_headers: false,
@@ -555,7 +558,7 @@ fn archive_priority_chains_resolve_ties_in_order_with_stable_fallback_and_atomic
                 ..Default::default()
             };
             let mut selected = BTreeSet::from([5]);
-            select_redundant_content_groups(&report, &listing, group, &keep, &mut selected)
+            select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
                 .unwrap();
             assert_eq!(selected.into_iter().collect::<Vec<_>>(), wanted, "{keep:?}");
         }
@@ -570,7 +573,7 @@ fn archive_priority_chains_resolve_ties_in_order_with_stable_fallback_and_atomic
             };
             let mut selected = BTreeSet::from([2, 5]);
             assert!(
-                select_redundant_content_groups(&report, &listing, group, &keep, &mut selected)
+                select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
                     .is_err()
             );
             assert_eq!(selected, BTreeSet::from([2, 5]));
@@ -729,6 +732,7 @@ fn archive_candidate_patterns_limit_selection_and_count_other_members_as_keepers
     }
     let mut report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 5,
         decoded: 15,
         strict_headers: false,
@@ -768,7 +772,7 @@ fn archive_candidate_patterns_limit_selection_and_count_other_members_as_keepers
                 ..Default::default()
             };
             let mut selected = BTreeSet::from([0, 1, 2, 3, 4]);
-            select_redundant_content_groups(&report, &listing, group, &keep, &mut selected)
+            select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
                 .unwrap();
             assert_eq!(
                 selected.into_iter().collect::<Vec<_>>(),
@@ -788,7 +792,7 @@ fn archive_candidate_patterns_limit_selection_and_count_other_members_as_keepers
             };
             let mut selected = BTreeSet::from([1, 4]);
             assert!(
-                select_redundant_content_groups(&report, &listing, group, &keep, &mut selected)
+                select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
                     .is_err()
             );
             assert_eq!(selected, BTreeSet::from([1, 4]));
@@ -903,6 +907,7 @@ fn archive_group_cutoff_skips_complete_new_or_unknown_groups_without_changing_se
     }
     let mut report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 7,
         decoded: 21,
         strict_headers: false,
@@ -949,7 +954,7 @@ fn archive_group_cutoff_skips_complete_new_or_unknown_groups_without_changing_se
             ..Default::default()
         };
         let mut selected = BTreeSet::from([2, 4, 6]);
-        select_redundant_content_groups(&report, &listing, Some(group), &keep, &mut selected)
+        select_redundant_content_groups(&report, &listing, Some(&[group]), &keep, &mut selected)
             .unwrap();
         assert_eq!(selected.into_iter().collect::<Vec<_>>(), wanted);
     }
@@ -987,6 +992,7 @@ fn archive_protection_lists_union_matches_and_refuse_invalid_lines_atomically() 
     }
     let report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 5,
         decoded: 15,
         strict_headers: false,
@@ -1022,7 +1028,7 @@ fn archive_protection_lists_union_matches_and_refuse_invalid_lines_atomically() 
                 ..Default::default()
             };
             let mut selected = BTreeSet::from([4]);
-            select_redundant_content_groups(&report, &listing, group, &keep, &mut selected)
+            select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
                 .unwrap();
             assert_eq!(selected.into_iter().collect::<Vec<_>>(), wanted, "{glob:?}");
         }
@@ -1043,7 +1049,7 @@ fn archive_protection_lists_union_matches_and_refuse_invalid_lines_atomically() 
             };
             let mut selected = BTreeSet::from([2, 4]);
             let actual =
-                select_redundant_content_groups(&report, &listing, group, &keep, &mut selected)
+                select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
                     .unwrap_err();
             assert!(actual.contains(error), "{actual}");
             assert_eq!(selected, BTreeSet::from([2, 4]));
@@ -1076,6 +1082,7 @@ fn archive_protection_can_match_names_at_any_depth_with_explicit_letter_case() {
     }
     let report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 6,
         decoded: 18,
         strict_headers: false,
@@ -1119,7 +1126,7 @@ fn archive_protection_can_match_names_at_any_depth_with_explicit_letter_case() {
                 candidate_globs: String::new(),
             };
             let mut selected = BTreeSet::from([0, 1, 2, 3, 4, 5]);
-            select_redundant_content_groups(&report, &listing, group, &keep, &mut selected)
+            select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
                 .unwrap();
             assert_eq!(
                 selected.into_iter().collect::<Vec<_>>(),
@@ -1148,6 +1155,7 @@ fn protected_archive_paths_are_always_kept_and_fill_the_total_minimum() {
     }
     let mut report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 6,
         decoded: 18,
         strict_headers: false,
@@ -1189,7 +1197,7 @@ fn protected_archive_paths_are_always_kept_and_fill_the_total_minimum() {
                 candidate_globs: String::new(),
             };
             let mut selected = BTreeSet::from([0, 1, 2, 3, 4, 5]);
-            select_redundant_content_groups(&report, &listing, group, &keep, &mut selected)
+            select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
                 .unwrap();
             assert_eq!(
                 selected.into_iter().collect::<Vec<_>>(),
@@ -1300,6 +1308,7 @@ fn archive_depth_keepers_count_folders_and_preserve_stable_identity() {
     }
     let mut report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 6,
         decoded: 18,
         strict_headers: false,
@@ -1330,7 +1339,7 @@ fn archive_depth_keepers_count_folders_and_preserve_stable_identity() {
             select_redundant_content_groups(
                 &report,
                 &listing,
-                group,
+                group.as_ref().map(std::slice::from_ref),
                 &ContentKeep {
                     preferred_globs: String::new(),
                     count,
@@ -1391,6 +1400,7 @@ fn archive_time_keepers_use_declared_dates_stable_ties_and_missing_last() {
     }
     let mut report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 6,
         decoded: 18,
         strict_headers: false,
@@ -1421,7 +1431,7 @@ fn archive_time_keepers_use_declared_dates_stable_ties_and_missing_last() {
             select_redundant_content_groups(
                 &report,
                 &listing,
-                group,
+                group.as_ref().map(std::slice::from_ref),
                 &ContentKeep {
                     preferred_globs: String::new(),
                     count,
@@ -1556,6 +1566,7 @@ fn archive_replica_count_and_order_keep_exact_original_indices() {
         .collect();
     let report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 5,
         decoded: 15,
         strict_headers: false,
@@ -1648,6 +1659,7 @@ fn redundant_archive_selection_preserves_lowest_original_index_and_refuses_stale
         .collect();
     let mut report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 5,
         decoded: 6,
         strict_headers: false,
@@ -1657,7 +1669,7 @@ fn redundant_archive_selection_preserves_lowest_original_index_and_refuses_stale
     super::select_redundant_content_groups(
         &report,
         &listing,
-        Some(0),
+        Some(&[0]),
         &super::ContentKeep::default(),
         &mut selected,
     )
@@ -1666,7 +1678,7 @@ fn redundant_archive_selection_preserves_lowest_original_index_and_refuses_stale
     super::select_redundant_content_groups(
         &report,
         &listing,
-        None,
+        Some(&[1, 0]),
         &super::ContentKeep::default(),
         &mut selected,
     )
@@ -1677,12 +1689,24 @@ fn redundant_archive_selection_preserves_lowest_original_index_and_refuses_stale
         super::select_redundant_content_groups(
             &report,
             &listing,
-            Some(99),
+            Some(&[0, 99]),
             &super::ContentKeep::default(),
             &mut selected
         )
         .is_err()
     );
+    assert_eq!(selected, before);
+    assert!(
+        super::select_redundant_content_groups(
+            &report,
+            &listing,
+            Some(&[0, 0]),
+            &super::ContentKeep::default(),
+            &mut selected,
+        )
+        .is_err()
+    );
+    assert_eq!(selected, before);
     listing.members[2].size = 42;
     assert!(
         super::select_redundant_content_groups(
@@ -1863,8 +1887,9 @@ use super::{
     step_member_cursor,
 };
 
-fn listing(paths: &[&str]) -> crate::archive::ArchiveListing {
+pub(super) fn listing(paths: &[&str]) -> crate::archive::ArchiveListing {
     crate::archive::ArchiveListing {
+        zip_comment: Box::default(),
         tree: Err("Not indexed".into()),
         kind: crate::archive::ArchiveKind::Zip,
         members: paths
@@ -1912,6 +1937,26 @@ fn password_widget_masks_text_and_discards_undo_snapshots() {
 }
 
 #[test]
+fn archive_history_jump_keeps_intermediate_locations_and_restores_focus() {
+    let mut filter = MemberFilter::default();
+    for (index, folder) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        filter.navigate(Some(folder.into()));
+        filter.focused = Some(index);
+    }
+    assert!(!filter.history_jump(true, 5));
+    assert!(filter.history_jump(true, 2));
+    assert_eq!(filter.folder, Some("b".into()));
+    assert_eq!(filter.focused, Some(1));
+    assert!(filter.history_jump(false, 1));
+    assert_eq!(filter.folder, Some("c".into()));
+    assert!(filter.history_jump(false, 1));
+    assert_eq!(filter.folder, Some("d".into()));
+    assert_eq!(filter.focused, Some(3));
+    assert!(filter.history_jump(true, 4));
+    assert!(filter.folder.is_none());
+}
+
+#[test]
 fn archive_copy_visible_omits_navigation_and_selected_keeps_hidden_sort_order() {
     let mut listing = listing(&[
         "hidden/file.txt",
@@ -1930,6 +1975,17 @@ fn archive_copy_visible_omits_navigation_and_selected_keeps_hidden_sort_order() 
     filter.visible(&listing, "file2");
     assert_eq!(filter.copy_rows(&listing, &selected, false), [2]);
     assert_eq!(filter.copy_rows(&listing, &selected, true), [1, 2, 0]);
+    assert_eq!(filter.all_export_rows(&listing), [1, 2, 3, 0]);
+    assert_eq!(
+        filter.branch_export_rows(&listing, std::path::Path::new("src")),
+        [1, 2, 3]
+    );
+    assert!(
+        filter
+            .branch_export_rows(&listing, std::path::Path::new("sr"))
+            .is_empty()
+    );
+    assert_eq!(filter.copy_rows(&listing, &selected, false), [2]);
     assert_eq!(selected, [0, 1, 2, 100].into_iter().collect());
 }
 
@@ -1937,10 +1993,185 @@ fn archive_copy_visible_omits_navigation_and_selected_keeps_hidden_sort_order() 
 fn selecting_folder_contents_includes_only_real_subtree_members() {
     let listing = listing(&["a/deep/file", "a/direct", "a-not/sibling", "root"]);
     let mut selected = [3].into_iter().collect();
-    super::select_folder_contents(&listing, std::path::Path::new("a"), &mut selected);
+    assert_eq!(
+        super::ExtractScope::Branch("a".into()).indexes(&listing, &selected, &[2, 3]),
+        [0, 1],
+    );
+    assert_eq!(selected, [3].into_iter().collect());
+    super::change_folder_selection(&listing, std::path::Path::new("a"), &mut selected, true);
     assert_eq!(selected, [0, 1, 3].into_iter().collect());
-    super::select_folder_contents(&listing, std::path::Path::new(""), &mut selected);
+    super::change_folder_selection(&listing, std::path::Path::new(""), &mut selected, true);
     assert_eq!(selected, [0, 1, 2, 3].into_iter().collect());
+    super::change_folder_selection(&listing, std::path::Path::new("a"), &mut selected, false);
+    assert_eq!(selected, [2, 3].into_iter().collect());
+}
+
+#[test]
+fn archive_flat_view_restores_recursive_folder_and_cursor() {
+    let mut filter = MemberFilter::default();
+    filter.set_flat_view(false);
+    assert_eq!(filter.folder.as_deref(), Some(std::path::Path::new("")));
+    filter.navigate_scope(Some("src".into()), true);
+    filter.focused = Some(3);
+    filter.set_flat_view(true);
+    assert!(filter.folder.is_none());
+    assert!(!filter.recursive);
+    filter.set_flat_view(false);
+    assert_eq!(filter.folder.as_deref(), Some(std::path::Path::new("src")));
+    assert!(filter.recursive);
+    assert_eq!(filter.focused, Some(3));
+    assert!(filter.scroll_to_focused);
+    assert!(filter.history_jump(true, 1));
+    assert!(filter.folder.is_none());
+    filter.set_flat_view(false);
+    assert_eq!(filter.focused, Some(3));
+}
+
+#[test]
+fn archive_reveal_member_focuses_visible_rows_and_preserves_filters() {
+    let archive = listing(&["a/one.txt", "b/two.log"]);
+    let mut filter = MemberFilter::default();
+    assert!(filter.reveal_member(&archive, ".txt", 0));
+    assert_eq!(filter.folder, Some("a".into()));
+    assert_eq!(filter.focused, Some(0));
+    assert!(filter.scroll_to_focused);
+    assert!(!filter.reveal_member(&archive, ".txt", 1));
+    assert_eq!(filter.folder, Some("b".into()));
+    assert_eq!(filter.focused, None);
+    assert!(filter.history_jump(true, 1));
+    assert_eq!(filter.focused, Some(0));
+
+    let archive = listing(&["root.txt", "a/deep/one.txt", "a/deep/one.txt"]);
+    let mut filter = MemberFilter::default();
+    filter.navigate_scope(Some("a".into()), true);
+    assert!(filter.reveal_member(&archive, ".txt", 2));
+    assert_eq!(filter.folder, Some("a/deep".into()));
+    assert_eq!(filter.focused, Some(2));
+    assert!(!filter.recursive);
+    assert!(filter.history_jump(true, 1));
+    assert!(filter.recursive);
+    assert!(filter.reveal_member(&archive, ".txt", 0));
+    assert_eq!(filter.folder, Some(std::path::PathBuf::new()));
+    assert_eq!(filter.focused, Some(0));
+}
+
+#[test]
+fn zip_compression_filter_combines_with_encryption_and_restores_saved_method() {
+    let mut archive = listing(&["a.txt", "b.txt", "c.txt", "unknown.txt"]);
+    for (member, (method, encrypted)) in
+        archive
+            .members
+            .iter_mut()
+            .zip([("Deflated", true), ("Stored", true), ("Deflated", false)])
+    {
+        member.zip_info = Some(crate::archive::ZipMemberInfo {
+            comment: String::new(),
+            compression: method.into(),
+            encrypted,
+            encryption: "None".into(),
+            crc32: None,
+        });
+    }
+    let mut filter = MemberFilter {
+        compression_method: Some("Deflated".into()),
+        encrypted: Some(true),
+        ..Default::default()
+    };
+    archive.members[0].size = u64::MAX;
+    archive.members[2].size = 42;
+    let totals = super::compression_totals(&archive);
+    assert_eq!(totals.len(), 2);
+    assert_eq!(totals["Deflated"].files, 2);
+    assert_eq!(totals["Deflated"].unpacked, u128::from(u64::MAX) + 42);
+    assert_eq!(filter.visible(&archive, ""), [0]);
+    assert!(filter.save_filter(""));
+    let saved = filter.saved_filters.front().unwrap().clone();
+    let mut query = String::new();
+    filter.reset_filters(&mut query);
+    assert_eq!(filter.visible(&archive, "").len(), 4);
+    filter.restore_filter(saved, &mut query);
+    assert_eq!(filter.visible(&archive, &query), [0]);
+}
+
+#[test]
+fn zip_encryption_filter_preserves_unknown_metadata_and_saved_scope() {
+    let mut archive = listing(&["encrypted.txt", "plain.txt", "unknown.txt"]);
+    for (member, encrypted) in archive.members.iter_mut().zip([true, false]) {
+        member.zip_info = Some(crate::archive::ZipMemberInfo {
+            comment: String::new(),
+            compression: "Stored".into(),
+            encrypted,
+            encryption: "None".into(),
+            crc32: None,
+        });
+    }
+    let mut filter = MemberFilter {
+        encrypted: Some(true),
+        ..Default::default()
+    };
+    let mut query = ".txt".to_owned();
+    assert_eq!(filter.visible(&archive, &query), [0]);
+    assert!(filter.save_filter(&query));
+    let saved = filter.saved_filters.front().unwrap().clone();
+    filter.encrypted = Some(false);
+    assert_eq!(filter.visible(&archive, &query), [1]);
+    filter.reset_filters(&mut query);
+    assert_eq!(filter.visible(&archive, &query).len(), 3);
+    filter.restore_filter(saved, &mut query);
+    assert_eq!(filter.visible(&archive, &query), [0]);
+}
+
+#[test]
+fn zip_comment_filter_intersects_path_filters_and_round_trips_saved_query() {
+    let mut archive = listing(&["one.txt", "two.log", "three.txt"]);
+    for member in &mut archive.members[..2] {
+        member.zip_info = Some(crate::archive::ZipMemberInfo {
+            comment: "Review Notes".into(),
+            compression: "Stored".into(),
+            encrypted: false,
+            encryption: "None".into(),
+            crc32: None,
+        });
+    }
+    let mut query = ".txt".to_owned();
+    let mut filter = MemberFilter {
+        comment_query: "NOTES".into(),
+        ..Default::default()
+    };
+    assert_eq!(filter.visible(&archive, &query), [0]);
+    assert!(filter.save_filter(&query));
+    let saved = filter.saved_filters.front().unwrap().clone();
+    filter.reset_filters(&mut query);
+    assert_eq!(filter.visible(&archive, &query).len(), 3);
+    filter.restore_filter(saved, &mut query);
+    assert_eq!(filter.visible(&archive, &query), [0]);
+}
+
+#[test]
+fn archive_recursive_folder_view_composes_with_filters_and_history() {
+    let mut archive = listing(&[
+        "a/top.txt",
+        "a/deep/nested.txt",
+        "a/deep/skip.log",
+        "ab/other.txt",
+    ]);
+    archive.tree = crate::archive_tree::Tree::build(&archive.members, || false);
+    let mut filter = MemberFilter::default();
+    filter.navigate(Some("a".into()));
+    filter.visible(&archive, ".txt");
+    assert_eq!(filter.copy_rows(&archive, &Default::default(), false), [0]);
+
+    filter.navigate_scope(Some("a".into()), true);
+    filter.visible(&archive, ".txt");
+    assert_eq!(filter.visible, [1, 0]);
+    assert!(filter.history_jump(true, 1));
+    assert!(!filter.recursive);
+    filter.visible(&archive, ".txt");
+    assert_eq!(filter.copy_rows(&archive, &Default::default(), false), [0]);
+    assert!(filter.history_jump(false, 1));
+    assert!(filter.recursive);
+    filter.visible(&archive, ".txt");
+    assert_eq!(filter.visible, [1, 0]);
 }
 
 #[test]
@@ -2072,6 +2303,7 @@ fn archive_details_show_zip_method_and_password_requirement() {
     let mut listing = listing(&["file"]);
     let member = &mut listing.members[0];
     member.zip_info = Some(crate::archive::ZipMemberInfo {
+        comment: String::new(),
         compression: "Deflated".into(),
         encrypted: true,
         encryption: "ZipCrypto".into(),
@@ -2598,6 +2830,7 @@ fn scanned_content_groups_match_original_index_path_size_before_selection() {
     }
     let report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Zip,
+        member_scope: None,
         members: 3,
         decoded: 9,
         strict_headers: false,
@@ -2641,6 +2874,7 @@ fn content_group_selection_changes_only_one_group_and_refuses_atomically() {
     }
     let mut report = crate::archive_check::Report {
         kind: crate::archive::ArchiveKind::Tar,
+        member_scope: None,
         members: 5,
         decoded: 9,
         strict_headers: false,
@@ -2719,6 +2953,7 @@ fn archive_repeated_crc_candidates_preserve_distinct_ids_zero_and_visible_scope(
     for member in &mut listing.members {
         member.size = 10;
         member.zip_info = Some(crate::archive::ZipMemberInfo {
+            comment: String::new(),
             compression: "Stored".into(),
             encrypted: false,
             encryption: "None".into(),
@@ -2739,11 +2974,37 @@ fn archive_repeated_crc_candidates_preserve_distinct_ids_zero_and_visible_scope(
         [3, 2, 1, 0]
     );
     assert!(super::repeated_crc_rows(&listing, &[0, 0, 4, 5, 6, 7, 8, 99]).is_empty());
+    assert_eq!(
+        super::similar_member_rows(&listing, &[], &[3, 2, 1, 0, 4, 5, 6, 7], Some(2), super::SimilarMember::Crc32),
+        [3, 2]
+    );
+    assert_eq!(
+        super::similar_member_rows(&listing, &[], &[1, 0, 4, 5, 6, 7], Some(0), super::SimilarMember::Crc32),
+        [1, 0]
+    );
+    assert!(super::similar_member_rows(&listing, &[], &[0, 5], Some(5), super::SimilarMember::Crc32).is_empty());
     let mut selected = std::collections::BTreeSet::from([5]);
     selected.extend(super::repeated_crc_rows(&listing, &[0, 1]));
     assert_eq!(selected, std::collections::BTreeSet::from([0, 1, 5]));
     listing.kind = crate::archive::ArchiveKind::Tar;
     assert!(super::repeated_crc_rows(&listing, &[0, 1, 2, 3]).is_empty());
+}
+
+#[test]
+fn search_archive_selection_binds_both_entry_index_and_native_path() {
+    let mut listing = listing(&["same.txt", "same.txt", "moved.txt"]);
+    listing.members[0].index = 4;
+    listing.members[1].index = 7;
+    listing.members[2].index = 9;
+    let requested = [
+        (7, "same.txt".into()),
+        (9, "old.txt".into()),
+        (0, "same.txt".into()),
+    ];
+    assert_eq!(
+        super::matching_initial_archive_selection(&listing.members, &requested),
+        [1].into_iter().collect()
+    );
 }
 
 #[test]
@@ -3208,21 +3469,242 @@ fn many_extract_errors_toast_a_count_and_cap_the_inline_list() {
 }
 
 #[test]
-fn extract_labels_name_hidden_selection_and_capped_listings() {
+fn extract_visible_uses_filtered_member_indexes_independently_of_selection() {
+    use super::ExtractScope;
+
+    let mut archive = listing(&["hidden.log", "keep.txt", "nested/also.txt"]);
+    for (member, index) in archive.members.iter_mut().zip([4, 17, 29]) {
+        member.index = index;
+    }
+    let mut filter = MemberFilter::default();
+    filter.visible(&archive, ".txt");
+    let mut visible = filter.visible.clone();
+    visible.insert(0, archive.members.len()); // Synthetic navigation folder.
+    let selected = [0].into_iter().collect();
+
     assert_eq!(
-        extract_selected_label(0, 0),
+        ExtractScope::Visible.indexes(&archive, &selected, &visible),
+        [17, 29]
+    );
+    assert_eq!(
+        ExtractScope::Selected.indexes(&archive, &selected, &visible),
+        [4]
+    );
+    assert_eq!(
+        ExtractScope::Rows(vec![1, archive.members.len()]).indexes(&archive, &selected, &[]),
+        [17]
+    );
+    assert_eq!(
+        ExtractScope::Rows(vec![2, 1]).indexes(&archive, &selected, &[]),
+        [29, 17]
+    );
+    assert_eq!(
+        ExtractScope::All.indexes(&archive, &selected, &visible),
+        [4, 17, 29]
+    );
+    assert!(
+        ExtractScope::Visible
+            .indexes(&archive, &selected, &[])
+            .is_empty()
+    );
+
+    archive.members[0].size = 19;
+    archive.members[1].size = u64::MAX;
+    archive.members[2].size = 7;
+    assert_eq!(
+        ExtractScope::Selected.estimated_bytes(&archive, &selected, &visible),
+        19
+    );
+    assert_eq!(
+        ExtractScope::Visible.estimated_bytes(&archive, &selected, &visible),
+        u128::from(u64::MAX) + 7
+    );
+    archive.members[2].is_symlink = true;
+    assert_eq!(
+        ExtractScope::All.estimated_bytes(&archive, &selected, &visible),
+        u128::from(u64::MAX) + 19
+    );
+}
+
+#[test]
+fn archive_output_space_uses_parent_only_for_missing_destinations() {
+    use super::probe_archive_output_space;
+    use crate::ports::{NativeFailure, NativeFailureKind, SpacePrecision, SpaceProbeOutcome};
+
+    let root = std::env::temp_dir();
+    let output = root.join("future").join("output");
+    let known = SpaceProbeOutcome::Known {
+        bytes: 123,
+        precision: SpacePrecision::Exact,
+    };
+    let unknown = |kind| {
+        SpaceProbeOutcome::Unknown(NativeFailure {
+            kind,
+            message: "probe failed".into(),
+        })
+    };
+    assert_eq!(
+        probe_archive_output_space(&output, |path| {
+            if path == root {
+                known.clone()
+            } else {
+                unknown(NativeFailureKind::NotFound)
+            }
+        }),
+        (root, known),
+    );
+    assert_eq!(
+        probe_archive_output_space(&output, |_| unknown(NativeFailureKind::Denied)),
+        (output, unknown(NativeFailureKind::Denied)),
+    );
+}
+
+#[test]
+fn archive_extraction_report_keeps_output_and_bounds_error_details() {
+    use super::extraction_report_text;
+    use std::path::Path;
+
+    let errors = vec!["first\nerror".into(), "x".repeat(64 * 1024), "last".into()];
+    let text = extraction_report_text(
+        Path::new("bundle.zip"),
+        Some(Path::new("output folder")),
+        "Extracted 2",
+        &errors,
+    );
+    assert!(text.starts_with("Archive: bundle.zip\nOutput: output folder\nExtracted 2\n"));
+    assert!(text.contains("Errors (3)\nfirst\\nerror\n… 2 more errors omitted"));
+    assert!(text.len() < 64 * 1024);
+}
+
+#[test]
+fn extract_labels_name_hidden_selection_and_capped_listings() {
+    use super::ExtractDestination::{ArchiveFolder, OtherPanel};
+
+    assert_eq!(
+        extract_selected_label(0, 0, &OtherPanel),
         "Extract selected to other panel"
     );
-    assert_eq!(extract_selected_label(3, 0), "Extract 3 to other panel");
     assert_eq!(
-        extract_selected_label(3, 2),
+        extract_selected_label(3, 0, &OtherPanel),
+        "Extract 3 to other panel"
+    );
+    assert_eq!(
+        extract_selected_label(3, 2, &OtherPanel),
         "Extract 3 (2 hidden) to other panel"
+    );
+    assert_eq!(
+        extract_selected_label(3, 2, &ArchiveFolder),
+        "Extract 3 (2 hidden) beside archive"
     );
 
     let mut capped = listing(&["a", "b"]);
     assert_eq!(extract_all_label(&capped), "Extract all");
     capped.truncated = true;
     assert_eq!(extract_all_label(&capped), "Extract 2 listed");
+}
+
+#[test]
+fn extraction_destination_resolves_against_the_archive_or_visible_panel() {
+    use super::ExtractDestination::{ArchiveFolder, OtherPanel};
+    use std::path::Path;
+
+    let archive = Path::new("source folder").join("bundle.zip");
+    let panel = Path::new("other folder");
+    assert_eq!(
+        OtherPanel.resolve(&archive, panel, "").as_deref(),
+        Some(panel)
+    );
+    assert_eq!(
+        ArchiveFolder.resolve(&archive, panel, "").as_deref(),
+        Some(Path::new("source folder"))
+    );
+    assert_eq!(
+        ArchiveFolder
+            .resolve(Path::new("bundle.zip"), panel, "")
+            .as_deref(),
+        Some(Path::new("."))
+    );
+}
+
+#[test]
+fn archive_output_history_is_bounded_and_reuses_the_most_recent_path() {
+    use super::remember_archive_output;
+    use crate::session::RECENT_ARCHIVE_OUTPUT_LIMIT;
+    use std::collections::VecDeque;
+
+    let base = std::env::temp_dir();
+    let mut history = VecDeque::new();
+    for index in 0..=RECENT_ARCHIVE_OUTPUT_LIMIT {
+        remember_archive_output(&mut history, &base.join(format!("archive output {index}")));
+    }
+    assert_eq!(history.len(), RECENT_ARCHIVE_OUTPUT_LIMIT);
+    assert_eq!(history.back(), Some(&base.join("archive output 1")));
+
+    let repeated = base.join("archive output 2");
+    remember_archive_output(&mut history, &repeated);
+    assert_eq!(history.front(), Some(&repeated));
+    assert_eq!(history.iter().filter(|path| *path == &repeated).count(), 1);
+    assert_eq!(history.len(), RECENT_ARCHIVE_OUTPUT_LIMIT);
+}
+
+#[test]
+fn favorite_extraction_destination_uses_its_captured_path() {
+    use super::ExtractDestination::SavedFolder;
+    use std::path::Path;
+
+    let saved = std::env::temp_dir().join("Saved folder ");
+    let target = SavedFolder(saved.clone());
+    let archive = Path::new("archive.zip");
+    assert_eq!(
+        target
+            .resolve(archive, Path::new("other"), "ignored")
+            .as_deref(),
+        Some(saved.as_path())
+    );
+    assert!(
+        SavedFolder("relative".into())
+            .resolve(archive, Path::new("other"), "")
+            .is_none()
+    );
+}
+
+#[test]
+fn custom_extraction_destination_requires_an_absolute_path_and_preserves_spaces() {
+    use super::ExtractDestination::Custom;
+    use std::path::Path;
+
+    let archive = Path::new("bundle.zip");
+    let panel = Path::new("other folder");
+    let destination = std::env::temp_dir().join("output folder ");
+    let input = destination.to_str().unwrap();
+    assert_eq!(
+        Custom.resolve(archive, panel, input).as_deref(),
+        Some(destination.as_path())
+    );
+    for invalid in ["", "relative folder", &format!("{input}\0")] {
+        assert_eq!(Custom.resolve(archive, panel, invalid), None);
+    }
+}
+
+#[test]
+fn new_extraction_folder_strips_archive_suffix_and_stays_beside_archive() {
+    use super::ExtractDestination::NewFolder;
+    use std::path::Path;
+
+    let parent = Path::new("source folder");
+    for (archive, folder) in [
+        ("project.backup.TAR.GZ", "project.backup"),
+        ("project.tar.tgz", "project.tar"),
+        ("project.ZIPX", "project"),
+        ("...zip", "Archive contents"),
+    ] {
+        assert_eq!(
+            NewFolder
+                .resolve(&parent.join(archive), Path::new("other"), "")
+                .as_deref(),
+            Some(parent.join(folder).as_path()),
+        );
+    }
 }
 
 #[test]
@@ -3509,9 +3991,30 @@ fn archive_similar_folder_is_case_sensitive_and_includes_real_record_types() {
 fn archive_similar_selection_pointer_adds_and_removes_visible_matches_only() {
     for (mode, label, matches) in [
         (super::SimilarMember::Name, "Same name", vec![0, 2]),
+        (super::SimilarMember::Initial, "Same initial", vec![0, 2]),
         (super::SimilarMember::Folder, "Same folder", vec![0, 3]),
+        (super::SimilarMember::Size, "Same size", vec![0, 2]),
+        (
+            super::SimilarMember::ModifiedDay,
+            "Same modified day",
+            vec![0, 2],
+        ),
+        (
+            super::SimilarMember::Smaller,
+            "Smaller than focused",
+            vec![],
+        ),
+        (super::SimilarMember::Larger, "Larger than focused", vec![3]),
+        (super::SimilarMember::Older, "Older than focused", vec![2]),
+        (super::SimilarMember::Newer, "Newer than focused", vec![3]),
     ] {
-        let listing = listing(&["src/one.txt", "hidden/keep", "other/one.md", "src/two.txt"]);
+        let mut listing = listing(&["src/one.txt", "hidden/keep", "other/one.md", "src/two.txt"]);
+        use std::time::{Duration, UNIX_EPOCH};
+        listing.members[0].modified = Some(UNIX_EPOCH - Duration::from_nanos(1));
+        listing.members[1].modified = listing.members[0].modified;
+        listing.members[2].modified = Some(UNIX_EPOCH - Duration::from_secs(3600));
+        listing.members[3].modified = Some(UNIX_EPOCH);
+        listing.members[3].size = 2;
         let lower: Vec<_> = listing
             .members
             .iter()

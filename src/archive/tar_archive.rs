@@ -93,7 +93,7 @@ pub fn tar_check_reader<'a>(
 pub(super) fn visit_tar(
     archive_path: &Path,
     kind: ArchiveKind,
-    needs_content: bool,
+    search_content: super::SearchContent,
     stream_limit: u64,
     budget: &mut SearchBudget,
     cancelled: impl Fn() -> bool,
@@ -192,7 +192,7 @@ pub(super) fn visit_tar(
             tar_name,
             modified,
         };
-        let content = if needs_content && !is_dir {
+        let content = if let super::SearchContent::Text(options) = search_content && !is_dir {
             if !is_regular
                 || size > MAX_MEMBER_TEXT_BYTES
                 || budget.content_bytes.saturating_add(size) > MAX_TOTAL_TEXT_BYTES
@@ -215,12 +215,12 @@ pub(super) fn visit_tar(
                 }
                 if result.is_err()
                     || bytes.len() as u64 != size
-                    || crate::search_text::binary_head(&bytes)
+                    || options.rejects(&bytes)
                 {
                     summary.content_skipped += 1;
                     None
                 } else {
-                    Some(Arc::from(crate::search_text::decode(&bytes).into_owned()))
+                    Some(Arc::from(options.encoding.decode(&bytes).into_owned()))
                 }
             }
         } else {
@@ -441,6 +441,7 @@ pub(super) fn extract_tar_members(
     dest_dir: &Path,
     member_indexes: &[usize],
     cancelled: &AtomicBool,
+    progress: Option<&AtomicUsize>,
 ) -> Result<ExtractReport, String> {
     if cancelled.load(Ordering::Acquire) {
         return Err("Extraction cancelled".to_string());
@@ -511,6 +512,9 @@ pub(super) fn extract_tar_members(
         .map_err(|error| format!("Could not extract {}: {error}", archive_path.display()))?;
     let prepared = match kind_of(archive_path) {
         Some(kind @ (ArchiveKind::TarBz2 | ArchiveKind::TarXz | ArchiveKind::TarZstd)) => {
+            if let Some(progress) = progress {
+                progress.store(TarExtractStage::Decoding as usize, Ordering::Relaxed);
+            }
             match prepare_tar(archive_path, kind, cancelled, MAX_TAR_STREAM_BYTES) {
                 Ok(prepared) => Some(prepared),
                 Err(error) => {
@@ -524,6 +528,9 @@ pub(super) fn extract_tar_members(
     let tar_path = prepared
         .as_ref()
         .map_or(archive_path, |prepared| prepared.path.as_path());
+    if let Some(progress) = progress {
+        progress.store(TarExtractStage::Extracting as usize, Ordering::Relaxed);
+    }
     let output = std::process::Command::new("tar")
         .arg(
             if prepared.is_none() && kind_of(archive_path) == Some(ArchiveKind::TarGz) {

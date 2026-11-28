@@ -1,12 +1,13 @@
 //! Create symlinks / hard links in the inactive panel for the active selection.
 
-use super::super::Workspace;
+use super::super::{FileEntry, Workspace};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkReport {
     pub created: usize,
+    pub skipped: usize,
     pub errors: Vec<String>,
 }
 
@@ -22,8 +23,8 @@ pub fn create_hardlinks(workspace: &mut Workspace) -> LinkReport {
     create_links(workspace, LinkKind::Hard)
 }
 
-#[derive(Clone, Copy)]
-enum LinkKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkKind {
     Symbolic,
     Relative,
     Hard,
@@ -42,6 +43,17 @@ fn create_links(workspace: &mut Workspace, kind: LinkKind) -> LinkReport {
         return report;
     }
     let dest_dir = workspace.inactive_panel().current_path.clone();
+    create_links_at(workspace, entries, &dest_dir, kind, false)
+}
+
+pub(crate) fn create_links_at(
+    workspace: &mut Workspace,
+    entries: Vec<FileEntry>,
+    dest_dir: &Path,
+    kind: LinkKind,
+    skip_existing: bool,
+) -> LinkReport {
+    let mut report = LinkReport::default();
     for entry in entries {
         // The on-disk name, not the lossy display name, so non-UTF-8 names
         // are linked under their real name.
@@ -49,13 +61,22 @@ fn create_links(workspace: &mut Workspace, kind: LinkKind) -> LinkReport {
             .path
             .file_name()
             .map_or_else(|| OsString::from(&entry.name), OsStr::to_os_string);
-        let link_path = crate::fs_util::first_available(|i| {
-            if i == 0 {
-                dest_dir.join(&target_name)
-            } else {
-                dest_dir.join(numbered_link_name(&target_name, i + 1))
+        let original = dest_dir.join(&target_name);
+        let link_path = if skip_existing {
+            if crate::fs_util::path_is_taken(&original) {
+                report.skipped += 1;
+                continue;
             }
-        });
+            original
+        } else {
+            crate::fs_util::first_available(|i| {
+                if i == 0 {
+                    original.clone()
+                } else {
+                    dest_dir.join(numbered_link_name(&target_name, i + 1))
+                }
+            })
+        };
         let result = match kind {
             LinkKind::Symbolic => create_symlink(&entry.path, &link_path),
             LinkKind::Relative => relative_target(&entry.path, &link_path)

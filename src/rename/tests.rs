@@ -122,6 +122,7 @@ fn ordered_name_list_parsing_and_final_mapping_preserve_original_sources() {
         name_list: Some("one.txt\ntwo.txt".into()),
         date_stamp: Some(DateStamp {
             format: "%Y_".into(),
+            source: DateSource::Modified,
             position: DatePosition::Prefix,
         }),
         ..Default::default()
@@ -132,8 +133,8 @@ fn ordered_name_list_parsing_and_final_mapping_preserve_original_sources() {
         &rule,
         &HashSet::new(),
         crate::rename_order::NameFolding::CaseFolded,
-        &modified,
-        None,
+        RenameTimestamps::PerName(&modified),
+        RenameFolder::default(),
     );
     assert_eq!(
         plans.iter().map(|p| p.to.as_str()).collect::<Vec<_>>(),
@@ -292,7 +293,7 @@ fn literal_replacement_preserves_dollars_in_regex_and_sequential_pairs() {
         replace: "y".into(),
     });
     let compiled = compile_find(&rule).unwrap();
-    assert!(rename_one_checked("old.txt", false, 0, &rule, Some(&compiled)).is_err());
+    assert!(rename_one_checked("old.txt", false, 0, &rule, Some(&compiled), None).is_err());
 }
 
 #[test]
@@ -321,8 +322,8 @@ fn parent_folder_affixes_compose_with_dates_and_preserve_directory_extensions() 
             rule,
             &dirs,
             crate::rename_order::NameFolding::Exact,
-            &dates,
-            Some(std::path::Path::new("/Library/旅行/Album")),
+            RenameTimestamps::PerName(&dates),
+            RenameFolder { path: Some(std::path::Path::new("/Library/旅行/Album")), ..Default::default() },
         )
     };
     let first = plan(&rule);
@@ -352,8 +353,8 @@ fn parent_folder_affixes_refuse_missing_levels_and_keep_collision_checks() {
             &rule,
             &HashSet::new(),
             crate::rename_order::NameFolding::Exact,
-            &HashMap::new(),
-            folder,
+            RenameTimestamps::PerName(&HashMap::new()),
+            RenameFolder { path: folder, ..Default::default() },
         );
         assert_eq!(plans[0].status, PlanStatus::FolderUnavailable);
         assert!(!plan_is_applicable(&plans));
@@ -373,8 +374,8 @@ fn parent_folder_affixes_refuse_missing_levels_and_keep_collision_checks() {
         &rule,
         &HashSet::new(),
         crate::rename_order::NameFolding::Exact,
-        &HashMap::new(),
-        Some(std::path::Path::new("/Album")),
+        RenameTimestamps::PerName(&HashMap::new()),
+        RenameFolder { path: Some(std::path::Path::new("/Album")), ..Default::default() },
     );
     assert_eq!(plans[0].status, PlanStatus::Collision);
     rule.parent_affix.as_mut().unwrap().depth = 3;
@@ -384,8 +385,8 @@ fn parent_folder_affixes_refuse_missing_levels_and_keep_collision_checks() {
         &rule,
         &HashSet::new(),
         crate::rename_order::NameFolding::Exact,
-        &HashMap::new(),
-        Some(std::path::Path::new("/Album")),
+        RenameTimestamps::PerName(&HashMap::new()),
+        RenameFolder { path: Some(std::path::Path::new("/Album")), ..Default::default() },
     );
     assert_eq!(plans[0].status, PlanStatus::FolderUnavailable);
 }
@@ -431,6 +432,7 @@ fn captured_date_affixes_follow_original_names_when_reordered() {
     assert!(plan_is_applicable(&plan));
     rule.date_stamp = Some(DateStamp {
         format: "_%Y%m%d".into(),
+        source: DateSource::Modified,
         position: DatePosition::Suffix,
     });
     let reordered = vec![names[1].clone(), names[0].clone()];
@@ -456,6 +458,7 @@ fn date_rules_refuse_missing_bad_and_unsafe_formats_and_keep_pre_epoch_precision
     let mut rule = RenameRule {
         date_stamp: Some(DateStamp {
             format: "%s_%f_".into(),
+            source: DateSource::Modified,
             position: DatePosition::Prefix,
         }),
         ..Default::default()
@@ -2313,4 +2316,35 @@ fn applicable_requires_a_change_and_no_problems() {
     let ok = plan_files(&names(&["a.txt"]), &existing(&["a.txt"]), &rule);
     assert!(plan_is_applicable(&ok));
     assert_eq!(ok.iter().filter(|p| p.status == PlanStatus::Ok).count(), 1);
+}
+
+
+#[test]
+fn legacy_date_stamp_uses_modification_time() {
+    let stamp: DateStamp = serde_json::from_str(r#"{"format":"%Y_","position":"Prefix"}"#).unwrap();
+    assert_eq!(stamp.source, DateSource::Modified);
+}
+
+
+#[test]
+fn date_insertion_counts_graphemes_from_either_end_and_keeps_extension() {
+    use std::time::UNIX_EPOCH;
+    let names = vec!["a👩‍💻b.txt".to_owned()];
+    let dates = HashMap::from([(names[0].clone(), UNIX_EPOCH)]);
+    let mut rule = RenameRule {
+        prefix: "pre-".into(),
+        date_stamp: Some(DateStamp {
+            format: "_%Y_".into(),
+            position: DatePosition::Insert { offset: 2, from_end: false },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let plan = |rule: &RenameRule| plan_batch_rename_with_dates(
+        &names, &HashSet::new(), rule, &HashSet::new(),
+        crate::rename_order::NameFolding::Exact, &dates,
+    );
+    assert_eq!(plan(&rule)[0].to, "pre-a👩‍💻_1970_b.txt");
+    rule.date_stamp.as_mut().unwrap().position = DatePosition::Insert { offset: 1, from_end: true };
+    assert_eq!(plan(&rule)[0].to, "pre-a👩‍💻_1970_b.txt");
 }

@@ -189,6 +189,55 @@ pub fn compile_content_line(value: &str, case_sensitive: bool) -> Result<regex::
         .map_err(|error| QueryError::new(value.to_string(), error.to_string()))
 }
 
+/// Match an entire line supplied without its terminator.
+pub fn compile_content_line_regex(value: &str, case_sensitive: bool) -> Result<regex::Regex, QueryError> {
+    use regex_syntax::hir::Look;
+    compile_bounded_content_regex(value, case_sensitive, Look::Start, Look::End)
+}
+
+pub fn compile_content_mismatch_line(
+    value: &str,
+    case_sensitive: bool,
+    regex: bool,
+) -> Result<regex::Regex, QueryError> {
+    if regex {
+        return compile_content_line_regex(value, case_sensitive);
+    }
+    if value.contains(['\r', '\n']) {
+        return Err(QueryError::new(value, "mismatchline expects one line without line terminators"));
+    }
+    compile_content_line_regex(&regex::escape(value), case_sensitive)
+}
+
+/// Match a regex with Unicode half-word boundaries around the complete match.
+pub fn compile_content_word_regex(value: &str, case_sensitive: bool) -> Result<regex::Regex, QueryError> {
+    use regex_syntax::hir::Look;
+    compile_bounded_content_regex(
+        value,
+        case_sensitive,
+        Look::WordStartHalfUnicode,
+        Look::WordEndHalfUnicode,
+    )
+}
+
+fn compile_bounded_content_regex(
+    value: &str,
+    case_sensitive: bool,
+    start: regex_syntax::hir::Look,
+    end: regex_syntax::hir::Look,
+) -> Result<regex::Regex, QueryError> {
+    use regex_syntax::hir::Hir;
+
+    let pattern = regex_syntax::ParserBuilder::new()
+        .case_insensitive(!case_sensitive)
+        .build()
+        .parse(value)
+        .map_err(|error| QueryError::new(value.to_string(), error.to_string()))?;
+    let anchored = Hir::concat(vec![Hir::look(start), pattern, Hir::look(end)]);
+    regex::Regex::new(&anchored.to_string())
+        .map_err(|error| QueryError::new(value.to_string(), error.to_string()))
+}
+
 /// Literal terms with ripgrep-style Unicode half-word boundaries on both edges.
 pub fn compile_content_word(value: &str, case_sensitive: bool) -> Result<regex::Regex, QueryError> {
     if value.is_empty() {
@@ -208,6 +257,11 @@ pub fn compile_content_word(value: &str, case_sensitive: bool) -> Result<regex::
 }
 
 pub fn extension_matches(name: &str, extension: &str) -> bool {
+    if extension == super::NO_EXTENSION {
+        return std::path::Path::new(name)
+            .extension()
+            .is_none_or(std::ffi::OsStr::is_empty);
+    }
     name.strip_suffix(extension)
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
@@ -242,18 +296,19 @@ pub fn compile_name_glob(value: &str, case_sensitive: bool) -> Result<regex::Reg
 
 /// Basenames match at any depth; relative paths use provider roots and absolute
 /// Unix paths use the lexical filesystem root.
-pub enum DirectoryMask {
+pub enum SearchPathMask {
     Name(regex::Regex),
     Relative(regex::Regex),
     Absolute(regex::Regex),
+    Full(regex::Regex),
 }
 
-impl DirectoryMask {
+impl SearchPathMask {
     pub fn matches_name(&self, name: &str) -> bool {
         matches!(self, Self::Name(regex) if regex.is_match(name))
     }
 
-    pub fn matches_directory(&self, path: &Path, root: &Path) -> bool {
+    pub fn matches_path(&self, path: &Path, root: &Path) -> bool {
         let Ok(relative) = path.strip_prefix(root) else {
             return false;
         };
@@ -264,6 +319,22 @@ impl DirectoryMask {
             Self::Name(regex) => path
                 .file_name()
                 .is_some_and(|name| regex.is_match(&name.to_string_lossy())),
+            Self::Full(regex) => {
+                let absolute;
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    let Ok(resolved) = std::path::absolute(path) else {
+                        return false;
+                    };
+                    absolute = resolved;
+                    &absolute
+                };
+                let normalized = path.to_string_lossy();
+                #[cfg(windows)]
+                let normalized = normalized.replace('\\', "/");
+                regex.is_match(normalized.trim_start_matches('/'))
+            }
             Self::Absolute(regex) => {
                 if !path.is_absolute() || !path.starts_with(Path::new("/")) {
                     return false;
@@ -293,21 +364,63 @@ impl DirectoryMask {
 pub fn compile_directory_mask(
     value: &str,
     case_sensitive: bool,
-) -> Result<DirectoryMask, QueryError> {
+) -> Result<SearchPathMask, QueryError> {
+    compile_path_mask(value, case_sensitive, true, false)
+}
+
+pub fn compile_search_path_mask(value: &str, case_sensitive: bool) -> Result<SearchPathMask, QueryError> {
+    compile_path_mask(value, case_sensitive, false, false)
+}
+
+pub(crate) fn compile_query_path_mask(
+    value: &str,
+    case_sensitive: bool,
+    full: bool,
+) -> Result<SearchPathMask, QueryError> {
+    if full {
+        compile_path_mask(value, case_sensitive, false, true)
+    } else {
+        compile_search_path_mask(value, case_sensitive)
+    }
+}
+
+/// Match a literal search path using the same slash-separated paths as path globs.
+pub fn compile_search_exact_path(value: &str, case_sensitive: bool) -> Result<SearchPathMask, QueryError> {
+    let absolute = value.starts_with('/');
+    let path = if absolute {
+        &value[1..]
+    } else {
+        value.strip_prefix("./").unwrap_or(value)
+    };
+    if path.split('/').any(|part| part.is_empty() || matches!(part, "." | "..")) {
+        return Err(QueryError::new(value, "expected a path without empty, . or .. components"));
+    }
+    let regex = compile_exact_name(path, case_sensitive)?;
+    Ok(if absolute { SearchPathMask::Absolute(regex) } else { SearchPathMask::Relative(regex) })
+}
+
+fn compile_path_mask(
+    value: &str,
+    case_sensitive: bool,
+    allow_basename: bool,
+    full: bool,
+) -> Result<SearchPathMask, QueryError> {
     let invalid = || {
         QueryError::new(
             value.to_string(),
-            "excludedir expects a name, relative or absolute directory mask without empty, . or .. components",
+            "expected a path mask without empty, . or .. components; use ** as a separate component",
         )
     };
     if value.is_empty() {
         return Err(invalid());
     }
-    if !value.contains('/') {
-        return compile_name_glob(value, case_sensitive).map(DirectoryMask::Name);
+    if allow_basename && !value.contains('/') {
+        return compile_name_glob(value, case_sensitive).map(SearchPathMask::Name);
     }
     let absolute = value.starts_with('/');
-    let relative = if absolute {
+    let relative = if full {
+        value.trim_start_matches('/')
+    } else if absolute {
         value.strip_prefix('/').unwrap()
     } else {
         value.strip_prefix("./").unwrap_or(value)
@@ -358,10 +471,12 @@ pub fn compile_directory_mask(
         .case_insensitive(!case_sensitive)
         .build()
         .map(|regex| {
-            if absolute {
-                DirectoryMask::Absolute(regex)
+            if full {
+                SearchPathMask::Full(regex)
+            } else if absolute {
+                SearchPathMask::Absolute(regex)
             } else {
-                DirectoryMask::Relative(regex)
+                SearchPathMask::Relative(regex)
             }
         })
         .map_err(|error| QueryError::new(value.to_string(), error.to_string()))

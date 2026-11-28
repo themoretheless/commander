@@ -52,6 +52,7 @@ pub enum RecentOrder {
     #[default]
     Frecency,
     Chronological,
+    Frequency,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,9 +309,7 @@ pub fn restore_visit_snapshot(paths: &[PathBuf], stats: &VisitStats) {
     current.uses.retain(|path, _| paths.contains(path));
 }
 
-/// Rank recent destinations by a bounded frequency/recency score. The fuzzy
-/// component only affects a non-empty query; chronological mode preserves the
-/// exact most-recent-first ordering of `paths`.
+/// Rank matching destinations by score, recorded visit count, or input order.
 pub fn rank_visited(
     paths: &[PathBuf],
     query: &str,
@@ -367,13 +366,15 @@ pub fn rank_visited_with_mode(
         })
         .collect();
 
-    if order == RecentOrder::Frecency {
-        matches.sort_by(|(index_a, a), (index_b, b)| {
+    match order {
+        RecentOrder::Frecency => matches.sort_by(|(index_a, a), (index_b, b)| {
             b.score
                 .cmp(&a.score)
                 .then(b.last.cmp(&a.last))
                 .then(index_a.cmp(index_b))
-        });
+        }),
+        RecentOrder::Frequency => matches.sort_by_key(|(_, item)| std::cmp::Reverse(item.count)),
+        RecentOrder::Chronological => {}
     }
     matches.into_iter().map(|(_, item)| item).collect()
 }
@@ -775,6 +776,34 @@ mod tests {
         }
         assert_eq!(stats, before);
         assert_eq!(paths, [newest, frequent]);
+    }
+
+    #[test]
+    fn recent_order_frequency_uses_full_visit_count_and_keeps_ties_in_order() {
+        let paths = [
+            "/work/project-new",
+            "/work/project-older",
+            "/work/project-oldest",
+            "/other",
+        ]
+        .map(PathBuf::from);
+        let stats = VisitStats {
+            uses: HashMap::from([
+                (paths[0].clone(), VisitUsage { count: 40, last: 100 }),
+                (paths[1].clone(), VisitUsage { count: 41, last: 2 }),
+                (paths[2].clone(), VisitUsage { count: 41, last: 1 }),
+                (paths[3].clone(), VisitUsage { count: 100, last: 50 }),
+            ]),
+            tick: 100,
+        };
+        for mode in [RecentMatchMode::Fuzzy, RecentMatchMode::OrderedTerms] {
+            let ranked =
+                rank_visited_with_mode(&paths, "project", RecentOrder::Frequency, &stats, mode);
+            assert_eq!(
+                ranked.iter().map(|row| &row.path).collect::<Vec<_>>(),
+                [&paths[1], &paths[2], &paths[0]]
+            );
+        }
     }
 
     #[test]

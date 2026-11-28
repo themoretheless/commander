@@ -1,7 +1,7 @@
 use super::pane_tool_covers;
 use super::{
     CloseGuardAction, FrameInputPolicy, ModalOwnershipSnapshot, NativeEffectStatus,
-    any_modal_surface_open, close_guard_action, hidden_files_rejection_message,
+    any_modal_surface_open, close_guard_action, folder_view_rejection_message,
     perform_clipboard_write, perform_open, type_ahead_label,
 };
 use super::{
@@ -54,6 +54,36 @@ fn pane_viewport_keeps_user_width_when_child_requests_more_space() {
             let _ = crate::testutil::take_egui_output(output);
         }
     }
+}
+
+#[test]
+fn bottom_tab_bar_reserves_only_its_rendered_height() {
+    let ctx = egui::Context::default();
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        super::pane_viewport(ui, |pane| {
+            let viewport = pane.available_rect_before_wrap();
+            let mut footer_rect = egui::Rect::NOTHING;
+            let body = super::pane_above_footer(pane, |footer| {
+                footer_rect = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .show(footer, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| ui.label("Folder tab"));
+                    })
+                    .response
+                    .rect;
+                false
+            }).unwrap();
+            assert!((footer_rect.bottom() - viewport.bottom()).abs() < 1.0);
+            assert!(body.clip_rect().bottom() < footer_rect.top());
+            assert_eq!(body.clip_rect().top(), viewport.top());
+
+            let body = super::pane_above_footer(pane, |_| false).unwrap();
+            assert_eq!(body.available_rect_before_wrap(), viewport);
+            assert!(super::pane_above_footer(pane, |_| true).is_none());
+        });
+    });
+    crate::testutil::discard_egui_output(output);
 }
 
 #[test]
@@ -118,9 +148,10 @@ fn frame_policy(
 }
 
 #[test]
-fn type_ahead_capsule_spells_out_a_miss() {
-    assert_eq!(type_ahead_label("rea", false), "\u{00bb} rea");
-    assert!(type_ahead_label("zzz", true).ends_with("no match"));
+fn type_ahead_capsule_reports_pending_match_and_miss() {
+    assert_eq!(type_ahead_label("rea", false, None), "\u{00bb} rea");
+    assert!(type_ahead_label("zzz", true, None).ends_with("no match"));
+    assert!(type_ahead_label("rea", false, Some("README.md")).ends_with("README.md"));
 }
 
 #[test]
@@ -135,7 +166,10 @@ fn only_the_pane_holding_an_open_tool_is_covered() {
     tools.diff = Some(crate::app::DiffState {
         intraline: Default::default(),
         source: None,
+        binary: None,
         options: Default::default(),
+        applied_options: Default::default(),
+        manual_compare: false,
         paths: Default::default(),
         jump: Default::default(),
         find: Default::default(),
@@ -162,7 +196,10 @@ fn switching_into_a_tool_covered_pane_is_refused() {
     tools.diff = Some(crate::app::DiffState {
         intraline: Default::default(),
         source: None,
+        binary: None,
         options: Default::default(),
+        applied_options: Default::default(),
+        manual_compare: false,
         paths: Default::default(),
         jump: Default::default(),
         find: Default::default(),
@@ -391,19 +428,19 @@ fn opener_acceptance_is_quiet_and_failure_is_reduced() {
 #[test]
 fn hidden_view_rejections_have_specific_non_modal_feedback() {
     assert_eq!(
-        hidden_files_rejection_message(crate::panel::DirStatus::Denied),
+        folder_view_rejection_message(crate::panel::DirStatus::Denied),
         "folder access was denied"
     );
     assert_eq!(
-        hidden_files_rejection_message(crate::panel::DirStatus::Gone),
+        folder_view_rejection_message(crate::panel::DirStatus::Gone),
         "the folder is no longer available"
     );
     assert_eq!(
-        hidden_files_rejection_message(crate::panel::DirStatus::Partial),
+        folder_view_rejection_message(crate::panel::DirStatus::Partial),
         "the folder could not be read completely"
     );
     assert_eq!(
-        hidden_files_rejection_message(crate::panel::DirStatus::Unavailable),
+        folder_view_rejection_message(crate::panel::DirStatus::Unavailable),
         "the folder could not be read"
     );
 }
@@ -424,6 +461,8 @@ fn a_clashing_smart_folder_name_gets_a_suffix_instead_of_replacing() {
         ..Default::default()
     };
     let def = |name: &str, root: &str, text: &str| crate::smart_folder::Definition {
+        pinned: false,
+        result_limit: None,
         name: name.into(),
         root: root.into(),
         query: query(text),
@@ -507,42 +546,39 @@ fn tree_invalidation_drops_the_changed_folder_its_descendants_and_parent() {
 }
 
 #[test]
-fn drag_announcement_is_recomputed_only_when_target_or_alt_changes() {
+fn drag_announcement_is_recomputed_only_when_target_or_effect_changes() {
     use crate::operation_view::{DragAnnouncement, DragEffect};
     use std::path::PathBuf;
     let mut memo = DragAnnouncementMemo::default();
     let calls = std::cell::Cell::new(0);
     let a = PathBuf::from("/a");
     let b = PathBuf::from("/b");
-    let ask = |memo: &mut DragAnnouncementMemo, target: Option<&PathBuf>, alt| {
-        memo.get_or_compute(target, alt, || {
+    let ask = |memo: &mut DragAnnouncementMemo, target: Option<&PathBuf>, effect| {
+        memo.get_or_compute(target, effect, || {
             calls.set(calls.get() + 1);
-            DragAnnouncement::valid(
-                target.cloned().unwrap_or_default(),
-                if alt {
-                    DragEffect::Copy
-                } else {
-                    DragEffect::Move
-                },
-            )
+            DragAnnouncement::valid(target.cloned().unwrap_or_default(), effect)
         })
     };
-    let first = ask(&mut memo, Some(&a), false);
-    assert_eq!(ask(&mut memo, Some(&a), false), first);
+    let first = ask(&mut memo, Some(&a), DragEffect::Move);
+    assert_eq!(ask(&mut memo, Some(&a), DragEffect::Move), first);
     assert_eq!(calls.get(), 1);
     assert_eq!(
-        ask(&mut memo, Some(&a), true),
+        ask(&mut memo, Some(&a), DragEffect::Copy),
         DragAnnouncement::valid(a.clone(), DragEffect::Copy)
     );
     assert_eq!(
-        ask(&mut memo, Some(&b), true),
+        ask(&mut memo, Some(&b), DragEffect::Copy),
         DragAnnouncement::valid(b.clone(), DragEffect::Copy)
     );
-    ask(&mut memo, None, true);
-    assert_eq!(calls.get(), 4);
-    memo.clear();
-    ask(&mut memo, None, true);
+    assert_eq!(
+        ask(&mut memo, Some(&b), DragEffect::Review).text(),
+        "Choose copy or move to b",
+    );
+    ask(&mut memo, None, DragEffect::Copy);
     assert_eq!(calls.get(), 5);
+    memo.clear();
+    ask(&mut memo, None, DragEffect::Copy);
+    assert_eq!(calls.get(), 6);
 }
 
 #[test]

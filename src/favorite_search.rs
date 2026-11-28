@@ -63,6 +63,51 @@ impl CaseMode {
         self == Self::Match || (self == Self::Smart && query.chars().any(char::is_uppercase))
     }
 }
+pub(crate) enum Matcher<'a> {
+    Fuzzy { query: &'a str, sensitive: bool },
+    Pattern(crate::archive_filter::Pattern),
+}
+impl<'a> Matcher<'a> {
+    pub(crate) fn compile(
+        query: &'a str,
+        case: CaseMode,
+        mode: SearchMode,
+    ) -> Result<Self, String> {
+        let sensitive = case.sensitive(query);
+        if mode == SearchMode::Fuzzy {
+            return Ok(Self::Fuzzy { query, sensitive });
+        }
+        crate::archive_filter::Pattern::compile(
+            query,
+            crate::archive_filter::Options {
+                glob: mode == SearchMode::Glob,
+                regex: mode == SearchMode::Regex,
+                exact: mode == SearchMode::Exact,
+                case_sensitive: sensitive,
+                ..Default::default()
+            },
+        )
+        .map(Self::Pattern)
+    }
+
+    pub(crate) fn score(&self, candidate: &str) -> Option<i32> {
+        match self {
+            Self::Fuzzy { query, sensitive } => {
+                crate::fuzzy::score_case(query, candidate, *sensitive).map(|score| score.score)
+            }
+            Self::Pattern(pattern) => pattern
+                .matches(candidate, &candidate.to_lowercase())
+                .then_some(0),
+        }
+    }
+
+    pub(crate) fn score_path(&self, path: &std::path::Path) -> Option<i32> {
+        match self {
+            Self::Fuzzy { .. } => self.score(&path.to_string_lossy()),
+            Self::Pattern(_) => path.to_str().and_then(|path| self.score(path)),
+        }
+    }
+}
 #[cfg(test)]
 pub fn rank(store: &Bookmarks, query: &str) -> Matches {
     rank_case(store, query, CaseMode::Ignore)
@@ -96,27 +141,13 @@ pub fn rank_scope(
             error: None,
         };
     }
-    let sensitive = mode.sensitive(query);
-    let pattern = if search == SearchMode::Fuzzy {
-        None
-    } else {
-        match crate::archive_filter::Pattern::compile(
-            query,
-            crate::archive_filter::Options {
-                glob: search == SearchMode::Glob,
-                regex: search == SearchMode::Regex,
-                exact: search == SearchMode::Exact,
-                case_sensitive: sensitive,
+    let matcher = match Matcher::compile(query, mode, search) {
+        Ok(matcher) => matcher,
+        Err(error) => {
+            return Matches {
+                error: Some(error),
                 ..Default::default()
-            },
-        ) {
-            Ok(pattern) => Some(pattern),
-            Err(error) => {
-                return Matches {
-                    error: Some(error),
-                    ..Default::default()
-                };
-            }
+            };
         }
     };
     let mut scores: Vec<_> = store
@@ -124,28 +155,17 @@ pub fn rank_scope(
         .iter()
         .enumerate()
         .filter_map(|(index, bookmark)| {
-            if let Some(pattern) = &pattern {
-                let name = scope != Scope::Path
-                    && pattern.matches(&bookmark.name, &bookmark.name.to_lowercase());
-                let path = scope != Scope::Name
-                    && !name
-                    && bookmark
-                        .path
-                        .to_str()
-                        .is_some_and(|path| pattern.matches(path, &path.to_lowercase()));
-                return (name || path).then_some((index, name, 0));
-            }
-            let name = (scope != Scope::Path)
-                .then(|| crate::fuzzy::score_case(query, &bookmark.name, sensitive))
-                .flatten();
-            let path = if scope != Scope::Name && name.is_none() {
-                crate::fuzzy::score_case(query, &bookmark.path.to_string_lossy(), sensitive)
+            let name = if scope != Scope::Path {
+                matcher.score(&bookmark.name)
             } else {
                 None
             };
-            name.as_ref()
-                .or(path.as_ref())
-                .map(|score| (index, name.is_some(), score.score))
+            let path = if scope != Scope::Name && name.is_none() {
+                matcher.score_path(&bookmark.path)
+            } else {
+                None
+            };
+            name.or(path).map(|score| (index, name.is_some(), score))
         })
         .collect();
     scores.sort_by(|a, b| {

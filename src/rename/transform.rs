@@ -129,7 +129,7 @@ pub(super) fn rename_one(
     rule: &RenameRule,
     compiled: Option<&[Option<regex::Regex>]>,
 ) -> String {
-    rename_one_checked(name, is_dir, index, rule, compiled).unwrap_or_default()
+    rename_one_checked(name, is_dir, index, rule, compiled, None).unwrap_or_default()
 }
 
 /// Compute the proposed new name for a single entry at position `index`.
@@ -141,6 +141,7 @@ pub(super) fn rename_one_checked(
     index: usize,
     rule: &RenameRule,
     compiled: Option<&[Option<regex::Regex>]>,
+    date: Option<(super::DatePosition, &str)>,
 ) -> Result<String, ()> {
     let name = name.strip_prefix(&rule.remove_prefix).unwrap_or(name);
     let name = name.strip_suffix(&rule.remove_suffix).unwrap_or(name);
@@ -298,7 +299,16 @@ pub(super) fn rename_one_checked(
         ExtensionCase::Upper => ext.to_uppercase(),
     };
     let mut stem = apply_case(&stem, rule.case);
-    stem = format!("{}{}{}", rule.prefix, stem, rule.suffix);
+    use super::DatePosition;
+    stem = match date {
+        Some((DatePosition::Prefix, date)) => format!("{date}{}{}{}", rule.prefix, stem, rule.suffix),
+        Some((DatePosition::Suffix, date)) => format!("{}{}{}{date}", rule.prefix, stem, rule.suffix),
+        Some((DatePosition::Insert { offset, from_end }, date)) => {
+            let dated = super::InsertText { text: date.into(), offset, from_end, overwrite: false }.apply(&stem);
+            format!("{}{}{}", rule.prefix, dated, rule.suffix)
+        }
+        None => format!("{}{}{}", rule.prefix, stem, rule.suffix),
+    };
     if let Some(n) = rule.numbering {
         // Widen before arithmetic: all i64 values and usize indices fit this sum.
         let value = i128::from(n.start) + index as i128 * i128::from(n.step);
@@ -307,6 +317,13 @@ pub(super) fn rename_one_checked(
             NumberPosition::CounterOnly => counter,
             NumberPosition::BeforeName => format!("{counter}{stem}"),
             NumberPosition::AfterName => format!("{stem}{counter}"),
+        };
+    }
+    if let Some(label) = &rule.batch_label {
+        stem = if label.suffix {
+            format!("{stem}_{}", label.value)
+        } else {
+            format!("{}_{stem}", label.value)
         };
     }
     let name = format!("{stem}{ext}");

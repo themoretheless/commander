@@ -15,10 +15,15 @@ mod patterns;
 pub use patterns::*;
 mod literals;
 use literals::*;
+pub(crate) use literals::parse_age_seconds;
+#[cfg(any(unix, test))]
+pub(crate) use literals::parse_owner;
+pub use literals::{format_bytes, parse_allocated, parse_bytes, parse_depth, parse_size};
 
 const SECONDS_PER_DAY: u64 = 86_400;
-const MAX_ALTERNATIVE_TERMS: usize = 64;
-const MAX_ALTERNATIVE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_MATCH_CONTEXT_LINES: usize = 5;
+pub(crate) const MAX_ALTERNATIVE_TERMS: usize = 64;
+pub(crate) const MAX_ALTERNATIVE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum MatchMode {
@@ -142,7 +147,7 @@ pub fn native_gid(metadata: &std::fs::Metadata) -> Option<u64> {
     }
 }
 
-fn parse_numeric_id(value: &str, field: &str) -> Result<(u64, bool), QueryError> {
+pub fn parse_numeric_id(value: &str, field: &str) -> Result<(u64, bool), QueryError> {
     let (exclude, digits) = value
         .strip_prefix('!')
         .map_or((false, value), |digits| (true, digits));
@@ -215,7 +220,7 @@ impl TypeCondition {
             Self::Kind(kind) => kind.label(),
         }
     }
-    fn predicate(self) -> Predicate {
+    pub fn predicate(self) -> Predicate {
         match self {
             Self::File => Predicate::FilesOnly,
             Self::Empty => Predicate::Empty,
@@ -229,6 +234,38 @@ impl TypeCondition {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalIgnoreSource {
+    DotIgnore,
+    FdIgnore,
+    RgIgnore,
+}
+
+impl LocalIgnoreSource {
+    fn query_field(self) -> &'static str {
+        match self {
+            Self::DotIgnore => "dotignore",
+            Self::FdIgnore => "fdignore",
+            Self::RgIgnore => "rgignore",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IgnoreFileScope {
+    Automatic,
+    Custom,
+}
+
+impl IgnoreFileScope {
+    fn query_field(self) -> &'static str {
+        match self {
+            Self::Automatic => "ignore-auto",
+            Self::Custom => "ignore-custom",
+        }
+    }
+}
+
 /// One condition a found entry must satisfy. Ordinary text predicates use the
 /// query's [`MatchMode`]; `NameFilter` retains file-pane matching semantics.
 /// Content is deliberately deferred to the search provider.
@@ -238,27 +275,68 @@ pub enum Predicate {
     NameExact(String),
     NameNotExact(String),
     NameAny(Vec<String>),
+    NameExactAny(Vec<String>),
     NameExcludes(String),
     NameGlob(String),
+    PathGlob {
+        pattern: String,
+        exclude: bool,
+        #[serde(default)]
+        ignore_case: bool,
+        #[serde(default)]
+        full: bool,
+    },
+    PathExact { path: String, exclude: bool },
+    PathExactAny(Vec<String>),
     ExcludeGlob(String),
     ExcludeFileGlob(String),
     ExcludeDirGlob(String),
+    ExcludeMarkedDir(String),
     /// Preserve file-pane fuzzy/literal/anchor semantics independently of `MatchMode`.
     NameFilter(String),
     Extension(String),
     ExtensionsAny(Vec<String>),
+    ExcludeNoExtension,
+    ExcludeExtension(String),
+    OnlyExtension(String),
+    ExcludeExtensionSuffix(String),
     PathContains(String),
+    FullPath { pattern: String, exclude: bool },
     PathExcludes(String),
     /// Exact lexical immediate parent; independent of text matching mode.
     Parent(String),
     ContentContains(String),
     ContentAny(Vec<String>),
     ContentExcludes(String),
+    ContentRegex(String),
+    ContentRegexExcludes(String),
     ContentWord(String),
     ContentWordExcludes(String),
+    ContentWordRegex(String),
+    ContentWordRegexExcludes(String),
     ContentLine(String),
     ContentLineExcludes(String),
+    ContentLineRegex(String),
+    ContentLineRegexExcludes(String),
+    ContentLineMismatch { value: String, regex: bool },
+    MinMatchingLines { minimum: usize, pattern: String },
+    MaxMatchingLines { maximum: usize, pattern: String },
+    MatchingLineRange { minimum: usize, maximum: usize, pattern: String },
     SearchArchives(bool),
+    GitIgnore(bool),
+    IgnoreFiles(bool),
+    BypassIgnoreFiles(bool),
+    IgnoreFileScope(IgnoreFileScope, bool),
+    LocalIgnore(LocalIgnoreSource, bool),
+    IgnoreParents(bool),
+    GitGlobalIgnore(bool),
+    GitRepositoryExclude(bool),
+    GitRequiredForIgnore(bool),
+    IgnoreRulesCaseInsensitive(bool),
+    IgnoreFile(String),
+    OneFileSystem,
+    FollowSymlinks,
+    PruneMatchingFolders,
     Hidden(HiddenMode),
     CaseSensitive(bool),
     SmartCase,
@@ -290,6 +368,13 @@ pub enum Predicate {
     Kind(Kind),
     MinDepth(usize),
     MaxDepth(usize),
+    StopAfter(usize),
+    SearchBinaryAsText,
+    SearchEncoding(crate::search_text::SearchEncoding),
+    MatchContext(usize),
+    MatchContextBefore(usize),
+    MatchContextAfter(usize),
+    ListMatchOccurrences,
     MinSize(u64),
     MinAllocated(u64),
     MinLinks(u64),
@@ -312,6 +397,19 @@ pub enum Predicate {
     MinAgeDays(u64),
 }
 
+pub(crate) fn path_glob_field(exclude: bool, ignore_case: bool, full: bool) -> &'static str {
+    match (exclude, ignore_case, full) {
+        (false, false, false) => "pathglob",
+        (true, false, false) => "notpathglob",
+        (false, true, false) => "ipathglob",
+        (true, true, false) => "notipathglob",
+        (false, false, true) => "fullpathglob",
+        (true, false, true) => "notfullpathglob",
+        (false, true, true) => "ifullpathglob",
+        (true, true, true) => "notifullpathglob",
+    }
+}
+
 impl Predicate {
     /// Whether `e` satisfies this predicate's metadata condition (type, size,
     /// age). Text predicates (name, path, content) are not metadata: they
@@ -321,23 +419,53 @@ impl Predicate {
             Self::NameExact(_)
             | Self::NameNotExact(_)
             | Self::NameAny(_)
+            | Self::NameExactAny(_)
             | Self::NameContains(_)
             | Self::NameExcludes(_)
             | Self::PathExcludes(_)
             | Self::NameGlob(_)
+            | Self::PathGlob { .. }
+            | Self::PathExact { .. }
+            | Self::PathExactAny(_)
             | Self::ExcludeGlob(_)
             | Self::ExcludeFileGlob(_)
             | Self::ExcludeDirGlob(_)
+            | Self::ExcludeMarkedDir(_)
             | Self::NameFilter(_)
             | Self::PathContains(_)
+            | Self::FullPath { .. }
             | Self::ContentContains(_)
             | Self::ContentAny(_)
             | Self::ContentExcludes(_)
+            | Self::ContentRegex(_)
+            | Self::ContentRegexExcludes(_)
             | Self::ContentWord(_)
             | Self::ContentWordExcludes(_)
+            | Self::ContentWordRegex(_)
+            | Self::ContentWordRegexExcludes(_)
             | Self::ContentLine(_)
             | Self::ContentLineExcludes(_)
+            | Self::ContentLineRegex(_)
+            | Self::ContentLineRegexExcludes(_)
+            | Self::ContentLineMismatch { .. }
+            | Self::MinMatchingLines { .. }
+            | Self::MaxMatchingLines { .. }
+            | Self::MatchingLineRange { .. }
             | Self::SearchArchives(_)
+            | Self::GitIgnore(_)
+            | Self::IgnoreFiles(_)
+            | Self::BypassIgnoreFiles(_)
+            | Self::IgnoreFileScope(_, _)
+            | Self::LocalIgnore(_, _)
+            | Self::IgnoreParents(_)
+            | Self::GitGlobalIgnore(_)
+            | Self::GitRepositoryExclude(_)
+            | Self::GitRequiredForIgnore(_)
+            | Self::IgnoreRulesCaseInsensitive(_)
+            | Self::IgnoreFile(_)
+            | Self::OneFileSystem
+            | Self::FollowSymlinks
+            | Self::PruneMatchingFolders
             | Self::Hidden(_)
             | Self::CaseSensitive(_)
             | Self::SmartCase
@@ -351,6 +479,12 @@ impl Predicate {
                         .iter()
                         .any(|value| extension_matches(&e.name_lower, value))
             }
+            Self::OnlyExtension(value) => !e.is_dir && e.extension == *value,
+            Self::ExcludeExtension(value) => e.is_dir || e.extension != *value,
+            Self::ExcludeExtensionSuffix(value) => {
+                e.is_dir || !extension_matches(&e.name_lower, value)
+            }
+            Self::ExcludeNoExtension => e.is_dir || !extension_matches(&e.name_lower, NO_EXTENSION),
             Self::Parent(value) => e.path.parent() == Some(Path::new(value)),
             Self::DeviceId { id, exclude } => e
                 .filesystem_id()
@@ -359,6 +493,13 @@ impl Predicate {
                 .filesystem_id()
                 .is_some_and(|(_, inode)| (inode == *id) != *exclude),
             Self::MinDepth(_) | Self::MaxDepth(_) => true, // Requires the provider root.
+            Self::StopAfter(_)
+            | Self::SearchBinaryAsText
+            | Self::SearchEncoding(_)
+            | Self::MatchContext(_)
+            | Self::MatchContextBefore(_)
+            | Self::MatchContextAfter(_)
+            | Self::ListMatchOccurrences => true, // Applied by the search worker.
             Self::TypesAny(_) => true, // Requires provider observations for each alternative.
             Self::Empty => true, // Requires a provider observation, including directory entries.
             Self::FilesOnly => !e.is_dir,
@@ -376,35 +517,35 @@ impl Predicate {
             Self::MaxSize(max) => e.size <= *max,
             Self::AccessedAfter(value) => e
                 .accessed
-                .zip(parse_absolute_time(value).ok())
+                .zip(parse_search_time(value).ok())
                 .is_some_and(|(time, boundary)| time > boundary),
             Self::AccessedBefore(value) => e
                 .accessed
-                .zip(parse_absolute_time(value).ok())
+                .zip(parse_search_time(value).ok())
                 .is_some_and(|(time, boundary)| time < boundary),
             Self::CreatedAfter(value) => e
                 .created
-                .zip(parse_absolute_time(value).ok())
+                .zip(parse_search_time(value).ok())
                 .is_some_and(|(time, boundary)| time > boundary),
             Self::CreatedBefore(value) => e
                 .created
-                .zip(parse_absolute_time(value).ok())
+                .zip(parse_search_time(value).ok())
                 .is_some_and(|(time, boundary)| time < boundary),
             Self::ChangedAfter(value) => e
                 .changed
-                .zip(parse_absolute_time(value).ok())
+                .zip(parse_search_time(value).ok())
                 .is_some_and(|(time, boundary)| time > boundary),
             Self::ChangedBefore(value) => e
                 .changed
-                .zip(parse_absolute_time(value).ok())
+                .zip(parse_search_time(value).ok())
                 .is_some_and(|(time, boundary)| time < boundary),
             Self::ModifiedAfter(value) => e
                 .modified
-                .zip(parse_absolute_time(value).ok())
+                .zip(parse_search_time(value).ok())
                 .is_some_and(|(modified, boundary)| modified > boundary),
             Self::ModifiedBefore(value) => e
                 .modified
-                .zip(parse_absolute_time(value).ok())
+                .zip(parse_search_time(value).ok())
                 .is_some_and(|(modified, boundary)| modified < boundary),
             Self::AgeSeconds {
                 comparison,
@@ -424,20 +565,41 @@ impl Predicate {
         match self {
             Self::NameExcludes(value) => format!("notname:{value}"),
             Self::PathExcludes(value) => format!("notpath:{value}"),
+            Self::PathExact { path, exclude } => {
+                let field = if *exclude { "notpathexact" } else { "pathexact" };
+                format!("{field}:{path}")
+            }
             Self::NameContains(value) => format!("name:{value}"),
             Self::NameExact(value) => format!("nameexact:{}", quote_if_needed(value)),
             Self::NameNotExact(value) => format!("notnameexact:{}", quote_if_needed(value)),
             Self::ExcludeGlob(value) => format!("exclude:{value}"),
             Self::ExcludeFileGlob(value) => format!("excludefile:{value}"),
             Self::ExcludeDirGlob(value) => format!("excludedir:{value}"),
+            Self::ExcludeMarkedDir(value) => format!("ignore-contain:{value}"),
             Self::NameGlob(value) => format!("glob:{value}"),
+            Self::PathGlob { pattern, exclude, ignore_case, full } => {
+                let field = path_glob_field(*exclude, *ignore_case, *full);
+                format!("{field}:{pattern}")
+            }
             Self::NameFilter(value) => format!("filter:{value}"),
             Self::Extension(value) => format!("ext:{value}"),
+            Self::OnlyExtension(value) => format!("onlyext:{value}"),
+            Self::ExcludeExtension(value) => format!("excludeext:{value}"),
+            Self::ExcludeExtensionSuffix(value) => format!("notext:{value}"),
+            Self::ExcludeNoExtension => "notext:\"no extension\"".into(),
             Self::ExtensionsAny(values) => format!("exts:{}", values.join(",")),
             Self::PathContains(value) => format!("path:{value}"),
+            Self::FullPath { pattern, exclude } => {
+                let field = if *exclude { "notfullpath" } else { "fullpath" };
+                format!("{field}:{pattern}")
+            }
             Self::Parent(value) => format!("parent:{value}"),
             Self::ContentExcludes(value) => format!("notcontent:{value}"),
             Self::ContentContains(value) => format!("content:{value}"),
+            Self::ContentRegex(value) => format!("contentregex:{value}"),
+            Self::ContentRegexExcludes(value) => format!("notcontentregex:{value}"),
+            Self::NameExactAny(values) => format!("Exact names ({})", values.len()),
+            Self::PathExactAny(values) => format!("Exact paths ({})", values.len()),
             Self::NameAny(values) => format!(
                 "anyname:({})",
                 values
@@ -456,11 +618,38 @@ impl Predicate {
             ),
             Self::ContentLine(value) => format!("contentline:{value}"),
             Self::ContentLineExcludes(value) => format!("notcontentline:{value}"),
+            Self::ContentLineRegex(value) => format!("contentlineregex:{value}"),
+            Self::ContentLineRegexExcludes(value) => format!("notcontentlineregex:{value}"),
+            Self::MinMatchingLines { minimum, pattern } => format!("minlineregex:{minimum} {pattern}"),
+            Self::MaxMatchingLines { maximum, pattern } => format!("maxlineregex:{maximum} {pattern}"),
+            Self::MatchingLineRange { minimum, maximum, pattern } => {
+                format!("lineregexcount:{minimum}..{maximum} {pattern}")
+            }
+            Self::ContentLineMismatch { value, regex } => {
+                let field = if *regex { "mismatchlineregex" } else { "mismatchline" };
+                format!("{field}:{value}")
+            }
             Self::ContentWord(value) => format!("contentword:{value}"),
             Self::ContentWordExcludes(value) => format!("notcontentword:{value}"),
+            Self::ContentWordRegex(value) => format!("contentwordregex:{value}"),
+            Self::ContentWordRegexExcludes(value) => format!("notcontentwordregex:{value}"),
+            Self::OneFileSystem => "filesystem:same".into(),
+            Self::FollowSymlinks => "follow:symlinks".into(),
+            Self::PruneMatchingFolders => "prune:matches".into(),
             Self::SearchArchives(enabled) => {
                 format!("archives:{}", if *enabled { "on" } else { "off" })
             }
+            Self::GitIgnore(enabled) => format!("gitignore:{}", if *enabled { "on" } else { "off" }),
+            Self::IgnoreFiles(enabled) => format!("ignore:{}", if *enabled { "on" } else { "off" }),
+            Self::BypassIgnoreFiles(enabled) => format!("ignore-bypass:{}", if *enabled { "on" } else { "off" }),
+            Self::IgnoreFileScope(scope, enabled) => format!("{}:{}", scope.query_field(), if *enabled { "on" } else { "off" }),
+            Self::LocalIgnore(source, enabled) => format!("{}:{}", source.query_field(), if *enabled { "on" } else { "off" }),
+            Self::IgnoreParents(enabled) => format!("ignore-parents:{}", if *enabled { "on" } else { "off" }),
+            Self::GitGlobalIgnore(enabled) => format!("git-global:{}", if *enabled { "on" } else { "off" }),
+            Self::GitRepositoryExclude(enabled) => format!("git-exclude:{}", if *enabled { "on" } else { "off" }),
+            Self::GitRequiredForIgnore(enabled) => format!("git-required:{}", if *enabled { "on" } else { "off" }),
+            Self::IgnoreRulesCaseInsensitive(enabled) => format!("ignore-case:{}", if *enabled { "on" } else { "off" }),
+            Self::IgnoreFile(path) => format!("ignore-file:{path}"),
             Self::Hidden(mode) => format!("hidden:{}", mode.label()),
             Self::SmartCase => "case:smart".to_string(),
             Self::CaseSensitive(enabled) => format!(
@@ -492,6 +681,13 @@ impl Predicate {
             Self::Kind(kind) => format!("type:{}", kind.label()),
             Self::MinDepth(depth) => format!("depth:>={depth}"),
             Self::MaxDepth(depth) => format!("depth:<={depth}"),
+            Self::StopAfter(count) => format!("stop-after:{count}"),
+            Self::SearchBinaryAsText => "binary:text".into(),
+            Self::SearchEncoding(encoding) => format!("encoding:{}", encoding.label()),
+            Self::MatchContext(count) => format!("context:{count}"),
+            Self::MatchContextBefore(count) => format!("context-before:{count}"),
+            Self::MatchContextAfter(count) => format!("context-after:{count}"),
+            Self::ListMatchOccurrences => "occurrences:list".into(),
             Self::MinSize(bytes) => format!("size:>={}", format_bytes(*bytes)),
             Self::MinLinks(n) => format!("links:>={n}"),
             Self::MaxLinks(n) => format!("links:<={n}"),
@@ -527,16 +723,43 @@ impl Predicate {
             Self::ExcludeGlob(value) => format!("exclude:{}", quote_if_needed(value)),
             Self::ExcludeFileGlob(value) => format!("excludefile:{}", quote_if_needed(value)),
             Self::ExcludeDirGlob(value) => format!("excludedir:{}", quote_if_needed(value)),
+            Self::ExcludeMarkedDir(value) => format!("ignore-contain:{}", quote_if_needed(value)),
             Self::NameGlob(value) => format!("glob:{}", quote_if_needed(value)),
+            Self::PathGlob { pattern, exclude, ignore_case, full } => {
+                let field = path_glob_field(*exclude, *ignore_case, *full);
+                format!("{field}:{}", quote_if_needed(pattern))
+            }
             Self::NameFilter(value) => format!("filter:{}", quote_if_needed(value)),
             Self::Extension(value) => format!("ext:{}", quote_if_needed(value)),
+            Self::OnlyExtension(value) => format!("onlyext:{}", quote_if_needed(value)),
+            Self::ExcludeExtension(value) => format!("excludeext:{}", quote_if_needed(value)),
+            Self::ExcludeExtensionSuffix(value) => format!("notext:{}", quote_if_needed(value)),
+            Self::ExcludeNoExtension => "notext:\"no extension\"".into(),
             Self::ExtensionsAny(values) => format!("exts:{}", quote_if_needed(&values.join(","))),
             Self::NameExcludes(value) => format!("notname:{}", quote_if_needed(value)),
             Self::PathExcludes(value) => format!("notpath:{}", quote_if_needed(value)),
+            Self::PathExact { path, exclude } => {
+                let field = if *exclude { "notpathexact" } else { "pathexact" };
+                format!("{field}:{}", quote_if_needed(path))
+            }
             Self::PathContains(value) => format!("path:{}", quote_if_needed(value)),
+            Self::FullPath { pattern, exclude } => {
+                let field = if *exclude { "notfullpath" } else { "fullpath" };
+                format!("{field}:{}", quote_if_needed(pattern))
+            }
             Self::Parent(value) => format!("parent:{}", quote_if_needed(value)),
             Self::ContentExcludes(value) => format!("notcontent:{}", quote_if_needed(value)),
             Self::ContentContains(value) => format!("content:{}", quote_if_needed(value)),
+            Self::ContentRegex(value) => format!("contentregex:{}", quote_if_needed(value)),
+            Self::ContentRegexExcludes(value) => format!("notcontentregex:{}", quote_if_needed(value)),
+            Self::PathExactAny(values) => values.iter()
+                .map(|value| format!("anypathexact:{}", quote_if_needed(value)))
+                .collect::<Vec<_>>().join(" "),
+            Self::NameExactAny(values) => values
+                .iter()
+                .map(|value| format!("anynameexact:{}", quote_if_needed(value)))
+                .collect::<Vec<_>>()
+                .join(" "),
             Self::NameAny(values) => values
                 .iter()
                 .map(|value| format!("anyname:{}", quote_if_needed(value)))
@@ -551,13 +774,48 @@ impl Predicate {
             Self::ContentLineExcludes(value) => {
                 format!("notcontentline:{}", quote_if_needed(value))
             }
+            Self::ContentLineRegex(value) => format!("contentlineregex:{}", quote_if_needed(value)),
+            Self::ContentLineRegexExcludes(value) => {
+                format!("notcontentlineregex:{}", quote_if_needed(value))
+            }
+            Self::ContentWordRegex(value) => format!("contentwordregex:{}", quote_if_needed(value)),
+            Self::ContentWordRegexExcludes(value) => {
+                format!("notcontentwordregex:{}", quote_if_needed(value))
+            }
+            Self::MatchingLineRange { minimum, maximum, pattern } => {
+                format!("lineregexcount:{}", quote_if_needed(&format!("{minimum}..{maximum} {pattern}")))
+            }
+            Self::MaxMatchingLines { maximum, pattern } => {
+                format!("maxlineregex:{}", quote_if_needed(&format!("{maximum} {pattern}")))
+            }
+            Self::MinMatchingLines { minimum, pattern } => {
+                format!("minlineregex:{}", quote_if_needed(&format!("{minimum} {pattern}")))
+            }
+            Self::ContentLineMismatch { value, regex } => {
+                let field = if *regex { "mismatchlineregex" } else { "mismatchline" };
+                format!("{field}:{}", quote_if_needed(value))
+            }
             Self::ContentWord(value) => format!("contentword:{}", quote_if_needed(value)),
             Self::ContentWordExcludes(value) => {
                 format!("notcontentword:{}", quote_if_needed(value))
             }
+            Self::OneFileSystem => "filesystem:same".into(),
+            Self::FollowSymlinks => "follow:symlinks".into(),
+            Self::PruneMatchingFolders => "prune:matches".into(),
             Self::SearchArchives(enabled) => {
                 format!("archives:{}", if *enabled { "on" } else { "off" })
             }
+            Self::GitIgnore(enabled) => format!("gitignore:{}", if *enabled { "on" } else { "off" }),
+            Self::IgnoreFiles(enabled) => format!("ignore:{}", if *enabled { "on" } else { "off" }),
+            Self::BypassIgnoreFiles(enabled) => format!("ignore-bypass:{}", if *enabled { "on" } else { "off" }),
+            Self::IgnoreFileScope(scope, enabled) => format!("{}:{}", scope.query_field(), if *enabled { "on" } else { "off" }),
+            Self::LocalIgnore(source, enabled) => format!("{}:{}", source.query_field(), if *enabled { "on" } else { "off" }),
+            Self::IgnoreParents(enabled) => format!("ignore-parents:{}", if *enabled { "on" } else { "off" }),
+            Self::GitGlobalIgnore(enabled) => format!("git-global:{}", if *enabled { "on" } else { "off" }),
+            Self::GitRepositoryExclude(enabled) => format!("git-exclude:{}", if *enabled { "on" } else { "off" }),
+            Self::GitRequiredForIgnore(enabled) => format!("git-required:{}", if *enabled { "on" } else { "off" }),
+            Self::IgnoreRulesCaseInsensitive(enabled) => format!("ignore-case:{}", if *enabled { "on" } else { "off" }),
+            Self::IgnoreFile(path) => format!("ignore-file:{}", quote_if_needed(path)),
             Self::Hidden(mode) => format!("hidden:{}", mode.label()),
             Self::SmartCase => "case:smart".to_string(),
             Self::CaseSensitive(enabled) => format!(
@@ -589,6 +847,13 @@ impl Predicate {
             Self::Kind(kind) => format!("type:{}", kind.label()),
             Self::MinDepth(depth) => format!("depth:>={depth}"),
             Self::MaxDepth(depth) => format!("depth:<={depth}"),
+            Self::StopAfter(count) => format!("stop-after:{count}"),
+            Self::SearchBinaryAsText => "binary:text".into(),
+            Self::SearchEncoding(encoding) => format!("encoding:{}", encoding.label()),
+            Self::MatchContext(count) => format!("context:{count}"),
+            Self::MatchContextBefore(count) => format!("context-before:{count}"),
+            Self::MatchContextAfter(count) => format!("context-after:{count}"),
+            Self::ListMatchOccurrences => "occurrences:list".into(),
             Self::MinSize(bytes) => format!("size:>={}", format_bytes(*bytes)),
             Self::MinLinks(n) => format!("links:>={n}"),
             Self::MaxLinks(n) => format!("links:<={n}"),
@@ -611,6 +876,21 @@ impl Predicate {
             Self::MinAgeDays(days) => format!("date:>={days}d"),
         }
     }
+}
+
+pub(crate) fn parse_search_time(value: &str) -> Result<SystemTime, QueryError> {
+    let Some(seconds) = value.strip_prefix('@') else {
+        return parse_absolute_time(value);
+    };
+    let invalid = || QueryError::new(value.to_string(), "expected @ followed by whole Unix seconds");
+    let seconds = seconds.parse::<i64>().map_err(|_| invalid())?;
+    let duration = std::time::Duration::from_secs(seconds.unsigned_abs());
+    let time = if seconds.is_negative() {
+        std::time::UNIX_EPOCH.checked_sub(duration)
+    } else {
+        std::time::UNIX_EPOCH.checked_add(duration)
+    };
+    time.ok_or_else(invalid)
 }
 
 /// Parse a strict calendar date at midnight UTC or an explicit RFC 3339 instant.
@@ -707,6 +987,7 @@ impl Query {
                 continue;
             };
             if value.is_empty()
+                && !field.eq_ignore_ascii_case("mismatchline")
                 && !field.eq_ignore_ascii_case("contentline")
                 && !field.eq_ignore_ascii_case("notcontentline")
             {
@@ -719,12 +1000,34 @@ impl Query {
                 "notname" => predicates.push(Predicate::NameExcludes(value.to_string())),
                 "notpath" => predicates.push(Predicate::PathExcludes(value.to_string())),
                 "glob" => predicates.push(Predicate::NameGlob(value.to_string())),
+                "pathexact" | "notpathexact" => predicates.push(Predicate::PathExact {
+                    path: value.to_string(),
+                    exclude: field.eq_ignore_ascii_case("notpathexact"),
+                }),
+                mask @ ("pathglob" | "notpathglob" | "ipathglob" | "notipathglob"
+                    | "fullpathglob" | "notfullpathglob" | "ifullpathglob" | "notifullpathglob") => predicates.push(Predicate::PathGlob {
+                    pattern: value.to_string(),
+                    exclude: mask.starts_with("not"),
+                    ignore_case: mask.trim_start_matches("not").starts_with('i'),
+                    full: mask.contains("full"),
+                }),
                 "exclude" => predicates.push(Predicate::ExcludeGlob(value.to_string())),
                 "excludefile" => predicates.push(Predicate::ExcludeFileGlob(value.to_string())),
                 "excludedir" => predicates.push(Predicate::ExcludeDirGlob(value.to_string())),
+                "ignore-contain" => predicates.push(Predicate::ExcludeMarkedDir(value.to_string())),
                 "filter" => predicates.push(Predicate::NameFilter(value.to_string())),
                 "ext" => predicates.push(Predicate::Extension(
                     value.strip_prefix('.').unwrap_or(value).to_string(),
+                )),
+                "onlyext" => predicates.push(Predicate::OnlyExtension(
+                    value.strip_prefix('.').unwrap_or(value).to_lowercase(),
+                )),
+                "excludeext" => predicates.push(Predicate::ExcludeExtension(
+                    value.strip_prefix('.').unwrap_or(value).to_lowercase(),
+                )),
+                "notext" if value == NO_EXTENSION => predicates.push(Predicate::ExcludeNoExtension),
+                "notext" => predicates.push(Predicate::ExcludeExtensionSuffix(
+                    value.strip_prefix('.').unwrap_or(value).to_lowercase(),
                 )),
                 "exts" => predicates.push(Predicate::ExtensionsAny(
                     value
@@ -747,6 +1050,7 @@ impl Query {
                         Predicate::Inode { id, exclude }
                     });
                 }
+                "owner" => predicates.extend(parse_owner(value)?),
                 "uid" | "gid" => {
                     let (id, exclude) = parse_numeric_id(value, field)?;
                     predicates.push(if field.eq_ignore_ascii_case("uid") {
@@ -756,30 +1060,50 @@ impl Query {
                     });
                 }
                 "path" => predicates.push(Predicate::PathContains(value.to_string())),
+                "fullpath" | "notfullpath" => predicates.push(Predicate::FullPath {
+                    pattern: value.to_string(),
+                    exclude: field.eq_ignore_ascii_case("notfullpath"),
+                }),
                 "parent" => predicates.push(Predicate::Parent(value.to_string())),
-                "anyname" => {
+                "anyname" | "anynameexact" => {
+                    let exact = field.eq_ignore_ascii_case("anynameexact");
                     if value.len() > MAX_ALTERNATIVE_BYTES {
-                        return Err(QueryError::new(
-                            "anyname",
-                            "alternative name patterns exceed 64 KiB",
-                        ));
+                        return Err(QueryError::new(field, "alternative names exceed 64 KiB"));
                     }
-                    if let Some(Predicate::NameAny(values)) = predicates
-                        .iter_mut()
-                        .find(|predicate| matches!(predicate, Predicate::NameAny(_)))
-                    {
+                    let group = predicates.iter_mut().find_map(|predicate| match predicate {
+                        Predicate::NameAny(values) if !exact => Some(values),
+                        Predicate::NameExactAny(values) if exact => Some(values),
+                        _ => None,
+                    });
+                    if let Some(values) = group {
                         let bytes = values.iter().fold(value.len(), |total, value| {
                             total.saturating_add(value.len())
                         });
                         if values.len() >= MAX_ALTERNATIVE_TERMS || bytes > MAX_ALTERNATIVE_BYTES {
                             return Err(QueryError::new(
-                                "anyname",
-                                "anyname allows at most 64 patterns and 64 KiB",
+                                field,
+                                "expected at most 64 alternatives and 64 KiB",
                             ));
                         }
                         values.push(value.to_string());
+                    } else if exact {
+                        predicates.push(Predicate::NameExactAny(vec![value.to_string()]));
                     } else {
                         predicates.push(Predicate::NameAny(vec![value.to_string()]));
+                    }
+                }
+                "anypathexact" => {
+                    let group = predicates.iter_mut().find_map(|predicate| match predicate {
+                        Predicate::PathExactAny(paths) => Some(paths),
+                        _ => None,
+                    });
+                    if let Some(paths) = group {
+                        if paths.len() >= MAX_ALTERNATIVE_TERMS {
+                            return Err(QueryError::new(field, "expected at most 64 exact paths"));
+                        }
+                        paths.push(value.to_string());
+                    } else {
+                        predicates.push(Predicate::PathExactAny(vec![value.to_string()]));
                     }
                 }
                 "anycontent" => {
@@ -809,9 +1133,44 @@ impl Query {
                 }
                 "content" => predicates.push(Predicate::ContentContains(value.to_string())),
                 "notcontent" => predicates.push(Predicate::ContentExcludes(value.to_string())),
+                "contentregex" => predicates.push(Predicate::ContentRegex(value.to_string())),
+                "notcontentregex" => predicates.push(Predicate::ContentRegexExcludes(value.to_string())),
                 "contentline" => predicates.push(Predicate::ContentLine(value.to_string())),
                 "notcontentline" => {
                     predicates.push(Predicate::ContentLineExcludes(value.to_string()))
+                }
+                "lineregexcount" => {
+                    let invalid = || QueryError::new(&token, "expected a count or a count range followed by a regex");
+                    let (bounds, pattern) = value.split_once(char::is_whitespace).ok_or_else(invalid)?;
+                    let (minimum, maximum) = bounds.split_once("..").unwrap_or((bounds, bounds));
+                    predicates.push(Predicate::MatchingLineRange {
+                        minimum: minimum.parse().map_err(|_| invalid())?,
+                        maximum: maximum.parse().map_err(|_| invalid())?,
+                        pattern: pattern.to_owned(),
+                    });
+                }
+                "minlineregex" | "maxlineregex" => {
+                    let invalid = || QueryError::new(&token, "expected a line count followed by a regex");
+                    let (count, pattern) = value.split_once(char::is_whitespace).ok_or_else(invalid)?;
+                    let count = count.parse::<usize>().map_err(|_| invalid())?;
+                    let pattern = pattern.to_owned();
+                    predicates.push(if field.eq_ignore_ascii_case("maxlineregex") {
+                        Predicate::MaxMatchingLines { maximum: count, pattern }
+                    } else {
+                        Predicate::MinMatchingLines { minimum: count, pattern }
+                    });
+                }
+                "mismatchline" | "mismatchlineregex" => predicates.push(Predicate::ContentLineMismatch {
+                    value: value.to_string(),
+                    regex: field.eq_ignore_ascii_case("mismatchlineregex"),
+                }),
+                "contentlineregex" => predicates.push(Predicate::ContentLineRegex(value.to_string())),
+                "notcontentlineregex" => {
+                    predicates.push(Predicate::ContentLineRegexExcludes(value.to_string()))
+                }
+                "contentwordregex" => predicates.push(Predicate::ContentWordRegex(value.to_string())),
+                "notcontentwordregex" => {
+                    predicates.push(Predicate::ContentWordRegexExcludes(value.to_string()))
                 }
                 "contentword" => predicates.push(Predicate::ContentWord(value.to_string())),
                 "notcontentword" => {
@@ -845,6 +1204,38 @@ impl Query {
                         }
                     },
                 )),
+                "filesystem" if value == "same" => predicates.push(Predicate::OneFileSystem),
+                "prune" if value == "matches" => predicates.push(Predicate::PruneMatchingFolders),
+                "follow" if value == "symlinks" => predicates.push(Predicate::FollowSymlinks),
+                "ignore-file" => predicates.push(Predicate::IgnoreFile(value.to_string())),
+                "gitignore" | "ignore" | "ignore-parents" | "ignore-case" | "git-global" | "git-exclude" | "git-required" | "dotignore" | "fdignore" | "rgignore" | "ignore-bypass" | "ignore-auto" | "ignore-custom" => {
+                    let enabled = match value.to_ascii_lowercase().as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(QueryError::new(token.clone(), "expected on or off")),
+                    };
+                    predicates.push(match field.to_ascii_lowercase().as_str() {
+                        "gitignore" => Predicate::GitIgnore(enabled),
+                        "ignore-parents" => Predicate::IgnoreParents(enabled),
+                        "git-global" => Predicate::GitGlobalIgnore(enabled),
+                        "git-exclude" => Predicate::GitRepositoryExclude(enabled),
+                        "git-required" => Predicate::GitRequiredForIgnore(enabled),
+                        "dotignore" => Predicate::LocalIgnore(LocalIgnoreSource::DotIgnore, enabled),
+                        "fdignore" => Predicate::LocalIgnore(LocalIgnoreSource::FdIgnore, enabled),
+                        "rgignore" => Predicate::LocalIgnore(LocalIgnoreSource::RgIgnore, enabled),
+                        "ignore-case" => Predicate::IgnoreRulesCaseInsensitive(enabled),
+                        "ignore-bypass" => Predicate::BypassIgnoreFiles(enabled),
+                        "ignore-auto" => Predicate::IgnoreFileScope(IgnoreFileScope::Automatic, enabled),
+                        "ignore-custom" => Predicate::IgnoreFileScope(IgnoreFileScope::Custom, enabled),
+                        _ => Predicate::IgnoreFiles(enabled),
+                    });
+                }
+                "binary" if value == "text" => predicates.push(Predicate::SearchBinaryAsText),
+                "encoding" => {
+                    let encoding = crate::search_text::SearchEncoding::parse(value)
+                        .ok_or_else(|| QueryError::new(token.clone(), "unknown search encoding"))?;
+                    predicates.push(Predicate::SearchEncoding(encoding));
+                }
                 "archives" => predicates.push(Predicate::SearchArchives(
                     match value.to_ascii_lowercase().as_str() {
                         "on" | "true" => true,
@@ -880,6 +1271,20 @@ impl Query {
                     }
                     predicates.push(Predicate::TypesAny(types));
                 }
+                context @ ("context" | "context-before" | "context-after") => {
+                    let count = value.parse().map_err(|_| {
+                        QueryError::new(token.clone(), "expected 0–5 context lines")
+                    })?;
+                    predicates.push(match context {
+                        "context-before" => Predicate::MatchContextBefore(count),
+                        "context-after" => Predicate::MatchContextAfter(count),
+                        _ => Predicate::MatchContext(count),
+                    });
+                }
+                "occurrences" if value == "list" => predicates.push(Predicate::ListMatchOccurrences),
+                "stop-after" => predicates.push(Predicate::StopAfter(
+                    value.parse().map_err(|_| QueryError::new(token.clone(), "expected a positive match count"))?,
+                )),
                 "depth" => predicates.extend(
                     parse_depth(value)
                         .map_err(|message| QueryError::new(token.clone(), message))?,
@@ -889,20 +1294,14 @@ impl Query {
                         .map_err(|message| QueryError::new(token.clone(), message))?,
                 ),
                 "allocated" => predicates.extend(
-                    parse_size(value)
-                        .map_err(|message| QueryError::new(token.clone(), message))?
-                        .into_iter()
-                        .map(|p| match p {
-                            Predicate::MinSize(n) => Predicate::MinAllocated(n),
-                            Predicate::MaxSize(n) => Predicate::MaxAllocated(n),
-                            _ => unreachable!(),
-                        }),
+                    parse_allocated(value)
+                        .map_err(|message| QueryError::new(token.clone(), message))?,
                 ),
                 "size" => predicates.extend(
                     parse_size(value).map_err(|message| QueryError::new(token.clone(), message))?,
                 ),
                 "accessed-after" | "accessed-before" => {
-                    parse_absolute_time(value)?;
+                    parse_search_time(value)?;
                     predicates.push(if field.eq_ignore_ascii_case("accessed-after") {
                         Predicate::AccessedAfter(value.to_string())
                     } else {
@@ -910,7 +1309,7 @@ impl Query {
                     });
                 }
                 "created-after" | "created-before" => {
-                    parse_absolute_time(value)?;
+                    parse_search_time(value)?;
                     predicates.push(if field.eq_ignore_ascii_case("created-after") {
                         Predicate::CreatedAfter(value.to_string())
                     } else {
@@ -918,7 +1317,7 @@ impl Query {
                     });
                 }
                 "changed-after" | "changed-before" => {
-                    parse_absolute_time(value)?;
+                    parse_search_time(value)?;
                     predicates.push(if field.eq_ignore_ascii_case("changed-after") {
                         Predicate::ChangedAfter(value.to_string())
                     } else {
@@ -926,7 +1325,7 @@ impl Query {
                     });
                 }
                 "after" | "before" => {
-                    parse_absolute_time(value)?;
+                    parse_search_time(value)?;
                     predicates.push(if field.eq_ignore_ascii_case("after") {
                         Predicate::ModifiedAfter(value.to_string())
                     } else {
@@ -947,6 +1346,28 @@ impl Query {
         Ok(query)
     }
 
+    pub(crate) fn search_encoding(&self) -> crate::search_text::SearchEncoding {
+        self.predicates.iter().rev().find_map(|predicate| match predicate {
+            Predicate::SearchEncoding(encoding) => Some(*encoding),
+            _ => None,
+        }).unwrap_or_default()
+    }
+
+    pub(crate) fn content_read_options(&self) -> crate::search_text::ReadOptions {
+        crate::search_text::ReadOptions {
+            encoding: self.search_encoding(),
+            include_binary: self.predicates.contains(&Predicate::SearchBinaryAsText),
+        }
+    }
+
+    pub(crate) fn requires_live_search(&self) -> bool {
+        self.search_encoding() != crate::search_text::SearchEncoding::Auto
+            || self.predicates.iter().any(|predicate| matches!(
+                predicate, Predicate::OneFileSystem | Predicate::FollowSymlinks
+                    | Predicate::PruneMatchingFolders | Predicate::SearchBinaryAsText
+            ))
+    }
+
     pub fn case_sensitive(&self) -> bool {
         if self.predicates.contains(&Predicate::CaseSensitive(true)) {
             return true;
@@ -957,6 +1378,11 @@ impl Query {
         let mut evidence = CaseEvidence::default();
         for predicate in &self.predicates {
             match predicate {
+                Predicate::NameExactAny(values) | Predicate::PathExactAny(values) => {
+                    for value in values {
+                        evidence.literal(value);
+                    }
+                }
                 Predicate::NameAny(values) | Predicate::ContentAny(values) => {
                     for value in values {
                         if self.mode == MatchMode::Regex {
@@ -969,6 +1395,7 @@ impl Query {
                 Predicate::NameContains(value)
                 | Predicate::NameExcludes(value)
                 | Predicate::PathContains(value)
+                | Predicate::FullPath { pattern: value, .. }
                 | Predicate::PathExcludes(value)
                 | Predicate::ContentContains(value)
                 | Predicate::ContentExcludes(value) => {
@@ -979,12 +1406,31 @@ impl Query {
                     }
                 }
                 Predicate::NameGlob(value)
+                | Predicate::PathGlob { pattern: value, ignore_case: false, .. }
                 | Predicate::ExcludeGlob(value)
                 | Predicate::ExcludeFileGlob(value)
                 | Predicate::ExcludeDirGlob(value) => {
                     for character in value.chars().filter(|ch| !matches!(ch, '*' | '?')) {
                         evidence.character(character);
                     }
+                }
+                Predicate::MinMatchingLines { pattern, .. }
+                | Predicate::MaxMatchingLines { pattern, .. }
+                | Predicate::MatchingLineRange { pattern, .. } => {
+                    evidence.merge(regex_case_evidence(pattern));
+                }
+                Predicate::ContentLineMismatch { value, regex } => {
+                    if *regex {
+                        evidence.merge(regex_case_evidence(value));
+                    } else {
+                        evidence.literal(value);
+                    }
+                }
+                Predicate::ContentLineRegex(value)
+                | Predicate::ContentLineRegexExcludes(value)
+                | Predicate::ContentWordRegex(value)
+                | Predicate::ContentWordRegexExcludes(value) => {
+                    evidence.merge(regex_case_evidence(value));
                 }
                 Predicate::NameExact(value)
                 | Predicate::NameNotExact(value)
@@ -993,6 +1439,7 @@ impl Query {
                 | Predicate::ContentLine(value)
                 | Predicate::ContentLineExcludes(value)
                 | Predicate::NameFilter(value)
+                | Predicate::PathExact { path: value, .. }
                 | Predicate::Extension(value) => evidence.literal(value),
                 Predicate::ExtensionsAny(values) => {
                     for value in values {
@@ -1010,7 +1457,28 @@ impl Query {
     }
 
     pub fn validate(&self) -> Result<(), QueryError> {
+        if !cfg!(unix) && self.predicates.contains(&Predicate::OneFileSystem) {
+            return Err(QueryError::new(
+                "filesystem:same",
+                "same-filesystem search requires Unix",
+            ));
+        }
+        if self.predicates.contains(&Predicate::StopAfter(0)) {
+            return Err(QueryError::new("stop-after:0", "expected a positive match count"));
+        }
         for predicate in &self.predicates {
+            if let Predicate::MatchContext(count)
+                | Predicate::MatchContextBefore(count)
+                | Predicate::MatchContextAfter(count) = predicate
+                && *count > MAX_MATCH_CONTEXT_LINES
+            {
+                return Err(QueryError::new(predicate.expression(), "expected 0–5 context lines"));
+            }
+            if let Predicate::IgnoreFile(path) = predicate
+                && (path.contains(['\0', '\r', '\n']) || Path::new(path).file_name().is_none())
+            {
+                return Err(QueryError::new(path, "expected a file path for ignore rules"));
+            }
             if let Predicate::ModifiedAfter(value)
             | Predicate::ModifiedBefore(value)
             | Predicate::AccessedAfter(value)
@@ -1020,7 +1488,7 @@ impl Query {
             | Predicate::ChangedAfter(value)
             | Predicate::ChangedBefore(value) = predicate
             {
-                parse_absolute_time(value)?;
+                parse_search_time(value)?;
             }
         }
         let mut case = None;
@@ -1041,11 +1509,13 @@ impl Query {
                 case = Some(current);
             }
         }
-        let mut alternative_groups = [false; 2];
+        let mut alternative_groups = [false; 4];
         for predicate in &self.predicates {
             let (values, index, field) = match predicate {
                 Predicate::NameAny(values) => (values, 0, "anyname"),
                 Predicate::ContentAny(values) => (values, 1, "anycontent"),
+                Predicate::NameExactAny(values) => (values, 2, "anynameexact"),
+                Predicate::PathExactAny(values) => (values, 3, "anypathexact"),
                 _ => continue,
             };
             if alternative_groups[index]
@@ -1131,12 +1601,64 @@ impl Query {
             {
                 compile_name_glob(value, case_sensitive)?;
             }
+            if let Predicate::PathExactAny(paths) = predicate {
+                for path in paths {
+                    compile_search_exact_path(path, case_sensitive)?;
+                }
+            }
+            if let Predicate::PathExact { path, .. } = predicate {
+                compile_search_exact_path(path, case_sensitive)?;
+            }
+            if let Predicate::PathGlob { pattern, ignore_case, full, .. } = predicate {
+                compile_query_path_mask(pattern, case_sensitive && !ignore_case, *full)?;
+            }
+            if let Predicate::ExcludeMarkedDir(value) = predicate
+                && (value.contains(['/', '\\', '\0', '\r', '\n'])
+                    || Path::new(value).file_name() != Some(std::ffi::OsStr::new(value)))
+            {
+                return Err(QueryError::new(value.clone(), "expected one literal marker name"));
+            }
             if let Predicate::ExcludeDirGlob(value) = predicate {
                 compile_directory_mask(value, case_sensitive)?;
             }
             if let Predicate::ContentLine(value) | Predicate::ContentLineExcludes(value) = predicate
             {
                 compile_content_line(value, case_sensitive)?;
+            }
+            if let Predicate::MatchingLineRange { minimum, maximum, pattern } = predicate {
+                if minimum > maximum || pattern.is_empty() {
+                    return Err(QueryError::new("lineregexcount", "expected an ordered count range followed by a regex"));
+                }
+                compile_content_line_regex(pattern, case_sensitive)?;
+            }
+            if let Predicate::MaxMatchingLines { pattern, .. } = predicate {
+                if pattern.is_empty() {
+                    return Err(QueryError::new("maxlineregex", "expected a line count followed by a regex"));
+                }
+                compile_content_line_regex(pattern, case_sensitive)?;
+            }
+            if let Predicate::MinMatchingLines { minimum, pattern } = predicate {
+                if *minimum == 0 || pattern.is_empty() {
+                    return Err(QueryError::new("minlineregex", "expected a positive line count followed by a regex"));
+                }
+                compile_content_line_regex(pattern, case_sensitive)?;
+            }
+            if let Predicate::ContentLineMismatch { value, regex } = predicate {
+                compile_content_mismatch_line(value, case_sensitive, *regex)?;
+            }
+            if let Predicate::ContentRegex(value) | Predicate::ContentRegexExcludes(value) = predicate {
+                regex::RegexBuilder::new(value)
+                    .case_insensitive(!case_sensitive)
+                    .build()
+                    .map_err(|error| QueryError::new(value.clone(), error.to_string()))?;
+            }
+            if let Predicate::ContentLineRegex(value) | Predicate::ContentLineRegexExcludes(value) = predicate
+            {
+                compile_content_line_regex(value, case_sensitive)?;
+            }
+            if let Predicate::ContentWordRegex(value) | Predicate::ContentWordRegexExcludes(value) = predicate
+            {
+                compile_content_word_regex(value, case_sensitive)?;
             }
             if let Predicate::ContentWord(value) | Predicate::ContentWordExcludes(value) = predicate
             {
@@ -1150,11 +1672,27 @@ impl Query {
                     "expected a literal extension such as rs or tar.gz",
                 ));
             }
+            if let Predicate::ExcludeExtensionSuffix(value) = predicate
+                && !valid_extension(value)
+            {
+                return Err(QueryError::new(
+                    value.clone(),
+                    "expected a literal extension such as rs or tar.gz",
+                ));
+            }
+            if let Predicate::ExcludeExtension(value) | Predicate::OnlyExtension(value) = predicate
+                && (value.is_empty() || value.contains(['.', '/', '\r', '\n']))
+            {
+                return Err(QueryError::new(
+                    value.clone(),
+                    "expected one file extension",
+                ));
+            }
             if let Predicate::ExtensionsAny(values) = predicate
                 && (values.is_empty()
-                    || values
-                        .iter()
-                        .any(|value| !valid_extension(value) || value.contains(',')))
+                    || values.iter().any(|value| {
+                        value != NO_EXTENSION && (!valid_extension(value) || value.contains(','))
+                    }))
             {
                 return Err(QueryError::new(
                     values.join(","),
@@ -1170,6 +1708,7 @@ impl Query {
                     | Predicate::NameExcludes(value)
                     | Predicate::PathExcludes(value)
                     | Predicate::PathContains(value)
+                    | Predicate::FullPath { pattern: value, .. }
                     | Predicate::ContentContains(value)
                     | Predicate::ContentExcludes(value) => std::slice::from_ref(value),
                     Predicate::NameAny(values) | Predicate::ContentAny(values) => values,
@@ -1209,10 +1748,20 @@ impl Query {
                 Predicate::ContentContains(_)
                     | Predicate::ContentAny(_)
                     | Predicate::ContentExcludes(_)
+                    | Predicate::ContentRegex(_)
+                    | Predicate::ContentRegexExcludes(_)
                     | Predicate::ContentWord(_)
                     | Predicate::ContentWordExcludes(_)
+                    | Predicate::ContentWordRegex(_)
+                    | Predicate::ContentWordRegexExcludes(_)
                     | Predicate::ContentLine(_)
                     | Predicate::ContentLineExcludes(_)
+                    | Predicate::ContentLineRegex(_)
+                    | Predicate::ContentLineRegexExcludes(_)
+                    | Predicate::ContentLineMismatch { .. }
+                    | Predicate::MinMatchingLines { .. }
+                    | Predicate::MaxMatchingLines { .. }
+                    | Predicate::MatchingLineRange { .. }
             )
         })
     }
@@ -1251,6 +1800,13 @@ impl fmt::Display for QueryError {
     }
 }
 
+/// An extension-list entry for files whose final suffix is absent or empty.
+pub const NO_EXTENSION: &str = "no extension";
+
+pub fn valid_panel_extension(extension: &str) -> bool {
+    valid_extension(extension)
+}
+
 /// Convert the active panel's lightweight filter controls into a reusable
 /// smart-folder query.
 pub fn from_panel_filter(search: &str, facets: &crate::panel::FacetSet) -> Query {
@@ -1260,11 +1816,115 @@ pub fn from_panel_filter(search: &str, facets: &crate::panel::FacetSet) -> Query
         predicates.push(Predicate::NameFilter(text.to_string()));
     }
     if let Some(facet) = facets.kind {
-        predicates.push(Predicate::Kind(kind_from_facet(facet)));
+        match facet {
+            crate::panel::KindFacet::EmptyFiles => {
+                predicates.extend([Predicate::FilesOnly, Predicate::MaxSize(0)])
+            }
+            crate::panel::KindFacet::RegularFiles => predicates.push(Predicate::RegularFiles),
+            crate::panel::KindFacet::Symlinks => predicates.push(Predicate::SymlinksOnly),
+            crate::panel::KindFacet::BrokenSymlinks => predicates.push(Predicate::BrokenSymlinks),
+            #[cfg(unix)]
+            crate::panel::KindFacet::ExecutableFiles => predicates.push(Predicate::ExecutableFiles),
+            #[cfg(unix)]
+            crate::panel::KindFacet::MultipleHardLinks => predicates.push(Predicate::MinLinks(2)),
+            #[cfg(unix)]
+            crate::panel::KindFacet::Special(kind) => {
+                predicates.push(Predicate::SpecialFileType(kind))
+            }
+            _ => predicates.extend(facet.file_kind().map(Predicate::Kind)),
+        }
+    }
+    let kinds: Vec<_> = facets.selected_kinds().map(TypeCondition::Kind).collect();
+    if !kinds.is_empty() {
+        predicates.push(Predicate::TypesAny(kinds));
+    }
+    if !facets.extensions.is_empty() {
+        predicates.push(Predicate::ExtensionsAny(facets.extensions.to_vec()));
+    }
+    predicates.extend(facets.excluded_extensions.iter().map(|extension| {
+        if extension == NO_EXTENSION {
+            Predicate::ExcludeNoExtension
+        } else {
+            Predicate::ExcludeExtensionSuffix(extension.clone())
+        }
+    }));
+    predicates.extend(
+        facets
+            .excluded_names
+            .iter()
+            .cloned()
+            .map(Predicate::ExcludeFileGlob),
+    );
+    predicates.extend(
+        facets
+            .excluded_directories
+            .iter()
+            .cloned()
+            .map(Predicate::ExcludeDirGlob),
+    );
+    predicates.extend(
+        facets
+            .owner_uid
+            .map(|(id, exclude)| Predicate::OwnerId { id, exclude }),
+    );
+    predicates.extend(
+        facets
+            .group_gid
+            .map(|(id, exclude)| Predicate::GroupId { id, exclude }),
+    );
+    if let Some(permissions) = &facets.permissions {
+        predicates.push(Predicate::UnixPermissions(permissions.expression.clone()));
     }
     if let Some(min) = facets.min_size {
         predicates.push(Predicate::MinSize(min));
     }
+    if let Some(max) = facets.max_size {
+        predicates.push(Predicate::MaxSize(max));
+    }
+    predicates.extend(facets.min_allocated.map(Predicate::MinAllocated));
+    predicates.extend(facets.max_allocated.map(Predicate::MaxAllocated));
+    predicates.extend(facets.min_links.map(Predicate::MinLinks));
+    predicates.extend(facets.max_links.map(Predicate::MaxLinks));
+    predicates.extend(
+        facets
+            .accessed_after
+            .map(|date| Predicate::AccessedAfter(date.to_string())),
+    );
+    predicates.extend(
+        facets
+            .accessed_before
+            .map(|date| Predicate::AccessedBefore(date.to_string())),
+    );
+    predicates.extend(
+        facets
+            .created_after
+            .map(|date| Predicate::CreatedAfter(date.to_string())),
+    );
+    predicates.extend(
+        facets
+            .created_before
+            .map(|date| Predicate::CreatedBefore(date.to_string())),
+    );
+    predicates.extend(
+        facets
+            .changed_after
+            .map(|date| Predicate::ChangedAfter(date.to_string())),
+    );
+    predicates.extend(
+        facets
+            .changed_before
+            .map(|date| Predicate::ChangedBefore(date.to_string())),
+    );
+    predicates.extend(
+        facets
+            .modified_after
+            .map(|date| Predicate::ModifiedAfter(date.to_string())),
+    );
+    predicates.extend(
+        facets
+            .modified_before
+            .map(|date| Predicate::ModifiedBefore(date.to_string())),
+    );
     if let Some(days) = facets.max_age_days {
         predicates.push(Predicate::MaxAgeDays(days));
     }
@@ -1274,16 +1934,6 @@ pub fn from_panel_filter(search: &str, facets: &crate::panel::FacetSet) -> Query
     Query {
         predicates,
         mode: MatchMode::Exact,
-    }
-}
-
-const fn kind_from_facet(facet: crate::panel::KindFacet) -> Kind {
-    match facet {
-        crate::panel::KindFacet::Folders => Kind::Folder,
-        crate::panel::KindFacet::Images => Kind::Image,
-        crate::panel::KindFacet::Docs => Kind::Document,
-        crate::panel::KindFacet::Archives => Kind::Archive,
-        crate::panel::KindFacet::Code => Kind::Code,
     }
 }
 

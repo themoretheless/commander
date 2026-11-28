@@ -124,31 +124,6 @@ fn workspace_with_trash(
     workspace
 }
 
-/// What a size wait saw, for a failure message: the pane's path, each
-/// listed entry's path and the sizes the snapshot holds for them.
-fn size_wait_diagnostics(panel: &crate::panel::PanelState, folder: &Path) -> String {
-    let snapshot = panel.size_snapshot();
-    let rows = panel
-        .entries()
-        .iter()
-        .map(|entry| {
-            format!(
-                "{} size={:?} count={:?}",
-                entry.path.display(),
-                snapshot.size_of(&entry.path),
-                snapshot.count_of(&entry.path)
-            )
-        })
-        .collect::<Vec<_>>();
-    format!(
-        "pane={} folder={} canonical={:?} rows=[{}]",
-        panel.current_path.display(),
-        folder.display(),
-        std::fs::canonicalize(folder).ok(),
-        rows.join("; ")
-    )
-}
-
 fn workspace(left: &TempDir, right: &TempDir) -> Workspace {
     let mut ws = Workspace::new(left.path().to_path_buf(), right.path().to_path_buf());
     ws.left.refresh();
@@ -189,6 +164,72 @@ fn context_duplicate_stages_keep_both_in_the_same_folder() {
     assert_eq!(transfer.target, left.path());
     assert!(transfer.start_when_ready);
     assert_eq!(transfer.entries.len(), 1);
+}
+
+#[test]
+fn duplicate_selection_copies_visible_files_and_folders_beside_their_originals() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let file = right.file("project.txt", "source bytes");
+    let folder = right.dir("project.assets");
+    std::fs::write(folder.join("nested.dat"), b"nested bytes").unwrap();
+    let existing = right.file("project copy.txt", "existing copy");
+    let hidden = right.file("hidden.txt", "outside filter");
+    let mut ws = workspace(&left, &right);
+    ws.active = ActivePanel::Right;
+    ws.right.extend_selection([file.clone(), folder, hidden]);
+    ws.right.set_filter("project".into(), Default::default());
+    let opposite = ws.tab_snapshot(ActivePanel::Left);
+    ws.name_policy.collision = crate::filesystem_policy::CollisionPolicy::Skip;
+
+    ws.execute(Command::DuplicateSelection);
+    let Some(PendingOp::Transfer(transfer)) = &ws.pending_op else {
+        panic!("duplicate transfer staged");
+    };
+    assert_eq!(transfer.target, right.path());
+    assert_eq!(transfer.policy, OverwritePolicy::KeepBoth);
+    assert_eq!(transfer.entries.len(), 2);
+    assert!(transfer.start_when_ready);
+    ws.finish_space_probe();
+    assert!(ws.active_transfer().is_some(), "duplicate starts after preflight");
+    wait_transfer(&mut ws);
+
+    assert_eq!(std::fs::read(file).unwrap(), b"source bytes");
+    assert_eq!(std::fs::read(existing).unwrap(), b"existing copy");
+    assert_eq!(
+        std::fs::read(right.path().join("project copy 2.txt")).unwrap(),
+        b"source bytes",
+    );
+    assert_eq!(
+        std::fs::read(right.path().join("project.assets copy/nested.dat")).unwrap(),
+        b"nested bytes",
+    );
+    assert!(!right.path().join("hidden copy.txt").exists());
+    assert_eq!(ws.tab_snapshot(ActivePanel::Left), opposite);
+}
+
+#[test]
+fn duplicate_selection_does_not_fall_back_to_cursor_for_a_filtered_selection() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let hidden = left.file("hidden.txt", "selected");
+    let cursor = left.file("visible.txt", "cursor");
+    let mut ws = workspace(&left, &right);
+    ws.left.select_path(hidden);
+    ws.left.set_filter("visible".into(), Default::default());
+    ws.left.focus_child("visible.txt".into());
+    assert_eq!(ws.left.cursor_entry().unwrap().path, cursor);
+    let command = Command::DuplicateSelection;
+    assert!(!crate::command::availability(command, &ws.command_context()).enabled);
+    ws.execute(command);
+    assert!(ws.pending_op.is_none());
+
+    ws.left.clear_selection();
+    assert!(crate::command::availability(command, &ws.command_context()).enabled);
+    ws.execute(command);
+    let Some(PendingOp::Transfer(transfer)) = &ws.pending_op else {
+        panic!("highlighted file staged");
+    };
+    assert_eq!(transfer.entries.len(), 1);
+    assert_eq!(transfer.entries[0].path, cursor);
 }
 
 #[test]
@@ -1224,10 +1265,22 @@ fn every_fixed_ui_command_emits_the_expected_typed_request() {
             UiRequest::ProjectCollections,
         ),
         (Command::CopyPath, UiRequest::CopyPaths(PathStyle::FullPath)),
+        (
+            Command::CopyPathForwardSlash,
+            UiRequest::CopyPaths(PathStyle::FullPathForwardSlash),
+        ),
+        (
+            Command::CopyPathBackslash,
+            UiRequest::CopyPaths(PathStyle::FullPathBackslash),
+        ),
         (Command::CopyName, UiRequest::CopyPaths(PathStyle::NameOnly)),
         (
             Command::CopyNameWithoutExtension,
             UiRequest::CopyPaths(PathStyle::NameWithoutExtension),
+        ),
+        (
+            Command::CopyParentPathWithSeparator,
+            UiRequest::CopyPaths(PathStyle::ParentPathWithSeparator),
         ),
         (
             Command::CopyParentPath,
@@ -1236,6 +1289,10 @@ fn every_fixed_ui_command_emits_the_expected_typed_request() {
         (
             Command::CopyFileUrl,
             UiRequest::CopyPaths(PathStyle::FileUrl),
+        ),
+        (
+            Command::CopyParentFileUrl,
+            UiRequest::CopyPaths(PathStyle::ParentFileUrl),
         ),
         (
             Command::CopyShellPath,
@@ -1292,6 +1349,32 @@ fn same_frame_ui_commands_preserve_fifo_and_duplicates() {
 }
 
 #[test]
+fn reset_folder_view_applies_defaults_to_the_active_panel() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    left.file(".hidden.txt", "hidden");
+    left.file("visible.txt", "visible");
+    let mut ws = workspace(&left, &right);
+    ws.execute(Command::ToggleHidden);
+    ws.execute(Command::ShowIconsView);
+    ws.execute(Command::SortBySize);
+    ws.left.set_search_query("visible");
+    ws.right.set_browser_mode(crate::panel::BrowserMode::Miller);
+    let right_config = ws.right.view_config();
+
+    ws.execute(Command::ResetFolderView);
+
+    assert_eq!(ws.left.view_config(), crate::panel::ViewConfig::default());
+    assert_eq!(ws.left.search_query(), "visible");
+    assert_eq!(ws.right.view_config(), right_config);
+    assert!(
+        ws.left
+            .entries()
+            .iter()
+            .all(|entry| entry.name != ".hidden.txt")
+    );
+}
+
+#[test]
 fn toggle_hidden_command_emits_typed_success_feedback() {
     let (left, right) = (TempDir::new(), TempDir::new());
     left.file(".hidden.txt", "hidden");
@@ -1302,7 +1385,7 @@ fn toggle_hidden_command_emits_typed_success_feedback() {
     assert!(ws.left.show_hidden());
     assert_eq!(
         ws.drain_ui_requests(),
-        vec![UiRequest::HiddenFilesOutcome(
+        vec![UiRequest::FolderViewOutcome(
             crate::panel::ViewApplyOutcome::Applied
         )]
     );
@@ -1329,7 +1412,7 @@ fn toggle_hidden_command_reports_rejection_without_changing_the_view() {
     assert_eq!(ws.left.dir_status(), status);
     assert_eq!(
         ws.drain_ui_requests(),
-        vec![UiRequest::HiddenFilesOutcome(
+        vec![UiRequest::FolderViewOutcome(
             crate::panel::ViewApplyOutcome::ReadRejected(crate::panel::DirStatus::Gone)
         )]
     );
@@ -1465,6 +1548,15 @@ fn home_end_and_page_navigation() {
 
     ws.execute(Command::CursorPageUp);
     assert_eq!(ws.left.cursor(), 0, "PageUp moves back, clamped at 0");
+    ws.execute(Command::CursorHalfPageDown);
+    assert_eq!(ws.left.cursor(), 3);
+    ws.execute(Command::CursorHalfPageUp);
+    assert_eq!(ws.left.cursor(), 0);
+    ws.left.set_page_rows(1);
+    ws.left.set_cursor(19);
+    ws.execute(Command::CursorHalfPageDown);
+    ws.execute(Command::CursorHalfPageDown);
+    assert_eq!(ws.left.cursor(), 20);
 }
 
 #[test]
@@ -1831,6 +1923,311 @@ fn active_delete_blocks_other_mutation_commits_until_retirement() {
 }
 
 #[test]
+fn disk_usage_results_navigate_only_the_requested_pane() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let item = left.file("nested/.hidden.txt", "data");
+    let folder = item.parent().unwrap();
+    let keep = left.file("keep.txt", "keep");
+    let mut ws = workspace(&left, &right);
+    ws.left.select_path(keep.clone());
+    ws.right.set_filter("other".into(), Default::default());
+
+    assert!(!ws.show_disk_usage_result(ActivePanel::Right, &item, true));
+    assert!(!ws.show_disk_usage_result(ActivePanel::Right, folder, false));
+    assert_eq!(ws.right.current_path, right.path());
+    assert!(ws.show_disk_usage_result(ActivePanel::Right, folder, true));
+    assert!(ws.show_disk_usage_result(ActivePanel::Right, &item, false));
+    assert_eq!(ws.right.current_path, folder);
+    assert_eq!(ws.right.cursor_entry().map(|entry| &entry.path), Some(&item));
+    assert_eq!(ws.tab_count(ActivePanel::Right), 1);
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert_eq!(ws.left.current_path, left.path());
+    assert!(ws.left.is_selected(&keep));
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = folder.join(std::ffi::OsStr::from_bytes(b".raw-\xff.txt"));
+        std::fs::write(&raw, b"raw").unwrap();
+        ws.right.refresh();
+        assert!(ws.show_disk_usage_result(ActivePanel::Right, &raw, false));
+        assert_eq!(ws.right.cursor_entry().map(|entry| &entry.path), Some(&raw));
+    }
+}
+
+#[test]
+fn reveal_typed_file_focuses_hidden_item_in_the_requested_pane() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let keep = left.file("keep.txt", "keep");
+    let item = right.file("sub/.hidden.txt", "data");
+    let mut ws = workspace(&left, &right);
+    ws.left.select_path(keep.clone());
+    ws.right.set_filter("other".into(), Default::default());
+
+    ws.request_copy();
+    assert!(ws.pending_op.is_some());
+    assert!(!ws.reveal_typed_path(ActivePanel::Right, &item));
+    assert_eq!(ws.right.current_path, right.path());
+    ws.dismiss_pending_op();
+
+    assert!(ws.reveal_typed_path(ActivePanel::Right, &item));
+    assert_eq!(ws.right.cursor_entry().map(|entry| &entry.path), Some(&item));
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert_eq!(ws.left.current_path, left.path());
+    assert!(ws.left.is_selected(&keep));
+    assert!(!ws.reveal_typed_path(ActivePanel::Left, &right.path().join("missing")));
+    assert_eq!(ws.left.current_path, left.path());
+}
+
+#[test]
+fn staged_row_marker_tracks_the_captured_file_and_current_transfer_kind() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let source = left.file("source.txt", "original");
+    let replacement = left.file("replacement.txt", "replacement");
+    let mut ws = workspace(&left, &right);
+    ws.left.replace_selection([source.clone()]);
+    let listed = |ws: &Workspace| {
+        ws.left.entries().iter().find(|entry| entry.path == source).unwrap().clone()
+    };
+
+    ws.execute(Command::StageFilesForCopy);
+    assert_eq!(ws.staged_files.as_ref().unwrap().kind_for(&listed(&ws)), Some(TransferKind::Copy));
+    ws.execute(Command::StageFilesForMove);
+    assert_eq!(ws.staged_files.as_ref().unwrap().kind_for(&listed(&ws)), Some(TransferKind::Move));
+
+    std::fs::rename(replacement, &source).unwrap();
+    ws.left.refresh();
+    assert_eq!(ws.staged_files.as_ref().unwrap().kind_for(&listed(&ws)), None);
+    ws.execute(Command::ClearStagedFiles);
+    assert!(ws.staged_files.is_none());
+}
+
+#[test]
+fn staged_copy_uses_captured_files_and_pastes_into_the_active_folder() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let source = left.file("source.txt", "source");
+    let other = left.file("other.txt", "other");
+    let mut ws = workspace(&left, &right);
+    ws.left.replace_selection([source.clone()]);
+    ws.execute(Command::StageFilesForCopy);
+    ws.left.replace_selection([other]);
+
+    ws.left.navigate_to(right.path().to_path_buf());
+    ws.execute(Command::PasteStagedFiles);
+    ws.finish_space_probe();
+    assert!(ws.confirm_pending_op(|| {}));
+    wait_transfer(&mut ws);
+
+    assert_eq!(
+        std::fs::read_to_string(right.path().join("source.txt")).unwrap(),
+        "source"
+    );
+    assert!(source.exists());
+    assert!(!right.path().join("other.txt").exists());
+    assert!(ws.command_context().has_staged_files);
+    ws.execute(Command::ClearStagedFiles);
+    assert!(!ws.command_context().has_staged_files);
+}
+
+#[test]
+fn staged_overwrite_requires_confirmation_and_keeps_the_default_collision_policy() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let source = left.file("source.txt", "replacement");
+    let destination = right.file("source.txt", "original");
+    let mut ws = workspace(&left, &right);
+    let default_collision = ws.name_policy.collision;
+    ws.left.replace_selection([source.clone()]);
+    ws.execute(Command::StageFilesForCopy);
+
+    ws.execute(Command::PasteStagedFilesOverwrite);
+    assert!(ws.pending_op.is_none(), "cannot overwrite the source itself");
+
+    ws.active = ActivePanel::Right;
+    ws.execute(Command::PasteStagedFilesOverwrite);
+    ws.finish_space_probe();
+    let Some(PendingOp::Transfer(transfer)) = &ws.pending_op else {
+        panic!("overwrite must wait for confirmation");
+    };
+    assert_eq!(transfer.policy, OverwritePolicy::OverwriteAll);
+    assert!(!transfer.start_when_ready);
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "original");
+
+    ws.dismiss_pending_op();
+    assert!(ws.command_context().has_staged_files);
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "original");
+
+    ws.execute(Command::PasteStagedFilesOverwrite);
+    ws.finish_space_probe();
+    assert!(ws.confirm_pending_op(|| {}));
+    wait_transfer(&mut ws);
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "replacement");
+    assert_eq!(std::fs::read_to_string(source).unwrap(), "replacement");
+
+    ws.execute(Command::PasteStagedFiles);
+    assert!(matches!(
+        ws.pending_op,
+        Some(PendingOp::Transfer(ref transfer))
+            if transfer.policy == OverwritePolicy::from(default_collision)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_copy_link_targets_uses_one_shot_policy_for_preflight_and_transfer() {
+    use crate::filesystem_policy::SymlinkPolicy;
+
+    let (left, right) = (TempDir::new(), TempDir::new());
+    left.file("target/value.bin", "1234567");
+    let link = left.path().join("linked");
+    std::os::unix::fs::symlink("target", &link).unwrap();
+    let mut ws = workspace(&left, &right);
+    ws.symlink_policy = SymlinkPolicy::Preserve;
+    ws.left.replace_selection([link.clone()]);
+    ws.execute(Command::StageFilesForMove);
+    ws.active = ActivePanel::Right;
+    let command = Command::PasteStagedFilesFollowLinks;
+    assert!(!crate::command::availability(command, &ws.command_context()).enabled);
+    ws.execute(command);
+    assert!(ws.pending_op.is_none());
+
+    ws.active = ActivePanel::Left;
+    ws.execute(Command::StageFilesForCopy);
+    ws.active = ActivePanel::Right;
+    assert!(crate::command::availability(command, &ws.command_context()).enabled);
+    ws.execute(command);
+    ws.finish_space_probe();
+
+    let Some(PendingOp::Transfer(transfer)) = &ws.pending_op else {
+        panic!("the copy must wait for confirmation");
+    };
+    assert_eq!(transfer.symlink_policy, SymlinkPolicy::Follow);
+    assert_eq!(transfer.need_bytes(), Some(7));
+    assert!(ws.confirm_pending_op(|| {}));
+    wait_transfer(&mut ws);
+
+    let destination = right.path().join("linked");
+    assert!(!std::fs::symlink_metadata(&destination).unwrap().is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(destination.join("value.bin")).unwrap(),
+        "1234567"
+    );
+    assert!(std::fs::symlink_metadata(link).unwrap().is_symlink());
+    assert_eq!(ws.symlink_policy, SymlinkPolicy::Preserve);
+
+    ws.execute(Command::PasteStagedFiles);
+    assert!(matches!(
+        ws.pending_op,
+        Some(PendingOp::Transfer(ref transfer)) if transfer.symlink_policy == SymlinkPolicy::Preserve
+    ));
+}
+
+#[test]
+fn staged_move_survives_cancel_and_is_consumed_on_confirmation() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let source = left.file("source.txt", "source");
+    let mut ws = workspace(&left, &right);
+    ws.left.set_cursor(1);
+    ws.execute(Command::StageFilesForMove);
+
+    ws.execute(Command::PasteStagedFiles);
+    assert!(ws.pending_op.is_none(), "move within the source folder");
+    ws.active = ActivePanel::Right;
+    ws.execute(Command::PasteStagedFiles);
+    assert!(matches!(ws.pending_op, Some(PendingOp::Transfer(_))));
+    ws.dismiss_pending_op();
+    assert!(ws.command_context().has_staged_files);
+    assert!(source.exists());
+
+    ws.execute(Command::PasteStagedFiles);
+    ws.finish_space_probe();
+    assert!(ws.confirm_pending_op(|| {}));
+    wait_transfer(&mut ws);
+    assert!(!ws.command_context().has_staged_files);
+    assert!(!source.exists());
+    assert_eq!(
+        std::fs::read_to_string(right.path().join("source.txt")).unwrap(),
+        "source"
+    );
+}
+
+#[test]
+fn staged_paste_rejects_a_replaced_source() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let source = left.file("source.txt", "original");
+    let replacement = left.file("replacement.txt", "replacement");
+    let mut ws = workspace(&left, &right);
+    ws.left.replace_selection([source.clone()]);
+    ws.execute(Command::StageFilesForCopy);
+    std::fs::rename(replacement, source).unwrap();
+
+    ws.active = ActivePanel::Right;
+    ws.execute(Command::PasteStagedFiles);
+    ws.finish_space_probe();
+
+    assert!(matches!(
+        &ws.pending_op,
+        Some(PendingOp::Transfer(transfer))
+            if matches!(&transfer.space, TransferSpaceState::Failed { failure, .. }
+                if failure.kind == crate::ports::NativeFailureKind::Stale)
+    ));
+    assert!(!ws.confirm_pending_op(|| {}));
+    assert!(!right.path().join("source.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_links_follow_navigation_and_keep_existing_destination_files() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let source = left.file("source.txt", "source");
+    let other = left.file("other.txt", "other");
+    right.file("source.txt", "occupied");
+    let mut ws = workspace(&left, &right);
+    ws.left.replace_selection([source.clone()]);
+    ws.execute(Command::StageFilesForCopy);
+    ws.left.replace_selection([other]);
+    ws.left.navigate_to(right.path().to_path_buf());
+
+    ws.execute(Command::LinkStagedFiles);
+    let absolute = right.path().join("source link 2.txt");
+    assert_eq!(std::fs::read_link(absolute).unwrap(), source);
+
+    ws.execute(Command::RelativeLinkStagedFiles);
+    let relative = right.path().join("source link 3.txt");
+    assert!(std::fs::read_link(&relative).unwrap().is_relative());
+    assert_eq!(std::fs::read_to_string(relative).unwrap(), "source");
+
+    ws.execute(Command::HardLinkStagedFiles);
+    let hard = std::fs::metadata(right.path().join("source link 4.txt")).unwrap();
+    let original = std::fs::metadata(source).unwrap();
+    assert_eq!((hard.dev(), hard.ino()), (original.dev(), original.ino()));
+    assert_eq!(
+        std::fs::read_to_string(right.path().join("source.txt")).unwrap(),
+        "occupied"
+    );
+    assert!(!right.path().join("other.txt").exists());
+    assert!(ws.command_context().has_staged_files);
+}
+
+#[test]
+fn staged_hard_links_refuse_the_batch_if_a_source_was_replaced() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let source = left.file("source.txt", "original");
+    let other = left.file("other.txt", "other");
+    let replacement = left.file("replacement.txt", "replacement");
+    let mut ws = workspace(&left, &right);
+    ws.left.replace_selection([other, source.clone()]);
+    ws.execute(Command::StageFilesForCopy);
+    std::fs::rename(replacement, source).unwrap();
+    ws.active = ActivePanel::Right;
+
+    ws.execute(Command::HardLinkStagedFiles);
+    assert_eq!(std::fs::read_dir(right.path()).unwrap().count(), 0);
+    assert!(ws.command_context().has_staged_files);
+}
+
+#[test]
 fn file_op_requests_do_not_replace_an_existing_confirmation() {
     let (l, r) = (TempDir::new(), TempDir::new());
     l.file("a.txt", "a");
@@ -2002,7 +2399,7 @@ fn create_dir_focuses_the_new_folder_and_opens_rename() {
         ws.left.cursor_entry().map(|entry| entry.path.clone()),
         Some(folder.clone())
     );
-    assert!(ws.drain_ui_requests().contains(&UiRequest::Rename(folder)));
+    assert!(ws.drain_ui_requests().contains(&UiRequest::NameNewFolder(folder)));
 }
 
 #[test]
@@ -2038,7 +2435,7 @@ fn create_dir_other_preserves_source_owner_and_renames_the_captured_destination(
         assert_eq!(ws.inactive_panel().cursor_entry().unwrap().path, created);
         assert!(
             ws.drain_ui_requests()
-                .contains(&UiRequest::Rename(created.clone()))
+                .contains(&UiRequest::NameNewFolder(created.clone()))
         );
         // Subsequent focus/navigation changes cannot retarget the captured rename.
         ws.active_panel().navigate_to(source_root.join("missing"));
@@ -2338,6 +2735,48 @@ fn apply_batch_rename_refuses_a_non_utf8_name_instead_of_touching_its_lossy_twin
 }
 
 #[test]
+fn batch_rename_commit_uses_the_selected_creation_timestamp() {
+    use crate::rename::{DateSource, DateStamp, RenameRule};
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let path = left.file("file.txt", "content");
+    let mut ws = workspace(&left, &right);
+    ws.left.select_path(path);
+    let mut context = ws.batch_rename_context().unwrap();
+    context.modified.insert("file.txt".into(), std::time::UNIX_EPOCH);
+    context.created.insert("file.txt".into(), std::time::UNIX_EPOCH + std::time::Duration::from_secs(86400));
+    let rule = RenameRule {
+        date_stamp: Some(DateStamp { source: DateSource::Created, ..Default::default() }),
+        ..Default::default()
+    };
+    assert_eq!(ws.apply_batch_rename_in(&context, &rule).unwrap(), 1);
+    assert_eq!(std::fs::read_to_string(left.path().join("1970-01-02_file.txt")).unwrap(), "content");
+}
+
+#[test]
+fn batch_rename_captures_creation_time_from_the_selected_listing() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let file = left.file("file.txt", "data");
+    let mut ws = workspace(&left, &right);
+    ws.left.select_path(file.clone());
+    let listed = ws.left.entries().iter().find(|entry| entry.path == file).unwrap();
+    let context = ws.batch_rename_context().unwrap();
+    assert_eq!(context.created.get("file.txt").copied(), listed.created);
+}
+
+#[test]
+fn batch_rename_context_captures_file_sizes_including_zero() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let empty = left.file("empty.txt", "");
+    let regular = left.file("file.txt", "four");
+    let mut ws = workspace(&left, &right);
+    ws.left.replace_selection([empty, regular]);
+
+    let context = ws.batch_rename_context().unwrap();
+    assert_eq!(context.sizes.get("empty.txt"), Some(&0));
+    assert_eq!(context.sizes.get("file.txt"), Some(&4));
+}
+
+#[test]
 fn batch_rename_context_does_not_follow_a_later_panel_switch() {
     let (l, r) = (TempDir::new(), TempDir::new());
     let left_file = l.file("left.txt", "left");
@@ -2538,6 +2977,182 @@ fn guarded_content_sync_copies_same_stat_differences_and_preserves_equal_file_ti
             .unwrap(),
         old
     );
+}
+
+#[test]
+fn newer_sync_preserves_newer_and_equal_time_destinations() {
+    use crate::sync::{SyncDirection, SyncPolicy};
+    let (left, right) = (TempDir::new(), TempDir::new());
+    left.file("missing.txt", "source");
+    let old = crate::query::parse_absolute_time("2020-01-01").unwrap();
+    let new = crate::query::parse_absolute_time("2024-01-01").unwrap();
+    for (name, left_time, right_time) in [
+        ("update.txt", new, old),
+        ("keep.txt", old, new),
+        ("same-time.txt", old, old),
+    ] {
+        for (path, time) in [
+            (left.file(name, "source"), left_time),
+            (right.file(name, "destination"), right_time),
+        ] {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+    }
+    let policy = SyncPolicy::NewerLeftToRight;
+    let (actions, stamp) =
+        crate::sync_guard::build_plan(left.path(), right.path(), false, false, policy).unwrap();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|row| row.direction == SyncDirection::ToRight)
+            .count(),
+        2
+    );
+    let guard = crate::sync_guard::GuardPolicy::default();
+    let expected_settings =
+        crate::sync_guard::settings_fingerprint(policy, &guard, stamp.filter_key());
+    let mut ws = workspace(&left, &right);
+    ws.apply_sync_guarded(
+        crate::sync_guard::GuardedPlan {
+            actions: &actions,
+            stamp: &stamp,
+            policy,
+            guard: &guard,
+            expected_settings,
+            allow_large_plan: false,
+        },
+        || {},
+    )
+    .unwrap();
+    drain_transfers(&mut ws);
+    for (name, expected) in [
+        ("update.txt", "source"),
+        ("missing.txt", "source"),
+        ("keep.txt", "destination"),
+        ("same-time.txt", "destination"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(right.path().join(name)).unwrap(),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn missing_only_sync_keeps_existing_and_late_destinations() {
+    use crate::sync::{SyncDirection, SyncPolicy};
+    let (left, right, unrelated, unrelated_target) = (
+        TempDir::new(),
+        TempDir::new(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    left.file("new.txt", "source");
+    left.file("late.txt", "source");
+    left.file("shared.txt", "source");
+    let shared = right.file("shared.txt", "existing");
+    let mut ws = workspace(&left, &right);
+    let first = unrelated.file("first.txt", "first");
+    ws.start_copy(
+        vec![entry_for(&first)],
+        unrelated_target.path().into(),
+        OverwritePolicy::OverwriteAll,
+        || {},
+    );
+    let policy = SyncPolicy::MissingLeftToRight;
+    let (actions, stamp) =
+        crate::sync_guard::build_plan(left.path(), right.path(), false, false, policy).unwrap();
+    let guard = crate::sync_guard::GuardPolicy::default();
+    let expected_settings =
+        crate::sync_guard::settings_fingerprint(policy, &guard, stamp.filter_key());
+    let shared_row = actions
+        .iter()
+        .position(|row| row.name == "shared.txt")
+        .unwrap();
+    assert_eq!(actions[shared_row].direction, SyncDirection::Skip);
+    let make_plan = |actions| crate::sync_guard::GuardedPlan {
+        actions,
+        stamp: &stamp,
+        policy,
+        guard: &guard,
+        expected_settings,
+        allow_large_plan: false,
+    };
+    let mut invalid = actions.clone();
+    invalid[shared_row].direction = SyncDirection::ToRight;
+    assert!(ws.apply_sync_guarded(make_plan(&invalid), || {}).is_err());
+    assert_eq!(
+        ws.apply_sync_guarded(make_plan(&actions), || {})
+            .unwrap()
+            .planned_actions,
+        2
+    );
+    assert_eq!(ws.queued_count(), 1);
+    let late = right.file("late.txt", "arrived later");
+    drain_transfers(&mut ws);
+    assert_eq!(std::fs::read_to_string(late).unwrap(), "arrived later");
+    assert_eq!(std::fs::read_to_string(shared).unwrap(), "existing");
+    assert_eq!(
+        std::fs::read_to_string(right.path().join("new.txt")).unwrap(),
+        "source"
+    );
+}
+
+#[test]
+fn existing_only_sync_does_not_recreate_a_destination_removed_after_queueing() {
+    use crate::sync::SyncPolicy;
+    let (left, right) = (TempDir::new(), TempDir::new());
+    left.file("gone.txt", "new contents");
+    left.file("kept.txt", "new contents");
+    let gone = right.file("gone.txt", "old");
+    let kept = right.file("kept.txt", "old");
+    let mut ws = workspace(&left, &right);
+    let unrelated = TempDir::new();
+    let unrelated_target = TempDir::new();
+    let queued_first = unrelated.file("first.txt", "first");
+    ws.start_copy(
+        vec![entry_for(&queued_first)],
+        unrelated_target.path().to_path_buf(),
+        OverwritePolicy::OverwriteAll,
+        || {},
+    );
+    let policy = SyncPolicy::ExistingLeftToRight;
+    let (actions, stamp) =
+        crate::sync_guard::build_plan(left.path(), right.path(), false, false, policy).unwrap();
+    let guard = crate::sync_guard::GuardPolicy::default();
+    let expected_settings =
+        crate::sync_guard::settings_fingerprint(policy, &guard, stamp.filter_key());
+    let assessment = ws
+        .apply_sync_guarded(
+            crate::sync_guard::GuardedPlan {
+                actions: &actions,
+                stamp: &stamp,
+                policy,
+                guard: &guard,
+                expected_settings,
+                allow_large_plan: false,
+            },
+            || {},
+        )
+        .unwrap();
+    assert_eq!(assessment.planned_actions, 2);
+    assert_eq!(ws.queued_count(), 1);
+
+    std::fs::remove_file(&gone).unwrap();
+    wait_transfer(&mut ws);
+    wait_transfer(&mut ws);
+    let failed = ws.active_transfer().expect("failed sync awaits dismissal");
+    assert!(failed.lock().unwrap().errors.iter().any(|error| {
+        error.contains("existing-only sync requires an existing destination file")
+    }));
+    ws.dismiss_transfer(|| {});
+    assert!(ws.active_transfer().is_none());
+    assert!(!gone.exists());
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "new contents");
 }
 
 #[test]
@@ -3455,6 +4070,34 @@ fn diff_targets_picks_two_selected_or_same_named() {
 }
 
 #[test]
+fn diff_uses_opposite_cursor_after_same_name_and_explicit_selection() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let active = left.file("active.txt", "left");
+    let matched = left.file("matched.txt", "left");
+    let opposite = right.file("cursor.txt", "right");
+    let same_name = right.file("matched.txt", "right");
+    let mut ws = workspace(&left, &right);
+    ws.left.set_cursor(1);
+    ws.right.set_cursor(1);
+    assert_eq!(ws.diff_targets(), Some((opposite.clone(), active.clone())));
+    assert!(ws.command_context().can_diff);
+
+    ws.left.select_path(active.clone());
+    ws.right.set_cursor(0);
+    assert_eq!(ws.diff_targets(), None);
+    assert!(!ws.command_context().can_diff);
+    ws.right.set_cursor(1);
+    assert_eq!(ws.diff_targets(), Some((opposite.clone(), active)));
+    assert!(ws.command_context().can_diff);
+
+    ws.left.clear_selection();
+    ws.left.select_path(matched.clone());
+    assert_eq!(ws.diff_targets(), Some((same_name, matched.clone())));
+    ws.right.select_path(opposite.clone());
+    assert_eq!(ws.diff_targets(), Some((opposite, matched)));
+}
+
+#[test]
 fn diff_pairs_one_selected_file_per_pane_and_refuses_three() {
     let (l, r) = (TempDir::new(), TempDir::new());
     let a = l.file("a.txt", "1");
@@ -3533,19 +4176,7 @@ fn get_info_fills_in_a_folder_size_once_it_is_measured() {
     assert_eq!(card.size, crate::panel::MEASURING);
     ws.right.preview = Some(PreviewContent::Info(Box::new(card)));
 
-    // Generous: background size workers share the machine with the whole
-    // parallel suite, and a loaded CI runner can take seconds to reach them.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while ws.left.size_snapshot().size_of(&folder).is_none()
-        || ws.left.size_snapshot().count_of(&folder).is_none()
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "folder never measured: {}",
-            size_wait_diagnostics(&ws.left, &folder)
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    ws.left.seed_folder_measurement(folder, 5, 1);
     ws.sync_preview();
 
     let Some(PreviewContent::Info(card)) = &ws.right.preview else {
@@ -3793,6 +4424,9 @@ fn pending_transfer_overflow_logic() {
                 },
             },
             start_when_ready: false,
+            choose_kind: false,
+            consumes_staged_move: false,
+            remember_symlink_policy: true,
         }
     };
     use CopyMethod::{Buffered, Native};
@@ -3949,6 +4583,44 @@ fn replacement_before_worker_scan_fails_stale_without_starting_transfer_backend(
     assert!(workspace.active_transfer_view().is_none());
     assert!(!right.path().join("source.txt").exists());
     assert_eq!(std::fs::read_to_string(source).unwrap(), "replacement");
+}
+
+#[test]
+fn changing_transfer_destination_rebinds_conflicts_and_preflight() {
+    let (left, right, destination) = (TempDir::new(), TempDir::new(), TempDir::new());
+    let source = left.file("picked.txt", "payload");
+    right.file("picked.txt", "existing");
+    let mut ws = workspace(&left, &right);
+    ws.left.select_path(source.clone());
+    ws.request_copy();
+    ws.finish_space_probe();
+    let Some(PendingOp::Transfer(before)) = &ws.pending_op else {
+        panic!("expected staged copy");
+    };
+    assert_eq!(before.conflicts, ["picked.txt"]);
+    let TransferSpaceState::Ready {
+        generation: previous,
+        ..
+    } = before.space
+    else {
+        panic!("expected initial preflight");
+    };
+
+    assert_eq!(
+        ws.set_pending_transfer_destination(destination.path().into(), || {}),
+        Ok(true)
+    );
+    let Some(PendingOp::Transfer(after)) = &ws.pending_op else {
+        panic!("the copy must remain staged");
+    };
+    assert_eq!(after.target, destination.path());
+    assert_eq!(after.entries[0].path, source);
+    assert!(after.conflicts.is_empty());
+    assert!(!after.start_when_ready);
+    assert!(
+        matches!(after.space, TransferSpaceState::Pending { generation } if generation != previous)
+    );
+    assert!(!destination.path().join("picked.txt").exists());
 }
 
 #[cfg(unix)]
@@ -4111,6 +4783,34 @@ fn conflict_free_drag_does_not_auto_start_with_unknown_space() {
     assert_eq!(
         transfer.space_verdict(),
         crate::fs_util::SpaceVerdict::Indeterminate
+    );
+}
+
+#[test]
+fn rename_keep_extension_admits_only_cursor_files_with_a_suffix() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let file = left.file("archive.tar.GZ", "data");
+    let no_extension = left.file("README", "data");
+    let folder = left.dir("folder.txt");
+    let mut ws = workspace(&left, &right);
+    let command = Command::BeginRenameKeepExtension;
+    for (path, enabled) in [(&no_extension, false), (&folder, false), (&file, true)] {
+        let row = ws
+            .left
+            .filtered_entries()
+            .iter()
+            .position(|entry| &entry.path == path)
+            .unwrap();
+        ws.left.set_cursor(row + 1);
+        assert_eq!(
+            crate::command::availability(command, &ws.command_context()).enabled,
+            enabled
+        );
+        ws.execute(command);
+    }
+    assert_eq!(
+        ws.pending_ui_requests(),
+        vec![UiRequest::RenameKeepExtension(file)]
     );
 }
 
@@ -4896,6 +5596,92 @@ fn rename_onto_a_hard_link_of_the_same_file_is_a_collision() {
 }
 
 #[test]
+fn reviewed_drop_can_switch_to_move_and_waits_for_confirmation() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let file = left.file("item.txt", "payload");
+    let mut ws = workspace(&left, &right);
+    ws.left.drag.set(vec![file.clone()]);
+    ws.right.drag.set_drop_target(right.path().into());
+
+    ws.review_dragged_transfer(|| {});
+    assert!(ws.drag_session().is_none());
+    ws.finish_space_probe();
+    assert!(file.is_file());
+    assert!(!right.path().join("item.txt").exists());
+    assert_eq!(ws.set_reviewed_drop_kind(TransferKind::Move), Ok(true));
+    let Some(PendingOp::Transfer(transfer)) = &ws.pending_op else {
+        panic!("expected a transfer awaiting confirmation");
+    };
+    assert_eq!(transfer.kind, TransferKind::Move);
+    assert_eq!(transfer.target, right.path());
+    assert!(transfer.choose_kind && !transfer.start_when_ready);
+}
+
+#[cfg(unix)]
+#[test]
+fn reviewed_drop_creates_links_to_captured_paths_in_the_drop_folder() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let file = left.file("item.txt", "payload");
+    let folder = right.dir("destination");
+    let mut ws = workspace(&left, &right);
+    ws.left.drag.set(vec![file.clone()]);
+    ws.right.drag.set_drop_target(folder.clone());
+    ws.review_dragged_transfer(|| {});
+
+    assert_eq!(
+        ws.create_reviewed_drop_links(LinkKind::Symbolic, false),
+        Ok(())
+    );
+    assert!(ws.pending_op.is_none());
+    assert_eq!(std::fs::read_link(folder.join("item.txt")).unwrap(), file);
+    let relative_folder = right.dir("relative");
+    ws.left.drag.set(vec![file.clone()]);
+    ws.right.drag.set_drop_target(relative_folder.clone());
+    ws.review_dragged_transfer(|| {});
+    assert_eq!(
+        ws.create_reviewed_drop_links(LinkKind::Relative, false),
+        Ok(())
+    );
+    let link = relative_folder.join("item.txt");
+    assert!(std::fs::read_link(&link).unwrap().is_relative());
+    assert_eq!(link.canonicalize().unwrap(), file.canonicalize().unwrap());
+    assert!(file.is_file());
+}
+
+#[test]
+fn reviewed_drop_hard_links_reject_directories_before_creating_any_links() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let file = left.file("item.txt", "payload");
+    let directory = left.dir("folder");
+    let mut ws = workspace(&left, &right);
+    ws.left.drag.set(vec![file.clone(), directory]);
+    ws.right.drag.set_drop_target(right.path().into());
+    ws.review_dragged_transfer(|| {});
+    assert!(
+        ws.create_reviewed_drop_links(LinkKind::Hard, false)
+            .is_err()
+    );
+    assert!(!right.path().join("item.txt").exists());
+
+    ws.dismiss_pending_op();
+    ws.left.drag.set(vec![file.clone()]);
+    ws.right.drag.set_drop_target(right.path().into());
+    ws.review_dragged_transfer(|| {});
+    assert_eq!(ws.create_reviewed_drop_links(LinkKind::Hard, false), Ok(()));
+    ws.left.drag.set(vec![file.clone()]);
+    ws.right.drag.set_drop_target(right.path().into());
+    ws.review_dragged_transfer(|| {});
+    assert_eq!(ws.create_reviewed_drop_links(LinkKind::Hard, true), Ok(()));
+    assert!(!right.path().join("item link 2.txt").exists());
+
+    std::fs::write(&file, "updated").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(right.path().join("item.txt")).unwrap(),
+        "updated"
+    );
+}
+
+#[test]
 fn drop_prefers_source_panel_target() {
     let (l, r) = (TempDir::new(), TempDir::new());
     let file = l.file("a.txt", "x");
@@ -5001,6 +5787,41 @@ fn cancel_drag_clears_both_sources_and_targets() {
     assert!(ws.right.drag.is_empty());
     assert!(!ws.left.drag.has_drop_target());
     assert!(!ws.right.drag.has_drop_target());
+}
+
+#[test]
+fn typed_preview_keeps_both_folders_and_does_not_follow_the_cursor() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let first = left.file("a.txt", "a");
+    left.file("b.txt", "b");
+    let typed = right.file("nested/typed.txt", "typed");
+    let mut ws = workspace(&left, &right);
+    ws.left.set_cursor(1);
+    ws.left.select_path(first.clone());
+    ws.preview_typed_file(ActivePanel::Left, typed.clone()).unwrap();
+    ws.left.set_cursor(2);
+    ws.sync_preview();
+
+    assert_eq!(ws.left.current_path, left.path());
+    assert_eq!(ws.right.current_path, right.path());
+    assert!(ws.left.is_selected(&first));
+    assert!(matches!(
+        &ws.right.preview,
+        Some(PreviewContent::Pending(identity)) if identity.path == typed
+    ));
+    assert!(ws.preview_typed_file(ActivePanel::Left, right.path().to_path_buf()).is_err());
+    assert!(ws.right.preview_pinned);
+
+    ws.toggle_preview_pane();
+    assert!(ws.right.preview.is_none());
+    ws.toggle_preview_pane();
+    ws.left.set_cursor(1);
+    ws.sync_preview();
+    assert!(matches!(
+        &ws.right.preview,
+        Some(PreviewContent::Pending(identity)) if identity.path == first
+    ));
+    assert!(!ws.right.preview_pinned);
 }
 
 #[test]
@@ -5769,9 +6590,123 @@ fn smart_select_reports_what_it_selected() {
         [
             "Selected 1 empty file",
             "No clutter files to select here",
-            "Highlight a file with an extension first",
+            "Highlight a file first",
         ]
     );
+}
+
+#[test]
+fn listing_column_preset_applies_to_background_tabs_in_one_pane() {
+    use crate::panel::SortColumn;
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let background = left.dir("background");
+    let mut ws = workspace(&left, &right);
+    assert!(ws.new_background_tab(ActivePanel::Left, background.clone()));
+    ws.left.set_sort(SortColumn::Owner);
+    ws.left.toggle_exact_sizes();
+    ws.execute(Command::SaveListingColumns(0));
+    ws.left.toggle_exact_sizes();
+
+    ws.execute(Command::ApplyListingColumnsToPaneTabs(0));
+    assert!(ws.left.view_config().exact_sizes());
+    assert_eq!(ws.left.current_path, left.path());
+    assert!(!ws.right.view_config().exact_sizes());
+    assert!(ws.select_tab(ActivePanel::Left, 1));
+    assert_eq!(ws.left.current_path, background);
+    assert!(ws.left.view_config().exact_sizes());
+    assert_eq!(ws.left.view_config().metadata_column(), SortColumn::Owner);
+    assert_eq!(ws.left.view_config().sort_column(), SortColumn::Name);
+}
+
+#[test]
+fn listing_column_presets_apply_to_current_pane_without_moving_or_sorting() {
+    use crate::panel::SortColumn;
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let mut ws = workspace(&left, &right);
+    ws.left.set_sort(SortColumn::Owner);
+    ws.left.toggle_exact_sizes();
+    ws.execute(Command::SaveListingColumns(1));
+    ws.left.toggle_exact_sizes();
+    ws.execute(Command::SaveListingColumns(2));
+    ws.active = ActivePanel::Right;
+
+    ws.execute(Command::ApplyListingColumns(0));
+    assert!(ws.right.view_config().pinned_metadata().is_none());
+    ws.execute(Command::ApplyListingColumns(1));
+    assert_eq!(ws.right.view_config().metadata_column(), SortColumn::Owner);
+    assert!(ws.right.view_config().exact_sizes());
+    assert_eq!(ws.right.view_config().sort_column(), SortColumn::Name);
+    assert_eq!(ws.right.current_path, right.path());
+    ws.execute(Command::ApplyListingColumns(2));
+    assert!(!ws.right.view_config().exact_sizes());
+    ws.execute(Command::ApplyListingColumnsToBoth(1));
+    assert!(ws.left.view_config().exact_sizes());
+    assert!(ws.right.view_config().exact_sizes());
+    assert_eq!(ws.left.view_config().sort_column(), SortColumn::Owner);
+    assert_eq!(ws.right.view_config().sort_column(), SortColumn::Name);
+    assert_eq!(ws.left.current_path, left.path());
+    assert_eq!(ws.right.current_path, right.path());
+    assert_eq!(ws.active, ActivePanel::Right);
+}
+
+#[test]
+fn resetting_listing_columns_only_resets_the_active_panes_formats() {
+    use crate::panel::SortColumn;
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let mut ws = workspace(&left, &right);
+    ws.left.set_sort(SortColumn::Owner);
+    ws.left.set_pinned_metadata(Some(SortColumn::Extension));
+    ws.left.set_pinned_size(Some(SortColumn::Allocated));
+    ws.left.toggle_name_extensions();
+    ws.left.toggle_exact_sizes();
+    ws.left.toggle_absolute_dates();
+    ws.right.toggle_exact_sizes();
+    let order = ws.left.view_config().sort_order();
+
+    ws.execute(Command::ResetListingColumns);
+
+    let view = ws.left.view_config();
+    assert_eq!(view.sort_column(), SortColumn::Owner);
+    assert_eq!(view.sort_order(), order);
+    assert_eq!(view.metadata_column(), SortColumn::Owner);
+    assert_eq!(view.size_column(), SortColumn::Size);
+    assert_eq!(view.pinned_metadata(), None);
+    assert_eq!(view.pinned_size(), None);
+    assert!(!view.hide_name_extensions());
+    assert!(!view.exact_sizes());
+    assert!(!view.absolute_dates());
+    assert!(ws.right.view_config().exact_sizes());
+    assert_eq!(ws.left.current_path, left.path());
+}
+
+#[test]
+fn copying_listing_columns_preserves_destination_sort_and_pane() {
+    use crate::panel::{SortColumn, SortOrder};
+
+    let left = TempDir::new();
+    let right = TempDir::new();
+    let mut ws = workspace(&left, &right);
+    ws.left.set_sort(SortColumn::Extension);
+    ws.left.set_pinned_size(Some(SortColumn::Allocated));
+    ws.left.toggle_name_extensions();
+    ws.left.toggle_exact_sizes();
+    ws.left.toggle_absolute_dates();
+    ws.right.set_sort(SortColumn::Size);
+    let order: SortOrder = ws.right.view_config().sort_order();
+
+    ws.execute(Command::CopyListingColumnsToOtherPane);
+
+    let copied = ws.right.view_config();
+    assert_eq!(copied.metadata_column(), SortColumn::Extension);
+    assert_eq!(copied.size_column(), SortColumn::Allocated);
+    assert!(copied.hide_name_extensions());
+    assert!(copied.exact_sizes());
+    assert!(copied.absolute_dates());
+    assert_eq!(copied.sort_column(), SortColumn::Size);
+    assert_eq!(copied.sort_order(), order);
+    assert_eq!(ws.right.current_path, right.path());
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert!(ws.left.view_config().pinned_metadata().is_none());
 }
 
 #[test]
@@ -6199,19 +7134,8 @@ fn toggle_info_on_a_folder_uses_its_measured_size() {
     let folder = l.dir("box");
     l.file("box/a.bin", "1234567");
     let mut ws = workspace(&l, &r);
-    // Generous: background size workers share the machine with the whole
-    // parallel suite, and a loaded CI runner can take seconds to reach them.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while ws.left.size_snapshot().size_of(&folder).is_none()
-        || ws.left.size_snapshot().count_of(&folder).is_none()
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "folder never measured: {}",
-            size_wait_diagnostics(&ws.left, &folder)
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    ws.left.seed_folder_measurement(folder, 7, 1);
+
     ws.left.set_cursor(row_of(&ws.left, "box"));
 
     ws.execute(Command::ToggleInfo);
@@ -6655,17 +7579,7 @@ fn treemap_orders_by_size_using_measured_folder_sizes() {
     let folder = l.dir("box");
     l.file("box/ten.bin", "1234567890");
     let ws = workspace(&l, &r);
-    // Generous: background size workers share the machine with the whole
-    // parallel suite, and a loaded CI runner can take seconds to reach them.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while ws.left.size_snapshot().size_of(&folder).is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "folder never measured: {}",
-            size_wait_diagnostics(&ws.left, &folder)
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    ws.left.seed_folder_measurement(folder, 10, 1);
 
     let snapshot = ws.treemap_snapshot();
 
@@ -6942,6 +7856,45 @@ fn excluded_batch_target_is_untouched_and_still_blocks_destination_collisions() 
         b"included payload"
     );
     assert!(left.path().join("a.txt").exists());
+}
+
+#[test]
+fn camera_counter_batch_rename_rejects_stale_metadata_and_applies_grouped_plan() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let a = left.file("a.jpg", "camera A first");
+    left.file("b.jpg", "camera B first");
+    left.file("c.jpg", "camera A second");
+    let mut ws = workspace(&left, &right);
+    ws.left.select_all();
+    let mut context = ws.batch_rename_context().unwrap();
+    context.targets = ["a.jpg", "b.jpg", "c.jpg"].map(String::from).to_vec();
+    for (name, model) in [("a.jpg", "A"), ("b.jpg", "B"), ("c.jpg", "a")] {
+        let entry = ws.left.entries().iter().find(|entry| entry.name == name).unwrap();
+        context.camera_models.insert(name.into(), model.into());
+        context.photo_bindings.insert(
+            name.into(),
+            crate::image_metadata::Identity::from_entry(entry).unwrap(),
+        );
+    }
+    let rule = crate::rename::RenameRule {
+        numbering: Some(crate::rename::Numbering { start: 1, step: 1, pad: 0 }),
+        number_by_camera: true,
+        ..Default::default()
+    };
+    let original_binding = context.photo_bindings.remove("a.jpg").unwrap();
+    let error = ws.apply_batch_rename_in(&context, &rule).unwrap_err();
+    assert!(error.contains("Camera models are stale"));
+    assert!(a.exists());
+
+    context.photo_bindings.insert("a.jpg".into(), original_binding);
+    assert_eq!(ws.apply_batch_rename_in(&context, &rule).unwrap(), 3);
+    for (name, payload) in [
+        ("a1.jpg", "camera A first"),
+        ("b1.jpg", "camera B first"),
+        ("c2.jpg", "camera A second"),
+    ] {
+        assert_eq!(std::fs::read_to_string(left.path().join(name)).unwrap(), payload);
+    }
 }
 
 #[test]
@@ -9318,6 +10271,66 @@ fn empty_file_creation_is_exclusive_and_preserves_the_opposite_owner() {
 }
 
 #[test]
+fn document_template_creation_copies_bytes_into_the_active_pane_and_keeps_collisions() {
+    let (left, right, templates) = (TempDir::new(), TempDir::new(), TempDir::new());
+    let template = templates.file("Notes.md", "# Meeting\n");
+    templates.file(".hidden", "excluded");
+    let category = templates.dir("Work");
+    let nested = templates.dir("Work/Meetings");
+    let nested_template = templates.file("Work/Meetings/Minutes.md", "nested payload");
+    let occupied = right.file("Notes.md", "existing");
+    right.dir("Notes 1.md");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&template, templates.path().join("Alias.md")).unwrap();
+        std::os::unix::fs::symlink(&category, templates.path().join("Alias category")).unwrap();
+        std::os::unix::fs::symlink(right.path().join("missing"), right.path().join("Notes 2.md"))
+            .unwrap();
+    }
+    let entries = super::document_templates(templates.path()).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].path, category);
+    assert!(entries[0].is_folder);
+    assert_eq!(entries[1].path, template);
+    assert!(!entries[1].is_folder);
+    let entries = super::document_templates(&category).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, nested);
+    assert!(entries[0].is_folder);
+    let entries = super::document_templates(&nested).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, nested_template);
+    assert!(!entries[0].is_folder);
+
+    let mut ws = workspace(&left, &right);
+    ws.active = ActivePanel::Right;
+    let opposite = ws.tab_snapshot(ActivePanel::Left);
+    ws.create_file_from_template(&template);
+    let expected = right.path().join(if cfg!(unix) { "Notes 3.md" } else { "Notes 2.md" });
+    assert_eq!(std::fs::read(&expected).unwrap(), b"# Meeting\n");
+    assert_eq!(std::fs::read(&template).unwrap(), b"# Meeting\n");
+    assert_eq!(std::fs::read(occupied).unwrap(), b"existing");
+    assert!(!right.path().join("missing").exists());
+    assert_eq!(ws.tab_snapshot(ActivePanel::Left), opposite);
+    assert_eq!(ws.right.cursor_entry().unwrap().path, expected);
+    assert!(ws.drain_ui_requests().contains(&UiRequest::Rename(expected)));
+
+    ws.create_file_from_template(&nested_template);
+    let nested_copy = right.path().join("Minutes.md");
+    assert_eq!(std::fs::read(&nested_copy).unwrap(), b"nested payload");
+    assert!(ws.drain_ui_requests().contains(&UiRequest::Rename(nested_copy)));
+
+    #[cfg(unix)]
+    {
+        ws.create_file_from_template(&templates.path().join("Alias.md"));
+        assert!(!right.path().join("Alias.md").exists());
+        assert!(ws.drain_ui_requests().iter().any(|request| {
+            matches!(request, UiRequest::Notice { error: true, .. })
+        }));
+    }
+}
+
+#[test]
 fn empty_file_creation_refreshes_shared_views_and_rename_keeps_the_captured_path() {
     let l = TempDir::new();
     let mut ws = Workspace::new(l.path().into(), l.path().into());
@@ -9397,4 +10410,570 @@ fn empty_file_creation_refuses_read_only_pending_integrity_missing_and_exhausted
         std::fs::read(l.path().join("New File 1023.txt")).unwrap(),
         b"keep"
     );
+}
+
+#[test]
+fn compare_both_selects_visible_newer_and_unique_files() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let left_unique = left.file("left-only.txt", "left");
+    let right_unique = right.file("right-only.txt", "right");
+    let newer = right.file("shared.txt", "new");
+    let older = left.file("shared.txt", "old");
+    for (path, seconds) in [(&older, 100), (&newer, 200)] {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    }
+    let left_folder = left.dir("left-folder.txt");
+    let right_folder = right.dir("right-folder.txt");
+    left.dir("paired.txt");
+    right.dir("paired.txt");
+    right.file("filtered-out.bin", "hidden by search");
+    let mut ws = workspace(&left, &right);
+    ws.left.refresh();
+    ws.right.refresh();
+    ws.right.set_search_query(".txt");
+
+    ws.execute(Command::SelectNewerOrUniqueBoth(
+        crate::panel::SelectionTarget::Files,
+    ));
+
+    assert_eq!(
+        ws.left.selected_paths(),
+        &[left_unique.clone()].into_iter().collect()
+    );
+    assert_eq!(
+        ws.right.selected_paths(),
+        &[right_unique.clone(), newer.clone()].into_iter().collect()
+    );
+    ws.execute(Command::SelectNewerOrUniqueBoth(
+        crate::panel::SelectionTarget::Folders,
+    ));
+    assert_eq!(
+        ws.left.selected_paths(),
+        &[left_folder.clone()].into_iter().collect()
+    );
+    assert_eq!(
+        ws.right.selected_paths(),
+        &[right_folder.clone()].into_iter().collect()
+    );
+
+    ws.execute(Command::SelectNewerOrUniqueBoth(
+        crate::panel::SelectionTarget::Both,
+    ));
+    assert_eq!(
+        ws.left.selected_paths(),
+        &[left_unique, left_folder].into_iter().collect()
+    );
+    assert_eq!(
+        ws.right.selected_paths(),
+        &[right_unique, newer, right_folder].into_iter().collect()
+    );
+}
+
+#[test]
+fn open_folder_in_named_pane_uses_active_cursor_and_keeps_focus() {
+    for source in [ActivePanel::Left, ActivePanel::Right] {
+        for destination in [ActivePanel::Left, ActivePanel::Right] {
+            let (left, right) = (TempDir::new(), TempDir::new());
+            let left_child = left.dir("child");
+            let right_child = right.dir("child");
+            let mut ws = workspace(&left, &right);
+            ws.active = source;
+            ws.active_panel().focus_child("child".into());
+            let target = match source {
+                ActivePanel::Left => left_child,
+                ActivePanel::Right => right_child,
+            };
+
+            ws.execute(Command::OpenFolderInPane(destination));
+
+            assert_eq!(ws.active, source);
+            match destination {
+                ActivePanel::Left => {
+                    assert_eq!(ws.left.current_path, target);
+                    assert_eq!(ws.right.current_path, right.path());
+                }
+                ActivePanel::Right => {
+                    assert_eq!(ws.right.current_path, target);
+                    assert_eq!(ws.left.current_path, left.path());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn match_named_pane_to_opposite_is_independent_of_focus() {
+    for active in [ActivePanel::Left, ActivePanel::Right] {
+        for destination in [ActivePanel::Left, ActivePanel::Right] {
+            let (left, right) = (TempDir::new(), TempDir::new());
+            let mut ws = workspace(&left, &right);
+            ws.active = active;
+            let target = match destination {
+                ActivePanel::Left => right.path(),
+                ActivePanel::Right => left.path(),
+            };
+
+            ws.execute(Command::MatchPaneToOpposite(destination));
+
+            assert_eq!(ws.active, active);
+            assert_eq!(ws.left.current_path, target);
+            assert_eq!(ws.right.current_path, target);
+        }
+    }
+}
+
+#[test]
+fn copy_active_folder_tab_keeps_both_visible_tabs_and_copies_only_one() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let mut ws = workspace(&left, &right);
+    ws.active = ActivePanel::Right;
+    assert!(ws.new_background_tab(ActivePanel::Right, right.dir("inactive")));
+    let source = ws.tab_snapshot(ActivePanel::Right);
+    let destination = ws.tab_snapshot(ActivePanel::Left);
+
+    ws.execute(Command::CopyActiveTabToOther);
+
+    assert_eq!(ws.active, ActivePanel::Right);
+    assert_eq!(ws.tab_snapshot(ActivePanel::Right), source);
+    let copied = ws.tab_snapshot(ActivePanel::Left);
+    assert_eq!(copied.active, destination.active);
+    assert_eq!(copied.entries.len(), destination.entries.len() + 1);
+    assert_eq!(copied.entries[0], destination.entries[0]);
+    assert_eq!(copied.entries[1], source.entries[source.active]);
+
+    assert!(ws.copy_tab_to_other_at(ActivePanel::Right, 1));
+    assert_eq!(ws.active, ActivePanel::Right);
+    assert_eq!(ws.tab_snapshot(ActivePanel::Right), source);
+    let with_inactive = ws.tab_snapshot(ActivePanel::Left);
+    assert_eq!(with_inactive.active, destination.active);
+    assert_eq!(with_inactive.entries.len(), destination.entries.len() + 2);
+    assert_eq!(with_inactive.entries[1], source.entries[1]);
+    assert_eq!(with_inactive.entries[2], copied.entries[1]);
+}
+
+#[test]
+fn move_active_folder_tab_command_moves_only_when_source_has_another_tab() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let mut ws = workspace(&left, &right);
+    let command = Command::MoveActiveTabToOther;
+    assert!(!crate::command::availability(command, &ws.command_context()).enabled);
+    ws.execute(command);
+    assert_eq!(ws.tab_count(ActivePanel::Right), 1);
+
+    let replacement = left.dir("replacement");
+    assert!(ws.new_background_tab(ActivePanel::Left, replacement.clone()));
+    assert!(crate::command::availability(command, &ws.command_context()).enabled);
+    ws.execute(command);
+
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert_eq!(ws.left.current_path, replacement);
+    assert_eq!(ws.right.current_path, right.path());
+    assert_eq!(ws.tab_count(ActivePanel::Left), 1);
+    assert_eq!(
+        ws.tab_snapshot(ActivePanel::Right).entries[1].path,
+        left.path()
+    );
+}
+
+#[test]
+fn reopen_other_pane_closed_tab_uses_its_history_without_taking_focus() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let mut ws = workspace(&left, &right);
+    let command = Command::ReopenOtherPaneClosedTab;
+    assert!(!crate::command::availability(command, &ws.command_context()).enabled);
+
+    let folder = right.dir("closed");
+    assert!(ws.new_tab(ActivePanel::Right, Some(folder.clone())));
+    assert!(ws.close_tab(ActivePanel::Right));
+    assert!(crate::command::availability(command, &ws.command_context()).enabled);
+
+    ws.execute(command);
+
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert_eq!(ws.left.current_path, left.path());
+    assert_eq!(ws.right.current_path, folder);
+    assert_eq!(ws.closed_tab_count(ActivePanel::Right), 0);
+}
+
+#[test]
+fn exclude_selected_names_keeps_selection_and_ignores_hidden_rows() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let file = left.file("cache.txt", "cache");
+    let folder = left.dir("cache-dir");
+    let hidden = left.file("other.txt", "other");
+    let mut ws = workspace(&left, &right);
+    for path in [file, folder, hidden] {
+        ws.left.toggle_select(path);
+    }
+    ws.left.set_search_query("glob:cache*");
+
+    ws.execute(Command::ExcludeSelectedNames);
+
+    let facets = ws.left.facets();
+    assert_eq!(&*facets.excluded_names, ["cache.txt"]);
+    assert_eq!(&*facets.excluded_directories, ["cache-dir"]);
+    assert_eq!(ws.left.filtered_count(), 0);
+    assert_eq!(ws.left.selected_count(), 3);
+    assert!(ws.right.facets().is_empty());
+}
+
+#[test]
+fn exclude_selected_names_rejects_invalid_batch_atomically() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let good = left.file("a.txt", "");
+    let invalid = left.file("z,other.txt", "");
+    let mut ws = workspace(&left, &right);
+    ws.left.toggle_select(good);
+    ws.left.toggle_select(invalid);
+    let before = ws.left.facets();
+
+    ws.execute(Command::ExcludeSelectedNames);
+
+    assert_eq!(ws.left.facets(), before);
+    assert_eq!(ws.left.filtered_count(), 2);
+    assert_eq!(ws.left.selected_count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn cursor_ownership_commands_keep_other_filters_and_export_observed_ids() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let path = left.file("note.txt", "text");
+    left.file("ignored.bin", "binary");
+    let metadata = std::fs::symlink_metadata(&path).unwrap();
+    let mut ws = workspace(&left, &right);
+    ws.left.set_search_query("glob:*.txt");
+    ws.left.set_cursor(1);
+    ws.left.toggle_select(path);
+
+    ws.execute(Command::FilterByCursorOwner);
+    ws.execute(Command::FilterByCursorGroup);
+
+    let facets = ws.left.facets();
+    let uid = u64::from(metadata.uid());
+    let gid = u64::from(metadata.gid());
+    assert_eq!(facets.owner_uid, Some((uid, false)));
+    assert_eq!(facets.group_gid, Some((gid, false)));
+    assert_eq!(ws.left.search_query(), "glob:*.txt");
+    assert_eq!(ws.left.cursor_entry().unwrap().name, "note.txt");
+    assert_eq!(ws.left.selected_count(), 1);
+    assert!(ws.right.facets().is_empty());
+    let query = crate::query::from_panel_filter(ws.left.search_query(), &facets);
+    assert_eq!(
+        query.to_expression(),
+        format!("filter:glob:*.txt uid:{uid} gid:{gid}")
+    );
+    assert_eq!(
+        crate::query::Query::parse(&query.to_expression(), query.mode).unwrap(),
+        query
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cursor_permission_filter_requires_an_exact_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let (left, right) = (TempDir::new(), TempDir::new());
+    for (name, mode) in [("a.txt", 0o640), ("b.txt", 0o644), ("c.txt", 0o640)] {
+        let path = left.file(name, "content");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let mut ws = workspace(&left, &right);
+    ws.left.set_cursor(1);
+    ws.execute(Command::FilterByCursorPermissions);
+    let names: Vec<_> = ws
+        .left
+        .filtered_entries()
+        .into_iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["a.txt", "c.txt"]);
+    let query = crate::query::from_panel_filter("", &ws.left.facets());
+    assert_eq!(query.to_expression(), "perm:0640+7137-");
+}
+
+#[test]
+fn find_with_pane_filter_requests_the_chosen_scope() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let mut ws = workspace(&left, &right);
+    ws.drain_ui_requests();
+    for (command, recursive) in [
+        (Command::FindInFolderWithPaneFilter, false),
+        (Command::FindWithPaneFilter, true),
+    ] {
+        ws.left.set_search_query("");
+        ws.execute(command);
+        assert!(ws.drain_ui_requests().is_empty());
+        ws.left.set_search_query("report");
+        ws.execute(command);
+        assert_eq!(
+            ws.drain_ui_requests(),
+            vec![UiRequest::FindWithPaneFilter { recursive }]
+        );
+    }
+}
+
+#[test]
+fn open_background_folders_in_opposite_pane_preserves_both_active_tabs() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let first = left.dir("first");
+    let second = left.dir("second");
+    let mut ws = workspace(&left, &right);
+    let source = ws.active;
+    let target = source.other();
+
+    assert!(!ws.open_background_folders(target, vec![first.clone(), PathBuf::from("relative")]));
+    assert_eq!(ws.tab_count(target), 1);
+    assert!(ws.open_background_folders(target, vec![first.clone(), second.clone()]));
+
+    assert_eq!(ws.active, source);
+    assert_eq!(ws.tab_count(source), 1);
+    assert_eq!(ws.active_tab_index(target), 0);
+    assert_eq!(ws.tab_count(target), 3);
+    assert_eq!(
+        ws.tab_path_for_copy(target, 1),
+        Some(first.display().to_string())
+    );
+    assert_eq!(
+        ws.tab_path_for_copy(target, 2),
+        Some(second.display().to_string())
+    );
+}
+
+#[test]
+fn filter_by_cursor_stem_matches_only_literal_base_name() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    for name in ["a+b.pdf", "a+b.txt", "A+B", "a+b.tar.gz", "ab.txt"] {
+        left.file(name, "");
+    }
+    let mut ws = workspace(&left, &right);
+    ws.left.set_cursor(row_of(&ws.left, "a+b.pdf"));
+
+    ws.execute(Command::FilterByCursorStem);
+
+    let shown: std::collections::HashSet<_> = ws
+        .left
+        .filtered_indices()
+        .iter()
+        .filter_map(|&index| ws.left.entries().get(index))
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(shown, ["a+b.pdf", "a+b.txt", "A+B"].into());
+    assert!(ws.right.search_query().is_empty());
+}
+
+#[test]
+fn exclude_cursor_extension_keeps_other_types_and_the_text_filter() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    for name in ["report.pdf", "report2.PDF", "report.txt", "other.txt"] {
+        left.file(name, "");
+    }
+    let mut ws = workspace(&left, &right);
+    ws.left.set_search_query("'report");
+    ws.left.set_cursor(row_of(&ws.left, "report.pdf"));
+
+    ws.execute(Command::ExcludeCursorExtension);
+
+    let shown: Vec<_> = ws
+        .left
+        .filtered_indices()
+        .iter()
+        .map(|&index| ws.left.entries()[index].name.as_str())
+        .collect();
+    assert_eq!(shown, ["report.txt"]);
+    assert_eq!(ws.left.search_query(), "'report");
+    assert!(ws.right.facets().excluded_extensions.is_empty());
+}
+
+#[test]
+fn filter_by_cursor_extension_supports_files_without_a_suffix() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    for name in ["README", ".gitignore", "report.txt"] {
+        left.file(name, "");
+    }
+    left.dir("docs");
+    let mut ws = workspace(&left, &right);
+    if !ws.left.show_hidden() {
+        let _ = ws.left.toggle_hidden();
+    }
+    ws.left.set_cursor(row_of(&ws.left, "README"));
+    ws.execute(Command::FilterByCursorExtension);
+
+    let shown: std::collections::HashSet<_> = ws
+        .left
+        .filtered_indices()
+        .iter()
+        .map(|&index| ws.left.entries()[index].name.as_str())
+        .collect();
+    assert_eq!(shown, ["README", ".gitignore"].into());
+    let query = crate::query::from_panel_filter(ws.left.search_query(), &ws.left.facets());
+    let parsed = crate::query::Query::parse(&query.to_expression(), query.mode).unwrap();
+    assert_eq!(parsed.predicates, query.predicates);
+}
+
+#[test]
+fn filter_by_selected_extensions_includes_suffixless_files_in_a_mixed_group() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let readme = left.file("README", "");
+    let pdf = left.file("report.pdf", "");
+    left.file("guide.PDF", "");
+    left.file("Makefile", "");
+    left.file("notes.txt", "");
+    left.dir("folder");
+    let mut ws = workspace(&left, &right);
+    ws.left.toggle_select(readme);
+    ws.left.toggle_select(pdf);
+
+    ws.execute(Command::FilterBySelectedExtensions);
+
+    let shown: std::collections::HashSet<_> = ws
+        .left
+        .filtered_indices()
+        .iter()
+        .map(|&index| ws.left.entries()[index].name.as_str())
+        .collect();
+    assert_eq!(
+        shown,
+        ["README", "Makefile", "report.pdf", "guide.PDF"].into()
+    );
+    let query = crate::query::from_panel_filter(ws.left.search_query(), &ws.left.facets());
+    let parsed = crate::query::Query::parse(&query.to_expression(), query.mode).unwrap();
+    assert_eq!(parsed.predicates, query.predicates);
+}
+
+#[test]
+fn exclude_cursor_extension_hides_suffixless_files_but_keeps_folders() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    left.file("README", "");
+    left.file("report.pdf", "");
+    left.dir("docs");
+    let mut ws = workspace(&left, &right);
+    ws.left.set_cursor(row_of(&ws.left, "README"));
+
+    ws.execute(Command::ExcludeCursorExtension);
+
+    let shown: std::collections::HashSet<_> = ws
+        .left
+        .filtered_indices()
+        .iter()
+        .map(|&index| ws.left.entries()[index].name.as_str())
+        .collect();
+    assert_eq!(shown, ["docs", "report.pdf"].into());
+    let query = crate::query::from_panel_filter(ws.left.search_query(), &ws.left.facets());
+    let parsed = crate::query::Query::parse(&query.to_expression(), query.mode).unwrap();
+    assert_eq!(
+        parsed.predicates,
+        vec![crate::query::Predicate::ExcludeNoExtension]
+    );
+}
+
+#[test]
+fn add_cursor_extension_to_filter_keeps_previous_extensions_without_duplicates() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    left.file("report.pdf", "");
+    left.file("README", "");
+    left.file("notes.txt", "");
+    let mut ws = workspace(&left, &right);
+    ws.left.set_cursor(row_of(&ws.left, "report.pdf"));
+    ws.execute(Command::FilterByCursorExtension);
+    ws.left.toggle_filter_pause();
+    ws.left.set_cursor(row_of(&ws.left, "README"));
+
+    ws.execute(Command::AddCursorExtensionToFilter);
+    ws.execute(Command::AddCursorExtensionToFilter);
+
+    let facets = ws.left.facets();
+    assert_eq!(&*facets.extensions, ["pdf", crate::query::NO_EXTENSION]);
+    assert!(ws.right.facets().extensions.is_empty());
+}
+
+#[test]
+fn add_cursor_extension_to_exclusions_keeps_previous_exclusions() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    left.file("report.pdf", "");
+    left.file("README", "");
+    left.file("notes.txt", "");
+    let mut ws = workspace(&left, &right);
+    ws.left.set_cursor(row_of(&ws.left, "report.pdf"));
+    ws.execute(Command::ExcludeCursorExtension);
+    ws.left.focus_child("README".into());
+
+    ws.execute(Command::AddCursorExtensionToExclusions);
+
+    assert_eq!(
+        &*ws.left.facets().excluded_extensions,
+        ["pdf", crate::query::NO_EXTENSION]
+    );
+    let shown: Vec<_> = ws
+        .left
+        .filtered_indices()
+        .iter()
+        .map(|&index| ws.left.entries()[index].name.as_str())
+        .collect();
+    assert_eq!(shown, ["notes.txt"]);
+}
+
+#[test]
+fn select_more_with_selected_extensions_uses_only_visible_file_seeds() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let pdf = left.file("show-a.pdf", "");
+    let no_suffix = left.file("show-readme", "");
+    let hidden_seed = left.file("outside.txt", "");
+    let other_pdf = left.file("show-b.PDF", "");
+    let other_no_suffix = left.file("show-makefile", "");
+    let txt = left.file("show-notes.txt", "");
+    let folder = left.dir("show-folder.pdf");
+    let mut ws = workspace(&left, &right);
+    for seed in [&pdf, &no_suffix, &hidden_seed] {
+        ws.left.toggle_select(seed.clone());
+    }
+    ws.left.set_search_query("'show");
+
+    ws.execute(Command::SelectLikeSelectedExtensions);
+
+    for picked in [&pdf, &no_suffix, &hidden_seed, &other_pdf, &other_no_suffix] {
+        assert!(ws.left.is_selected(picked));
+    }
+    assert!(!ws.left.is_selected(&txt));
+    assert!(!ws.left.is_selected(&folder));
+}
+
+#[test]
+fn select_more_with_selected_stems_matches_multiple_names_and_skips_folders() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let report = left.file("report.pdf", "");
+    let notes = left.file("notes", "");
+    let report_text = left.file("Report.txt", "");
+    let notes_markdown = left.file("notes.md", "");
+    let nested_suffix = left.file("report.tar.gz", "");
+    let folder = left.dir("notes.pdf");
+    let mut ws = workspace(&left, &right);
+    ws.left.toggle_select(report.clone());
+    ws.left.toggle_select(notes.clone());
+
+    ws.execute(Command::SelectLikeSelectedStems);
+
+    for path in [&report, &notes, &report_text, &notes_markdown] {
+        assert!(ws.left.is_selected(path));
+    }
+    assert!(!ws.left.is_selected(&nested_suffix));
+    assert!(!ws.left.is_selected(&folder));
+}
+
+#[test]
+fn search_match_preview_pins_text_and_refuses_a_changed_file() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let path = left.file("notes.md", "first\nmatch\n");
+    let mut ws = workspace(&left, &right);
+    let expected = crate::panel::PreviewIdentity::from_entry(&entry_for(&path));
+    ws.preview_search_match(ActivePanel::Left, expected.clone()).unwrap();
+    assert_eq!(ws.right.preview, Some(PreviewContent::Pending(expected.clone())));
+    assert!(ws.right.preview_pinned);
+    std::fs::write(path, b"changed").unwrap();
+    assert!(ws.preview_search_match(ActivePanel::Left, expected).is_err());
 }

@@ -3,6 +3,169 @@ use crate::testutil::TempDir;
 use std::io::Write;
 
 #[test]
+fn zip_listing_reads_archive_comment_without_decoding_member_data() {
+    let temp = TempDir::new();
+    let path = temp.path().join("comment.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let comment = b"release notes\nraw byte: \xff";
+    zip.set_raw_comment(comment.as_slice().into()).unwrap();
+    zip.start_file(
+        "file",
+        zip::write::FullFileOptions::default().with_file_comment("File notes"),
+    )
+    .unwrap();
+    zip.write_all(b"payload").unwrap();
+    zip.finish().unwrap();
+    let listing = list_archive(path, &AtomicBool::new(false)).unwrap();
+    assert_eq!(listing.zip_comment.as_ref(), comment);
+    assert_eq!(listing.members.len(), 1);
+    assert_eq!(
+        listing.members[0].zip_info.as_ref().unwrap().comment,
+        "File notes"
+    );
+}
+
+#[test]
+fn zip_extraction_without_folders_handles_duplicate_names_and_skips_links() {
+    let temp = TempDir::new();
+    let archive = temp.path().join("nested.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    writer.add_directory("empty/", options).unwrap();
+    for (name, data) in [("first/report.txt", b"one"), ("second/report.txt", b"two")] {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(data).unwrap();
+    }
+    writer
+        .add_symlink("first/link", "report.txt", options)
+        .unwrap();
+    writer.finish().unwrap();
+
+    for rename_existing in [false, true] {
+        let progress = ExtractProgressState::default();
+        let dest = temp
+            .path()
+            .join(if rename_existing { "rename" } else { "skip" });
+        let report = extract_with_options(
+            &archive,
+            &dest,
+            &[0, 1, 2, 3],
+            &AtomicBool::new(false),
+            None,
+            ExtractOptions {
+                rename_existing,
+                flatten: true,
+            },
+            Some(&progress),
+        )
+        .unwrap();
+        assert_eq!(progress.zip.lock().unwrap().processed, 4);
+        assert!(progress.zip.lock().unwrap().current.is_none());
+        assert_eq!(
+            progress.zip_bytes_written.load(Ordering::Relaxed),
+            if rename_existing { 6 } else { 3 }
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.skipped_dirs, 1);
+        assert_eq!(report.skipped_links, 1);
+        assert_eq!(report.renamed, usize::from(rename_existing));
+        assert_eq!(report.skipped_existing, usize::from(!rename_existing));
+        assert_eq!(fs::read(dest.join("report.txt")).unwrap(), b"one");
+        assert!(!dest.join("first").exists());
+        assert!(!dest.join("second").exists());
+        assert!(!dest.join("empty").exists());
+        assert!(!dest.join("link").exists());
+        if rename_existing {
+            assert_eq!(fs::read(dest.join("report (1).txt")).unwrap(), b"two");
+        } else {
+            assert!(!dest.join("report (1).txt").exists());
+        }
+    }
+}
+
+#[test]
+fn zip_worker_renames_incoming_file_without_replacing_existing_entries() {
+    let temp = TempDir::new();
+    let archive = temp.path().join("bundle.zipx");
+    fs::write(
+        &archive,
+        include_bytes!(
+            "../../docs/qualification/zip-password-2026-11-03/fixtures/aes-empty-password.zipx"
+        ),
+    )
+    .unwrap();
+    let dest = temp.path().join("output");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("payload.txt"), b"existing").unwrap();
+    fs::create_dir(dest.join("payload (1).txt")).unwrap();
+    let run = start_extract(
+        archive,
+        ExtractTarget::Folder(dest.clone()),
+        vec![0],
+        Some(zeroize::Zeroizing::new(String::new())),
+        ExtractOptions {
+            rename_existing: true,
+            ..ExtractOptions::default()
+        },
+        Arc::new(|| {}),
+    );
+    let report = run
+        .receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        (report.extracted, report.renamed, report.skipped_existing),
+        (1, 1, 0)
+    );
+    assert_eq!(fs::read(dest.join("payload.txt")).unwrap(), b"existing");
+    assert!(dest.join("payload (1).txt").is_dir());
+    assert_eq!(
+        fs::read(dest.join("payload (2).txt")).unwrap(),
+        include_bytes!(
+            "../../docs/qualification/zip-password-2026-11-03/fixtures/aes-empty-password.txt"
+        ),
+    );
+}
+
+#[test]
+fn archive_worker_creates_new_folder_once_and_refuses_to_merge_into_it() {
+    let temp = TempDir::new();
+    let archive = temp.path().join("bundle.zipx");
+    fs::write(
+        &archive,
+        include_bytes!(
+            "../../docs/qualification/zip-password-2026-11-03/fixtures/aes-empty-password.zipx"
+        ),
+    )
+    .unwrap();
+    let dest = temp.path().join("bundle");
+    let extract = || {
+        let run = start_extract(
+            archive.clone(),
+            ExtractTarget::NewFolder(dest.clone()),
+            vec![0],
+            Some(zeroize::Zeroizing::new(String::new())),
+            ExtractOptions::default(),
+            Arc::new(|| {}),
+        );
+        run.receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+    };
+    assert_eq!(extract().unwrap().extracted, 1);
+    let payload = dest.join("payload.txt");
+    fs::remove_file(&payload).unwrap();
+    assert!(
+        extract()
+            .unwrap_err()
+            .contains("Could not create new extract folder")
+    );
+    assert!(!payload.exists());
+}
+
+#[test]
 fn aes_empty_password_is_preserved_by_worker() {
     let temp = TempDir::new();
     let path = temp.path().join("empty-password.zipx");
@@ -19,9 +182,10 @@ fn aes_empty_password_is_preserved_by_worker() {
     assert!(!dest.join("payload.txt").exists());
     let run = start_extract(
         path,
-        dest.clone(),
+        ExtractTarget::Folder(dest.clone()),
         vec![0],
         Some(zeroize::Zeroizing::new(String::new())),
+        ExtractOptions::default(),
         Arc::new(|| {}),
     );
     let report = run
@@ -490,9 +654,10 @@ fn password_worker_extracts_custom_codec_and_cleans_failed_payloads() {
     let dest = temp.path().join("worker");
     let run = start_extract(
         path.clone(),
-        dest.clone(),
+        ExtractTarget::Folder(dest.clone()),
         vec![0],
         Some(zeroize::Zeroizing::new("fixture-password".into())),
+        ExtractOptions::default(),
         Arc::new(|| {}),
     );
     let report = run
@@ -2340,7 +2505,7 @@ fn compressed_tar_limits_and_cancellation_keep_partial_inspection_explicit() {
             visit_tar(
                 &path,
                 kind_of(&path).unwrap(),
-                needs_content,
+                if needs_content { SearchContent::Text(Default::default()) } else { SearchContent::None },
                 1024,
                 &mut budget,
                 || false,
@@ -2486,7 +2651,7 @@ fn tar_stream_budget_includes_skipped_payloads_and_cancels_between_members() {
         visit_tar(
             &path,
             ArchiveKind::TarGz,
-            needs_content,
+            if needs_content { SearchContent::Text(Default::default()) } else { SearchContent::None },
             1024,
             &mut budget,
             || false,
@@ -3002,15 +3167,22 @@ fn chunked_copy_stops_when_cancelled_mid_member() {
     let cancelled = AtomicBool::new(false);
     let mut out = Vec::new();
 
-    let finished =
-        copy_until_cancelled(&mut CancelAfterFirst(&cancelled), &mut out, &cancelled).unwrap();
+    let written = AtomicU64::new(0);
+    let finished = copy_until_cancelled(
+        &mut CancelAfterFirst(&cancelled),
+        &mut out,
+        &cancelled,
+        Some(&written),
+    )
+    .unwrap();
 
     assert!(!finished);
     assert_eq!(out.len(), 256 * 1024, "copy kept reading after cancel");
+    assert_eq!(written.load(Ordering::Relaxed), out.len() as u64);
 
     let idle = AtomicBool::new(false);
     let mut out = Vec::new();
-    assert!(copy_until_cancelled(&mut &b"done"[..], &mut out, &idle).unwrap());
+    assert!(copy_until_cancelled(&mut &b"done"[..], &mut out, &idle, None).unwrap());
     assert_eq!(out, b"done");
 }
 
@@ -3265,6 +3437,38 @@ fn tar_extracts_glob_metacharacters_as_literal_member_names() {
         !dest.join("axb").exists(),
         "glob matched an unrequested member"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_worker_reports_extraction_stage_after_writing_members() {
+    let temp = TempDir::new();
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("payload.txt"), b"payload").unwrap();
+    let archive = temp.path().join("bundle.tgz");
+    write_tar_gz(&source, &archive, &["payload.txt"]);
+    let dest = temp.path().join("output");
+    let run = start_extract(
+        archive,
+        ExtractTarget::Folder(dest.clone()),
+        vec![0],
+        None,
+        ExtractOptions::default(),
+        Arc::new(|| {}),
+    );
+    let report = run
+        .receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.extracted, 1);
+    assert_eq!(
+        run.progress(),
+        ExtractProgress::Tar(TarExtractStage::Extracting)
+    );
+    assert_eq!(fs::read(dest.join("payload.txt")).unwrap(), b"payload");
 }
 
 #[cfg(unix)]

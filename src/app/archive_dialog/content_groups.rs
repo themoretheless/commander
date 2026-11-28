@@ -290,8 +290,8 @@ pub(super) fn content_group_rows(
         listing,
     )
 }
-fn content_groups_rows(
-    groups: &[crate::archive_check::ContentGroup],
+fn content_groups_rows<'a>(
+    groups: impl IntoIterator<Item = &'a crate::archive_check::ContentGroup>,
     listing: &crate::archive::ArchiveListing,
 ) -> Result<Vec<usize>, String> {
     let mut by_index = std::collections::HashMap::new();
@@ -761,7 +761,7 @@ pub(super) fn content_path_depth(path: &std::path::Path) -> usize {
 pub(super) fn select_redundant_content_groups(
     report: &crate::archive_check::Report,
     listing: &crate::archive::ArchiveListing,
-    group: Option<usize>,
+    ranks: Option<&[usize]>,
     keep: &ContentKeep,
     selected: &mut std::collections::BTreeSet<usize>,
 ) -> Result<(), String> {
@@ -777,16 +777,18 @@ pub(super) fn select_redundant_content_groups(
         .content_groups
         .as_deref()
         .ok_or("No completed content-group scan is available.")?;
-    let groups = if let Some(rank) = group {
-        std::slice::from_ref(
-            groups
-                .get(rank)
-                .ok_or("Content group is no longer available; run the scan again.")?,
-        )
-    } else {
-        groups
+    let groups: Vec<_> = match ranks {
+        Some(ranks) => ranks
+            .iter()
+            .map(|&rank| {
+                groups
+                    .get(rank)
+                    .ok_or("Content group is no longer available; run the scan again.")
+            })
+            .collect::<Result<_, _>>()?,
+        None => groups.iter().collect(),
     };
-    let rows = content_groups_rows(groups, listing)?;
+    let rows = content_groups_rows(groups.iter().copied(), listing)?;
     let mut seen = std::collections::HashSet::new();
     let mut keepers = Vec::new();
     let mut applicable_rows = Vec::new();

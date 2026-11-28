@@ -273,6 +273,9 @@ impl ExclusionGlob {
 pub(super) struct SavedMemberFilter {
     exclusion: ExclusionSettings,
     extensions_input: String,
+    comment_query: String,
+    encrypted: Option<bool>,
+    compression_method: Option<String>,
     modified_input: String,
     depth_input: String,
     pub(super) query: String,
@@ -307,7 +310,7 @@ impl SavedMemberFilter {
         } else {
             kinds
         };
-        format!(
+        let mut label = format!(
             "{} · {} · {}{}{}{} · {} · Size: {} · Depth: {} · Modified UTC: {} · Extensions: {} · Exclude glob ({}): {}",
             if self.query.is_empty() {
                 "(empty)".into()
@@ -376,7 +379,24 @@ impl SavedMemberFilter {
             } else {
                 self.exclusion.query.escape_debug().to_string()
             }
-        )
+        );
+        if !self.comment_query.trim().is_empty() {
+            label.push_str(&format!(
+                " · Comment: {}",
+                self.comment_query.escape_debug()
+            ));
+        }
+        if let Some(encrypted) = self.encrypted {
+            label.push_str(if encrypted {
+                " · Encrypted only"
+            } else {
+                " · Unencrypted only"
+            });
+        }
+        if let Some(method) = &self.compression_method {
+            label.push_str(&format!(" · Compression: {method}"));
+        }
+        label
     }
 }
 
@@ -385,6 +405,13 @@ impl SavedMemberFilter {
 pub struct MemberFilter {
     pub(super) exclusion: ExclusionGlob,
     pub(super) extensions_input: String,
+    pub(super) comment_query: String,
+    pub(super) applied_comment_query: String,
+    pub(super) encrypted: Option<bool>,
+    pub(super) applied_encrypted: Option<bool>,
+    pub(super) compression_method: Option<String>,
+    pub(super) applied_compression_method: Option<String>,
+    pub(super) compression_methods: Option<std::collections::BTreeMap<String, CompressionTotals>>,
     pub(super) applied_extensions_input: Option<String>,
     pub(super) extensions_pattern: Option<Result<crate::archive_filter::ExtensionFilter, String>>,
     pub(super) selection_mask: MaskSelection,
@@ -401,6 +428,7 @@ pub struct MemberFilter {
     pub(super) saved_filters: std::collections::VecDeque<SavedMemberFilter>,
     pub(super) past: std::collections::VecDeque<ArchiveLocation>,
     pub(super) future: std::collections::VecDeque<ArchiveLocation>,
+    pub(super) last_folder_view: Option<ArchiveLocation>,
     pub(super) options: crate::archive_filter::Options,
     pub(super) exclude_matches: bool,
     pub(super) applied_exclude_matches: Option<bool>,
@@ -410,6 +438,8 @@ pub struct MemberFilter {
     pub(super) pattern: Option<Result<crate::archive_filter::Pattern, String>>,
     pub(super) lower_paths: Option<Vec<String>>,
     pub(super) folder: Option<PathBuf>,
+    pub(super) recursive: bool,
+    pub(super) applied_recursive: bool,
     pub(super) applied_folder: Option<Option<PathBuf>>,
     pub(super) reset_scroll: bool,
     pub(super) needle: Option<String>,
@@ -427,8 +457,42 @@ pub struct MemberFilter {
     pub(super) folder_input: String,
     pub(super) folder_input_error: Option<String>,
     pub(super) folder_completions: Option<(String, Vec<PathBuf>, bool)>,
+    pub(super) folder_search: String,
+    pub(super) folder_search_selected: usize,
+    pub(super) folder_search_results: Option<(String, Vec<usize>)>,
+    pub(super) folder_sidebar: super::folder_sidebar::FolderSidebar,
     /// The cursor moved by key and its row should scroll into view.
     pub(super) scroll_to_focused: bool,
+}
+
+#[derive(Default)]
+pub(super) struct CompressionTotals {
+    pub(super) entries: usize,
+    pub(super) files: usize,
+    pub(super) packed: u128,
+    pub(super) unpacked: u128,
+}
+
+pub(super) fn compression_totals(
+    listing: &crate::archive::ArchiveListing,
+) -> std::collections::BTreeMap<String, CompressionTotals> {
+    let mut methods = std::collections::BTreeMap::<&str, CompressionTotals>::new();
+    for member in &listing.members {
+        let Some(info) = &member.zip_info else {
+            continue;
+        };
+        let totals = methods.entry(info.compression.as_str()).or_default();
+        totals.entries += 1;
+        if member.is_regular && !member.is_dir && !member.is_symlink {
+            totals.files += 1;
+            totals.packed += u128::from(member.compressed_size);
+            totals.unpacked += u128::from(member.size);
+        }
+    }
+    methods
+        .into_iter()
+        .map(|(method, totals)| (method.to_owned(), totals))
+        .collect()
 }
 
 impl MemberFilter {
@@ -436,6 +500,9 @@ impl MemberFilter {
         SavedMemberFilter {
             exclusion: self.exclusion.settings.clone(),
             extensions_input: self.extensions_input.clone(),
+            comment_query: self.comment_query.clone(),
+            encrypted: self.encrypted,
+            compression_method: self.compression_method.clone(),
             modified_input: self.modified_input.clone(),
             depth_input: self.depth_input.clone(),
             query: query.to_owned(),
@@ -455,6 +522,9 @@ impl MemberFilter {
             && self.depth_input.trim().is_empty()
             && self.modified_input.trim().is_empty()
             && self.extensions_input.trim().is_empty()
+            && self.comment_query.trim().is_empty()
+            && self.encrypted.is_none()
+            && self.compression_method.is_none()
             && self.exclusion.settings == ExclusionSettings::default())
             || crate::archive_filter::Pattern::compile(query, self.options).is_err()
             || crate::archive_filter::SizeFilter::compile(&self.size_input).is_err()
@@ -478,6 +548,8 @@ impl MemberFilter {
                         + entry.depth_input.len()
                         + entry.modified_input.len()
                         + entry.extensions_input.len()
+                        + entry.comment_query.len()
+                        + entry.compression_method.as_ref().map_or(0, String::len)
                         + entry.exclusion.query.len()
                 })
                 .sum::<usize>()
@@ -492,6 +564,9 @@ impl MemberFilter {
         *query = saved.query;
         self.exclusion.settings = saved.exclusion;
         self.extensions_input = saved.extensions_input;
+        self.comment_query = saved.comment_query;
+        self.encrypted = saved.encrypted;
+        self.compression_method = saved.compression_method;
         self.modified_input = saved.modified_input;
         self.depth_input = saved.depth_input;
         self.size_input = saved.size_input;
@@ -534,6 +609,9 @@ impl MemberFilter {
                 || !self.depth_input.trim().is_empty()
                 || !self.modified_input.trim().is_empty()
                 || !self.extensions_input.trim().is_empty()
+                || !self.comment_query.trim().is_empty()
+                || self.encrypted.is_some()
+                || self.compression_method.is_some()
                 || self.exclusion.settings != ExclusionSettings::default());
         let save = ui.add_enabled(enabled && valid, egui::Button::new("Save filter"))
             .on_hover_text("Save query, filename/path scope, size/depth/dates/extensions, Regex/case/exclusion and type filters for this loaded archive. Folder, narrowing, sort and selections are not saved.");
@@ -632,6 +710,9 @@ impl MemberFilter {
             || !self.depth_input.is_empty()
             || !self.modified_input.is_empty()
             || !self.extensions_input.is_empty()
+            || !self.comment_query.is_empty()
+            || self.encrypted.is_some()
+            || self.compression_method.is_some()
             || self.exclusion.settings != ExclusionSettings::default()
             || self.narrowed.is_some()
     }
@@ -640,6 +721,9 @@ impl MemberFilter {
         query.clear();
         self.exclusion.settings = ExclusionSettings::default();
         self.extensions_input.clear();
+        self.comment_query.clear();
+        self.encrypted = None;
+        self.compression_method = None;
         self.modified_input.clear();
         self.depth_input.clear();
         self.size_input.clear();
@@ -656,11 +740,11 @@ impl MemberFilter {
         selected: &std::collections::BTreeSet<usize>,
         real_count: usize,
     ) {
-        let rows: std::collections::BTreeSet<_> = selected
-            .iter()
-            .copied()
-            .filter(|&id| id < real_count)
-            .collect();
+        self.narrow_to_rows(selected.iter().copied(), real_count);
+    }
+
+    pub(super) fn narrow_to_rows(&mut self, rows: impl Iterator<Item = usize>, real_count: usize) {
+        let rows: std::collections::BTreeSet<_> = rows.filter(|&id| id < real_count).collect();
         if !rows.is_empty() {
             self.navigate(None);
         }
@@ -676,6 +760,7 @@ impl MemberFilter {
     fn location(&self) -> ArchiveLocation {
         ArchiveLocation {
             folder: self.folder.clone(),
+            recursive: self.recursive,
             focused: self.focused,
         }
     }
@@ -694,33 +779,87 @@ impl MemberFilter {
         }
     }
     pub(crate) fn navigate(&mut self, folder: Option<PathBuf>) {
-        if self.folder != folder {
-            self.past.push_back(self.location());
+        self.navigate_scope(folder, false);
+    }
+
+    pub(super) fn reveal_member(
+        &mut self,
+        listing: &crate::archive::ArchiveListing,
+        query: &str,
+        row: usize,
+    ) -> bool {
+        let Some(parent) = listing
+            .members
+            .get(row)
+            .and_then(|member| member.path.parent())
+        else {
+            return false;
+        };
+        self.navigate(Some(parent.to_owned()));
+        if !self.visible(listing, query).contains(&row) {
+            return false;
+        }
+        self.focused = Some(row);
+        self.scroll_to_focused = true;
+        true
+    }
+
+    pub(super) fn set_flat_view(&mut self, flat: bool) {
+        if flat == self.folder.is_none() {
+            return;
+        }
+        if flat {
+            self.navigate(None);
+        } else if let Some(point) = self.last_folder_view.take() {
+            self.navigate_scope(point.folder, point.recursive);
+            self.focused = point.focused;
+            self.scroll_to_focused = self.focused.is_some();
+        } else {
+            self.navigate(Some(PathBuf::new()));
+        }
+    }
+
+    pub(super) fn navigate_scope(&mut self, folder: Option<PathBuf>, recursive: bool) {
+        if self.folder != folder || self.recursive != recursive {
+            let previous = self.location();
+            if folder.is_none() && previous.folder.is_some() {
+                self.last_folder_view = Some(previous.clone());
+            }
+            self.past.push_back(previous);
             self.future.clear();
             self.trim_history();
             self.folder = folder;
+            self.recursive = recursive;
         }
         self.focused = None;
         self.range_anchor = None;
         self.reset_scroll = true;
     }
+    #[cfg(test)]
     pub(super) fn history_step(&mut self, back: bool) -> bool {
-        let point = if back {
-            self.past.pop_back()
+        self.history_jump(back, 1)
+    }
+
+    pub(super) fn history_jump(&mut self, back: bool, steps: usize) -> bool {
+        let mut point = self.location();
+        let (source, destination) = if back {
+            (&mut self.past, &mut self.future)
         } else {
-            self.future.pop_back()
+            (&mut self.future, &mut self.past)
         };
-        let Some(point) = point else {
+        if steps == 0 || steps > source.len() {
             return false;
-        };
-        let current = self.location();
-        if back {
-            self.future.push_back(current);
-        } else {
-            self.past.push_back(current);
+        }
+        for _ in 0..steps {
+            destination.push_back(point);
+            point = source.pop_back().expect("history length checked");
         }
         self.trim_history();
+        if point.folder.is_none() && self.folder.is_some() {
+            self.last_folder_view = Some(self.location());
+        }
         self.folder = point.folder;
+        self.recursive = point.recursive;
         self.focused = point.focused;
         self.range_anchor = None;
         self.reset_scroll = true;
@@ -795,11 +934,37 @@ impl MemberFilter {
                 .filter(|&id| id < listing.members.len())
                 .collect();
         }
-        let mut rows = selected
+        let rows = selected
             .iter()
             .copied()
             .filter(|&id| id < listing.members.len())
             .collect::<Vec<_>>();
+        self.sort_export_rows(listing, rows)
+    }
+
+    pub(super) fn all_export_rows(&self, listing: &crate::archive::ArchiveListing) -> Vec<usize> {
+        self.sort_export_rows(listing, (0..listing.members.len()).collect())
+    }
+
+    pub(super) fn branch_export_rows(
+        &self,
+        listing: &crate::archive::ArchiveListing,
+        folder: &std::path::Path,
+    ) -> Vec<usize> {
+        let rows = listing
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(row, member)| member.path.starts_with(folder).then_some(row))
+            .collect();
+        self.sort_export_rows(listing, rows)
+    }
+
+    fn sort_export_rows(
+        &self,
+        listing: &crate::archive::ArchiveListing,
+        mut rows: Vec<usize>,
+    ) -> Vec<usize> {
         let lower: std::borrow::Cow<'_, [String]> = self.lower_paths.as_ref().map_or_else(
             || {
                 std::borrow::Cow::Owned(
@@ -864,13 +1029,17 @@ impl MemberFilter {
             self.applied_extensions_input = Some(self.extensions_input.clone());
         }
         let extensions_pattern = self.extensions_pattern.as_ref().unwrap();
-        let changed = query_changed
+        let changed = self.applied_compression_method != self.compression_method
+            || self.applied_encrypted != self.encrypted
+            || self.applied_comment_query != self.comment_query
+            || query_changed
             || exclusion_changed
             || extensions_changed
             || modified_changed
             || depth_changed
             || size_changed
             || self.applied_folder.as_ref() != Some(&self.folder)
+            || self.applied_recursive != self.recursive
             || self.applied_kinds != Some(self.kinds)
             || self.applied_exclude_matches != Some(self.exclude_matches);
         let lower = self.lower_paths.get_or_insert_with(|| {
@@ -881,12 +1050,32 @@ impl MemberFilter {
                 .collect()
         });
         if changed {
+            let comment_query = self.comment_query.trim().to_lowercase();
             self.visible = lower
                 .iter()
                 .enumerate()
                 .filter(|(index, path)| {
                     self.kinds.matches(&listing.members[*index])
                         && self.exclusion.accepts(path)
+                        && self.compression_method.as_ref().is_none_or(|method| {
+                            listing.members[*index]
+                                .zip_info
+                                .as_ref()
+                                .is_some_and(|info| &info.compression == method)
+                        })
+                        && self.encrypted.is_none_or(|encrypted| {
+                            listing.members[*index]
+                                .zip_info
+                                .as_ref()
+                                .is_some_and(|info| info.encrypted == encrypted)
+                        })
+                        && (comment_query.is_empty()
+                            || listing.members[*index]
+                                .zip_info
+                                .as_ref()
+                                .is_some_and(|info| {
+                                    info.comment.to_lowercase().contains(&comment_query)
+                                }))
                         && extensions_pattern
                             .as_ref()
                             .is_ok_and(|extensions| extensions.matches(path))
@@ -908,8 +1097,12 @@ impl MemberFilter {
                                 != self.exclude_matches
                         })
                         && self.folder.as_ref().is_none_or(|folder| {
-                            !listing.members[*index].is_dir
-                                && listing.members[*index].path.parent() == Some(folder.as_path())
+                            let member = &listing.members[*index];
+                            if self.recursive {
+                                member.path.starts_with(folder) && member.path != *folder
+                            } else {
+                                !member.is_dir && member.path.parent() == Some(folder.as_path())
+                            }
                         })
                 })
                 .map(|(index, _)| index)
@@ -917,6 +1110,11 @@ impl MemberFilter {
             self.visible_set = self.visible.iter().copied().collect();
             self.needle = Some(needle.clone());
             self.applied_folder = Some(self.folder.clone());
+            self.applied_comment_query.clone_from(&self.comment_query);
+            self.applied_encrypted = self.encrypted;
+            self.applied_compression_method
+                .clone_from(&self.compression_method);
+            self.applied_recursive = self.recursive;
             self.applied_options = Some(self.options);
             self.applied_kinds = Some(self.kinds);
             self.applied_exclude_matches = Some(self.exclude_matches);
@@ -929,6 +1127,7 @@ impl MemberFilter {
             self.order.apply(listing, lower, &mut self.visible);
             if let (Some(folder), Ok(tree)) = (&self.folder, &listing.tree)
                 && self.narrowed.is_none()
+                && !self.recursive
             {
                 let mut keyed: Vec<_> = tree
                     .children(folder)

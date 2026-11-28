@@ -435,7 +435,13 @@ impl TextPreviewProvider for FsTextPreviewProvider {
                 return Err(PreviewError::Changed);
             }
         }
-        let text = if crate::rtf_preview::supported(&identity.path) {
+        let text = if let Some(options) = identity.search_read_options {
+            let decoded = options.encoding.decode(&bytes);
+            if decoded.len() > MAX_TEXT_PREVIEW_BYTES as usize {
+                return Err(PreviewError::TooLarge);
+            }
+            Ok(Arc::from(decoded.as_ref()))
+        } else if crate::rtf_preview::supported(&identity.path) {
             crate::rtf_preview::extract(&bytes, cancelled).map(Arc::from)
         } else if crate::fictionbook_preview::compressed(&identity.path) {
             let books = crate::fictionbook_preview::collection(bytes, cancelled)?;
@@ -816,7 +822,7 @@ impl<E: TextPreviewExecutor> TextPreviewPipeline<E> {
                 if !fingerprint.matches_request(&identity) {
                     return Err(PreviewError::Changed);
                 }
-                if fingerprint.has_stable_change_token()
+                if identity.search_read_options.is_none() && fingerprint.has_stable_change_token()
                     && let Some(content) =
                         crate::lock_util::recover(&store).get_document(&fingerprint)
                 {
@@ -892,7 +898,9 @@ impl<E: TextPreviewExecutor> TextPreviewPipeline<E> {
             self.delivered = false;
             self.phase = match completion.result {
                 Ok(success) => {
-                    if success.fingerprint.has_stable_change_token() {
+                    if self.active.as_ref().is_some_and(|active| active.identity.search_read_options.is_none())
+                        && success.fingerprint.has_stable_change_token()
+                    {
                         crate::lock_util::recover(&self.store)
                             .insert_document(success.fingerprint, success.content.clone());
                     }

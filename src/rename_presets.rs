@@ -429,6 +429,7 @@ mod tests {
                     RenameRule {
                         date_stamp: Some(crate::rename::DateStamp {
                             format: "%Y-%m-%d_".into(),
+                            source: crate::rename::DateSource::Modified,
                             position,
                         }),
                         ..Default::default()

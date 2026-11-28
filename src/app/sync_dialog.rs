@@ -108,17 +108,47 @@ fn edited_directions(
         .collect()
 }
 
+pub(super) fn compared_row<'a>(
+    state: &'a SyncState,
+    index: usize,
+    paths: &(PathBuf, PathBuf),
+) -> Option<&'a crate::sync::SyncAction> {
+    if !crate::sync_report::ready(state) {
+        return None;
+    }
+    let row = state.actions.get(index)?;
+    let (left, right) = row.paired_file_paths()?;
+    (left == paths.0 && right == paths.1).then_some(row)
+}
+
+pub(super) fn set_compared_direction(
+    state: &mut SyncState,
+    index: usize,
+    paths: &(PathBuf, PathBuf),
+    direction: SyncDirection,
+) -> bool {
+    if !compared_row(state, index, paths)
+        .is_some_and(|row| row.allows_under(direction, state.policy))
+    {
+        return false;
+    }
+    state.actions[index].direction = direction;
+    state.review.refresh(&state.actions);
+    true
+}
+
 /// Re-apply edited directions by name where the new row still allows them.
 /// Returns how many rows now differ from the new plan's default because of
 /// a kept edit.
 fn carry_edits(
     actions: &mut [crate::sync::SyncAction],
     edits: &std::collections::HashMap<String, SyncDirection>,
+    policy: SyncPolicy,
 ) -> usize {
     let mut kept = 0;
     for action in actions {
         if let Some(&dir) = edits.get(&action.name)
-            && action.allows(dir)
+            && action.allows_under(dir, policy)
         {
             if action.direction != dir {
                 kept += 1;
@@ -143,9 +173,13 @@ fn kept_edits_note(kept: usize) -> Option<String> {
 
 /// Bulk direction: every row that can go `dir` does, except identical files
 /// (copying those would only add work).
-fn set_all_directions(actions: &mut [crate::sync::SyncAction], dir: SyncDirection) {
+fn set_all_directions(
+    actions: &mut [crate::sync::SyncAction],
+    dir: SyncDirection,
+    policy: SyncPolicy,
+) {
     for action in actions {
-        if !action.matching() && action.allows(dir) {
+        if !action.matching() && action.allows_under(dir, policy) {
             action.direction = dir;
         }
     }
@@ -166,10 +200,15 @@ fn skip_conflicts(actions: &mut [crate::sync::SyncAction]) {
 /// Install a finished plan (or its error) into the sheet. `shown_policy` is
 /// the policy of the rows being replaced; their edits carry over.
 fn apply_plan_result(state: &mut SyncState, result: PlanResult, shown_policy: Option<SyncPolicy>) {
+    state.review.clear_filter_history();
     match result {
         Ok((mut actions, stamp)) => {
             let kept = shown_policy.map_or(0, |policy| {
-                carry_edits(&mut actions, &edited_directions(&state.actions, policy))
+                carry_edits(
+                    &mut actions,
+                    &edited_directions(&state.actions, policy),
+                    state.policy,
+                )
             });
             // Only a policy switch can make kept edits look like the switch
             // was ignored; a plain refresh stays quiet.
@@ -293,6 +332,12 @@ fn swapped_comparison(state: &SyncState) -> crate::sync_profiles::Preset {
         SyncPolicy::TwoWay => SyncPolicy::TwoWay,
         SyncPolicy::MirrorLeftToRight => SyncPolicy::MirrorRightToLeft,
         SyncPolicy::MirrorRightToLeft => SyncPolicy::MirrorLeftToRight,
+        SyncPolicy::ExistingLeftToRight => SyncPolicy::ExistingRightToLeft,
+        SyncPolicy::ExistingRightToLeft => SyncPolicy::ExistingLeftToRight,
+        SyncPolicy::MissingLeftToRight => SyncPolicy::MissingRightToLeft,
+        SyncPolicy::MissingRightToLeft => SyncPolicy::MissingLeftToRight,
+        SyncPolicy::NewerLeftToRight => SyncPolicy::NewerRightToLeft,
+        SyncPolicy::NewerRightToLeft => SyncPolicy::NewerLeftToRight,
     };
     preset
 }
@@ -332,6 +377,10 @@ impl App {
             .as_deref()
             .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
         let marker_enabled = guard.health_marker.is_some();
+        let max_planned_bytes_input = guard
+            .max_planned_bytes
+            .map(|bytes| bytes.to_string())
+            .unwrap_or_default();
         let mut state = SyncState {
             compare_contents: false,
             review: Default::default(),
@@ -350,6 +399,8 @@ impl App {
             allow_large_plan: false,
             marker_enabled,
             marker_input,
+            max_planned_bytes_input,
+            budget_patterns_input: String::new(),
             error: None,
             dry_run: false,
             scan: None,
@@ -358,6 +409,59 @@ impl App {
         state.scan = Some(PlanScan::start(&state));
         self.ui.tools.replace_on(self.ws.active.other());
         self.ui.tools.sync = Some(state);
+    }
+
+    pub(super) fn poll_sync_export(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+
+        let Some(receiver) = &self.sync_export_receiver else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => {
+                Err("The synchronization report writer stopped".into())
+            }
+            Err(TryRecvError::Empty) => return,
+        };
+        self.sync_export_receiver = None;
+        match result {
+            Ok(path) => self.toast(
+                ctx,
+                crate::toasts::ToastKind::Info,
+                format!("Saved synchronization export to {}", path.display()),
+                false,
+            ),
+            Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
+        }
+    }
+
+    fn save_sync_export(&mut self, ctx: &egui::Context, path: PathBuf, bytes: Vec<u8>) {
+        if let Some(error) = self
+            .ws
+            .mutation_block_reason("saving a synchronization export")
+        {
+            self.toast(ctx, crate::toasts::ToastKind::Error, error, false);
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let wake = ctx.clone();
+        match std::thread::Builder::new()
+            .name("sync-export".into())
+            .spawn(move || {
+                let result = super::report_export::save_new(&path, &bytes, false)
+                    .map_err(|error| format!("Could not save {}: {error}", path.display()));
+                let _ = sender.send(result);
+                wake.request_repaint();
+            }) {
+            Ok(_) => self.sync_export_receiver = Some(receiver),
+            Err(error) => self.toast(
+                ctx,
+                crate::toasts::ToastKind::Error,
+                format!("Could not start synchronization report writer: {error}"),
+                false,
+            ),
+        }
     }
 
     pub(crate) fn show_sync_tool(&mut self, ui: &mut egui::Ui) {
@@ -374,9 +478,18 @@ impl App {
         let mut new_policy: Option<SyncPolicy> = None;
         let mut refresh_plan = false;
         let mut commit = false;
-        let mut copy_plan = None;
+        let mut export_plan = None;
+        let mut import_list = None;
+        let saving_export = self.sync_export_receiver.is_some();
+        let mut compare_pair = None;
+        let mut reveal_entry = None;
         let mut load_profile = None;
         let mut shown_edit_result = None;
+        let mut size_edit_result = None;
+        let mut byte_fit_result = None;
+        let mut byte_fit_error = None;
+        let mut filter_undo_result = None;
+        let mut filter_redo_result = None;
         let mut cancel = false;
 
         // Borrow the sync state only for the window body (no `self.ws` use here).
@@ -424,7 +537,7 @@ impl App {
                 ui.add_space(8.0);
 
                 // ── Policy selector ─────────────────────────────────
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (p, text, name) in [
                         (SyncPolicy::TwoWay, "Two-way", "Two-way: copy newer and unique files both ways"),
                         (
@@ -437,6 +550,12 @@ impl App {
                             "Mirror \u{00ab}",
                             "Mirror right to left: make the left folder match the right",
                         ),
+                        (SyncPolicy::ExistingLeftToRight, "Existing only »", "Update existing files on the right from the left. Plan updates only for exact filenames present on both sides."),
+                        (SyncPolicy::ExistingRightToLeft, "Existing only «", "Update existing files on the left from the right. Plan updates only for exact filenames present on both sides."),
+                        (SyncPolicy::MissingLeftToRight, "Missing only »", "Copy entries from left to right only if the name is absent from the right folder."),
+                        (SyncPolicy::MissingRightToLeft, "Missing only «", "Copy entries from right to left only if the name is absent from the left folder."),
+                        (SyncPolicy::NewerLeftToRight, "Newer or missing »", "Copy left to right only for missing entries or older files with the same name."),
+                        (SyncPolicy::NewerRightToLeft, "Newer or missing «", "Copy right to left only for missing entries or older files with the same name."),
                     ] {
                         let selected = state.policy == p;
                         let response = ui
@@ -546,14 +665,14 @@ impl App {
                             .on_hover_text("Copy every row that can go left to the left")
                             .clicked()
                         {
-                            set_all_directions(&mut state.actions, SyncDirection::ToLeft);
+                            set_all_directions(&mut state.actions, SyncDirection::ToLeft, state.policy);
                         }
                         if ui
                             .small_button("All \u{00bb}")
                             .on_hover_text("Copy every row that can go right to the right")
                             .clicked()
                         {
-                            set_all_directions(&mut state.actions, SyncDirection::ToRight);
+                            set_all_directions(&mut state.actions, SyncDirection::ToRight, state.policy);
                         }
                         if ui
                             .small_button("Skip conflicts")
@@ -561,6 +680,38 @@ impl App {
                             .clicked()
                         {
                             skip_conflicts(&mut state.actions);
+                        }
+                    });
+                }
+                if !state.actions.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Minimum file size");
+                        ui.add(egui::TextEdit::singleline(&mut state.review.min_copy_size)
+                            .hint_text("e.g. 1 MiB").desired_width(105.0).char_limit(32));
+                        ui.label("Maximum file size");
+                        ui.add(egui::TextEdit::singleline(&mut state.review.max_copy_size)
+                            .hint_text("e.g. 100 MiB").desired_width(105.0).char_limit(32));
+                        let range = state.review.copy_size_range();
+                        let ready = crate::sync_report::ready(state) && !refresh_plan && new_policy.is_none();
+                        let skip = ui.add_enabled(ready && matches!(range, Ok(Some(_))), egui::Button::new("Skip copies outside range"))
+                            .on_hover_text("Skip planned file copies outside the inclusive size range, including hidden rows. Uses the chosen source size. Leave either bound blank for no limit on that side.");
+                        if skip.clicked() && let Ok(Some(range)) = &range {
+                            size_edit_result = Some(state.review.skip_copies_outside_size(&mut state.actions, range.clone()));
+                        }
+                        if ui.add_enabled(ready && state.review.has_filter_undo(), egui::Button::new("Undo last plan filter"))
+                            .on_hover_text("Restore still-skipped directions from the last size or list filter.")
+                            .clicked()
+                        {
+                            filter_undo_result = Some(state.review.undo_filter(&mut state.actions, state.policy));
+                        }
+                        if ui.add_enabled(ready && state.review.has_filter_redo(), egui::Button::new("Redo plan filter"))
+                            .on_hover_text("Reapply the undone filter to rows with the restored direction.")
+                            .clicked()
+                        {
+                            filter_redo_result = Some(state.review.redo_filter(&mut state.actions));
+                        }
+                        if let Err(error) = range {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
                         }
                     });
                 }
@@ -580,7 +731,7 @@ impl App {
                 });
 
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Copy scope");
+                    ui.label("Export scope");
                     for scope in crate::sync_report::Scope::ALL {
                         let response=ui.selectable_value(&mut state.export_scope,scope,scope.label());
                         #[cfg(any(test,feature="visual-qa"))]
@@ -590,15 +741,124 @@ impl App {
                     }
                     for format in crate::sync_report::Format::ALL {
                         let response=ui.add_enabled(crate::sync_report::ready(state),egui::Button::new(format.label()));
-                        if response.clicked() {copy_plan=Some(format);}
+                        if response.clicked() {export_plan=Some((format, None, false));}
                         #[cfg(any(test,feature="visual-qa"))]
                         ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new(("sync-export",format.key())),response.rect));
                     }
                 });
 
+                ui.collapsing("Save plan to file", |ui| {
+                    let id = ui.make_persistent_id("sync-export-destination");
+                    let mut input = ui.ctx().data(|data| data.get_temp::<String>(id)).unwrap_or_default();
+                    ui.add(egui::TextEdit::singleline(&mut input)
+                        .hint_text("Absolute file path").desired_width(280.0));
+                    let path = super::report_export::destination(&input, None);
+                    ui.ctx().data_mut(|data| data.insert_temp(id, input));
+                    let nul_id = id.with("nul-separated");
+                    let mut nul = ui.ctx().data(|data| data.get_temp::<bool>(nul_id)).unwrap_or_default();
+                    ui.checkbox(&mut nul, "NUL-separated rsync lists (--from0)");
+                    ui.ctx().data_mut(|data| data.insert_temp(nul_id, nul));
+                    let enabled = crate::sync_report::ready(state) && !saving_export && path.is_some();
+                    ui.horizontal_wrapped(|ui| {
+                        for format in crate::sync_report::Format::ALL {
+                            if ui.add_enabled(enabled, egui::Button::new(format.save_label())).clicked() {
+                                export_plan = Some((format, path.clone(), nul && format.is_rsync_list()));
+                            }
+                        }
+                        if saving_export {
+                            ui.spinner();
+                        }
+                    });
+                });
+
+                ui.collapsing("Filter plan from rsync list", |ui| {
+                    use crate::sync_report::{FileListEdit, FileListInput};
+                    let id = ui.make_persistent_id("sync-import-source");
+                    let paste_id = id.with("paste");
+                    let mut paste = ui.ctx().data(|data| data.get_temp::<bool>(paste_id)).unwrap_or_default();
+                    let source_changed = ui.checkbox(&mut paste, "Paste list").changed();
+                    ui.ctx().data_mut(|data| data.insert_temp(paste_id, paste));
+
+                    let text_id = id.with("text");
+                    let mut text = ui.ctx().data(|data| data.get_temp::<String>(text_id)).unwrap_or_default();
+                    let mut path_text = ui.ctx().data(|data| data.get_temp::<String>(id)).unwrap_or_default();
+                    let nul_id = id.with("nul");
+                    let mut nul = ui.ctx().data(|data| data.get_temp::<bool>(nul_id)).unwrap_or_default();
+                    let input_changed = if paste {
+                        ui.add(egui::TextEdit::multiline(&mut text)
+                            .hint_text("One name or mask per line").desired_rows(3).char_limit(32768)).changed()
+                    } else {
+                        let path_changed = ui.add(egui::TextEdit::singleline(&mut path_text)
+                            .hint_text("Absolute path to list").desired_width(280.0)).changed();
+                        ui.checkbox(&mut nul, "NUL-separated (--from0)").changed() || path_changed
+                    };
+                    let path = super::report_export::destination(&path_text, None);
+                    let make_input = || {
+                        if paste {
+                            FileListInput::Text(text.clone())
+                        } else {
+                            FileListInput::File(path.clone().expect("file input enabled"), nul)
+                        }
+                    };
+                    let edit_id = id.with("edit");
+                    let mut edit = ui.ctx().data(|data| data.get_temp::<FileListEdit>(edit_id)).unwrap_or_default();
+                    let previous_edit = edit;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut edit, FileListEdit::KeepListed, "Keep listed");
+                        ui.selectable_value(&mut edit, FileListEdit::SkipListed, "Skip listed")
+                            .on_hover_text("Match exact source names in the chosen direction.");
+                        ui.selectable_value(&mut edit, FileListEdit::KeepMasks, "Keep matching masks");
+                        ui.selectable_value(&mut edit, FileListEdit::SkipMasks, "Skip matching masks")
+                            .on_hover_text("Case-sensitive filename masks, one per record. Supports *, ?, character classes, and a trailing / for folders.");
+                        ui.selectable_value(&mut edit, FileListEdit::OrderedRules, "Ordered + / - rules")
+                            .on_hover_text("First matching rule wins. Use + mask to keep and - mask to skip. A trailing / matches folders only. A line with ! clears earlier rules. Unmatched names stay in the plan.");
+                    });
+                    ui.ctx().data_mut(|data| data.insert_temp(edit_id, edit));
+                    let enabled = crate::sync_report::ready(state) && !refresh_plan && new_policy.is_none();
+                    let preview_id = id.with("preview");
+                    let mut preview = ui.ctx().data(|data| data.get_temp::<Result<(usize, Vec<String>), String>>(preview_id));
+                    if source_changed || input_changed || edit != previous_edit || !enabled {
+                        preview = None;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for (direction, arrow) in [(SyncDirection::ToRight, "L → R"), (SyncDirection::ToLeft, "R → L")] {
+                            ui.add_enabled_ui(enabled && if paste { !text.is_empty() } else { path.is_some() }, |ui| {
+                                if ui.button(format!("Preview {arrow}")).clicked() {
+                                    preview = Some(crate::sync_report::preview_files_from(state, &make_input(), direction, edit));
+                                }
+                                if ui.button(format!("Apply {arrow}")).clicked() {
+                                    preview = None;
+                                    import_list = Some((make_input(), direction, edit));
+                                }
+                            });
+                        }
+                    });
+                    match &preview {
+                        Some(Ok((count, names))) => {
+                            ui.small(format!("Last preview: {count} planned copies would be skipped"));
+                            for name in names {
+                                ui.small(name.escape_debug().to_string());
+                            }
+                        }
+                        Some(Err(error)) => { ui.colored_label(ui.visuals().error_fg_color, error); }
+                        None => {}
+                    }
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(text_id, text);
+                        data.insert_temp(id, path_text);
+                        data.insert_temp(nul_id, nul);
+                        if let Some(preview) = preview {
+                            data.insert_temp(preview_id, preview);
+                        } else {
+                            data.remove::<Result<(usize, Vec<String>), String>>(preview_id);
+                        }
+                    });
+                });
+
                 // Fixed-height rows, so only the visible ones are laid out.
                 const ROW_H: f32 = 22.0;
                 let rows = state.review.indices.len();
+                let can_compare = crate::sync_report::ready(state) && !refresh_plan && new_policy.is_none();
                 egui::ScrollArea::vertical()
                     .max_height(280.0)
                     .auto_shrink([false, true])
@@ -614,7 +874,7 @@ impl App {
                                     (SyncDirection::ToRight, "\u{00bb}"),
                                 ] {
                                     let active = a.direction == dir;
-                                    let available = a.allows(dir);
+                                    let available = a.allows_under(dir, state.policy);
                                     let hint = match dir {
                                         SyncDirection::ToLeft => "Copy to left",
                                         SyncDirection::Skip => "Skip",
@@ -652,17 +912,60 @@ impl App {
                                         .color(if a.content.error().is_some(){t.accent_warning}else if a.content==crate::sync_content::Comparison::Equal{t.text_muted}else{status_color(a.status,t)}),
                                 );
                                 let status=if let Some(error)=a.content.error(){status.on_hover_text(error)}else{status};
+                                if can_compare && a.side_paths().iter().any(Option::is_some) {
+                                    ui.menu_button("Reveal", |ui| {
+                                        let choices = [
+                                            (ActivePanel::Left, "Reveal in left background tab"),
+                                            (ActivePanel::Right, "Reveal in right background tab"),
+                                        ];
+                                        for ((side, label), path) in choices.into_iter().zip(a.side_paths()) {
+                                            if let Some(path) = path
+                                                && ui.button(label).on_hover_text(path.display().to_string()).clicked()
+                                            {
+                                                reveal_entry = Some((side, path.to_path_buf()));
+                                                ui.close();
+                                            }
+                                        }
+                                    }).response.widget_info(|| egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button, true, format!("Reveal {}", a.name)
+                                    ));
+                                }
                                 ui.add_space(6.0);
                                 let name = ui.label(
                                     egui::RichText::new(&a.name)
                                         .size(12.0)
                                         .color(t.text_secondary),
                                 );
+                                if state.review.sort == crate::sync_review::Sort::SourceSize
+                                    && let Some(bytes) = a.planned_file_bytes()
+                                {
+                                    ui.label(egui::RichText::new(crate::panel::format_size(bytes))
+                                        .size(10.0).color(t.text_muted))
+                                        .on_hover_text(format!("{bytes} source bytes"));
+                                }
+                                if let Some((left, right)) = a.paired_file_paths() {
+                                    let compare = ui.add_enabled(can_compare, egui::Button::new("Compare").small())
+                                        .on_hover_text("Compare these two files and return to the plan when finished.");
+                                    compare.widget_info(|| egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button, compare.enabled(), format!("Compare {}", a.name)
+                                    ));
+                                    if compare.clicked() {
+                                        compare_pair = Some((index, left.to_path_buf(), right.to_path_buf()));
+                                    }
+                                }
                                 // Paired files show both sides' size and date,
                                 // so a "differs" row can be decided.
                                 if let Some(sides) = a.comparison_text() {
-                                    status.on_hover_text(&sides);
-                                    name.on_hover_text(sides);
+                                    let (size, modified) = a.metadata_changes();
+                                    let size = if size == Some(true) { "differs" } else { "matches" };
+                                    let modified = match modified {
+                                        Some(true) => "differs",
+                                        Some(false) => "matches within tolerance",
+                                        None => "unavailable",
+                                    };
+                                    let details = format!("{sides}\nSize {size} · Modified time {modified} · Contents {}", a.content.key());
+                                    status.on_hover_text(&details);
+                                    name.on_hover_text(details);
                                 }
                             });
                         }
@@ -691,7 +994,73 @@ impl App {
                     }
                 });
 
-                let assessment = crate::sync_guard::assess(&state.actions, &state.guard);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Maximum planned bytes");
+                    ui.add(egui::TextEdit::singleline(&mut state.max_planned_bytes_input)
+                        .hint_text("No limit").desired_width(115.0).char_limit(32))
+                        .on_hover_text("Limit the total source file size in both directions, including hidden rows. Use a size such as 5 GiB.");
+                });
+                let size_input_error = state.guard.set_max_planned_bytes(&state.max_planned_bytes_input).err();
+                let mut assessment = crate::sync_guard::assess(&state.actions, &state.guard);
+                let mut byte_limit_violation = state.guard.byte_limit_violation(&assessment.copy_totals);
+                let can_fit = size_input_error.is_none() && byte_limit_violation.is_some()
+                    && crate::sync_report::ready(state) && !refresh_plan && new_policy.is_none();
+                let fit_order = ui.horizontal_wrapped(|ui| {
+                    use crate::sync_review::BudgetOrder;
+                    let mut order = None;
+                    for (mode, label, help) in [
+                        (BudgetOrder::Plan, "Fit plan to byte limit",
+                         "Keep copies that fit in original plan order, including hidden rows. Skip sources with unknown size."),
+                        (BudgetOrder::Smallest, "Fit smallest first",
+                         "Keep the smallest measured source files first across both directions. Equal sizes follow original plan order."),
+                        (BudgetOrder::Largest, "Fit largest first",
+                         "Keep the largest measured source files that fit across both directions. Equal sizes follow original plan order."),
+                        (BudgetOrder::Oldest, "Fit oldest first",
+                         "Keep measured files with the oldest source modification times first across both directions. Ties follow plan order, and unknown times go last."),
+                        (BudgetOrder::Newest, "Fit newest first",
+                         "Keep measured files with the newest source modification times first across both directions. Ties follow plan order, and unknown times go last."),
+                    ] {
+                        if ui.add_enabled(can_fit, egui::Button::new(label)).on_hover_text(help).clicked() {
+                            order = Some(mode);
+                        }
+                    }
+                    order
+                }).inner;
+                let mut fit_patterns = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Priority patterns");
+                    ui.add(egui::TextEdit::multiline(&mut state.budget_patterns_input)
+                        .hint_text("*.pdf\n*.jpg").desired_rows(2).desired_width(150.0).char_limit(4096))
+                        .on_hover_text("Enter one filename glob per line. The first matching pattern wins, ignoring case. Unmatched names go last.");
+                    fit_patterns = ui.add_enabled(
+                        can_fit && !state.budget_patterns_input.trim().is_empty(),
+                        egui::Button::new("Fit by priority"),
+                    ).clicked();
+                });
+                let patterns;
+                let fit_order = if fit_patterns {
+                    match crate::sync_review::compile_budget_patterns(&state.budget_patterns_input) {
+                        Ok(compiled) => {
+                            patterns = compiled;
+                            Some(crate::sync_review::BudgetOrder::Patterns(&patterns))
+                        }
+                        Err(error) => {
+                            byte_fit_error = Some(error);
+                            None
+                        }
+                    }
+                } else {
+                    fit_order
+                };
+                if let Some(order) = fit_order && let Some(limit) = state.guard.max_planned_bytes {
+                    byte_fit_result = Some(state.review.fit_copy_budget(&mut state.actions, limit, order));
+                    assessment = crate::sync_guard::assess(&state.actions, &state.guard);
+                    byte_limit_violation = state.guard.byte_limit_violation(&assessment.copy_totals);
+                    ctx.request_repaint();
+                }
+                if let Some(error) = size_input_error.or(byte_limit_violation.as_deref()) {
+                    ui.colored_label(t.accent_warning, error);
+                }
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(assessment_summary(
@@ -704,6 +1073,23 @@ impl App {
                         .color(t.text_muted),
                     );
                 });
+                if assessment.planned_actions != 0 {
+                    let summarize = |totals: &crate::sync::DirectionTotals| {
+                        let bytes = u64::try_from(totals.known_file_bytes)
+                            .map(crate::panel::format_size)
+                            .unwrap_or_else(|_| format!("{} B", totals.known_file_bytes));
+                        if totals.unmeasured_entries == 0 {
+                            bytes
+                        } else {
+                            format!("{bytes} + {} unmeasured", totals.unmeasured_entries)
+                        }
+                    };
+                    ui.small(format!(
+                        "Source file sizes · to left: {} · to right: {}",
+                        summarize(&assessment.copy_totals.to_left),
+                        summarize(&assessment.copy_totals.to_right)
+                    )).on_hover_text("Counts planned source file bytes, including hidden rows. Unmeasured entries can include folders and symbolic links.");
+                }
                 if let Some(note) = kept_edits_note(state.kept_edits) {
                     ui.label(egui::RichText::new(note).size(10.0).color(t.text_muted));
                 }
@@ -729,7 +1115,7 @@ impl App {
                             .color(t.accent_warning),
                     );
                 }
-                if marker_error.is_none()
+                if marker_error.is_none() && size_input_error.is_none()
                     && let Some(stamp) = &state.stamp
                 {
                     state.settings_fingerprint = crate::sync_guard::settings_fingerprint(
@@ -740,6 +1126,8 @@ impl App {
                 }
 
                 let guard_ready = !scanning
+                    && size_input_error.is_none()
+                    && (state.dry_run || byte_limit_violation.is_none())
                     && marker_error.is_none()
                     && state.error.is_none()
                     && state.stamp.as_ref().is_some_and(|stamp|stamp.compare_contents==state.compare_contents)
@@ -805,6 +1193,28 @@ impl App {
             self.ui.tools.sync = None;
             return;
         }
+        if let Some((side, path)) = reveal_entry {
+            let opened = self.ws.reveal_in_background_tab(side, path);
+            let (kind, message) = if opened {
+                (
+                    crate::toasts::ToastKind::Info,
+                    "Opened the entry in a background tab",
+                )
+            } else {
+                (
+                    crate::toasts::ToastKind::Error,
+                    "Could not open a background tab",
+                )
+            };
+            self.toast(ctx, kind, message, false);
+            return;
+        }
+        if let Some((index, left, right)) = compare_pair {
+            self.ui.tools.sync_compare_row = Some(index);
+            self.ui.tools.diff = Some(super::diff_dialog::compare_paths(left, right));
+            ctx.request_repaint();
+            return;
+        }
         if let Some(preset) = load_profile {
             if let Some(state) = self.ui.tools.sync.as_mut()
                 && let Err(error) = load_preset(state, &preset)
@@ -813,6 +1223,41 @@ impl App {
             }
             ctx.request_repaint();
             return;
+        }
+        if let Some(restored) = filter_undo_result {
+            self.toast(
+                ctx,
+                crate::toasts::ToastKind::Info,
+                format!("Restored {restored} planned copies"),
+                false,
+            );
+        }
+        if let Some(skipped) = filter_redo_result {
+            self.toast(
+                ctx,
+                crate::toasts::ToastKind::Info,
+                format!("Filter skipped {skipped} planned copies again"),
+                false,
+            );
+        }
+        if let Some(error) = byte_fit_error {
+            self.toast(ctx, crate::toasts::ToastKind::Error, error, false);
+        }
+        if let Some(skipped) = byte_fit_result {
+            self.toast(
+                ctx,
+                crate::toasts::ToastKind::Info,
+                format!("Byte limit skipped {skipped} planned copies"),
+                false,
+            );
+        }
+        if let Some(skipped) = size_edit_result {
+            self.toast(
+                ctx,
+                crate::toasts::ToastKind::Info,
+                &format!("File size range skipped {skipped} planned copies"),
+                false,
+            );
         }
         if let Some((edit, targeted, changed)) = shown_edit_result {
             self.toast(
@@ -826,17 +1271,42 @@ impl App {
             );
             return;
         }
-        if let Some(format) = copy_plan {
+        if let Some((input, direction, edit)) = import_list
+            && let Some(state) = self.ui.tools.sync.as_mut()
+        {
+            match crate::sync_report::import_files_from(state, &input, direction, edit) {
+                Ok(skipped) => self.toast(
+                    ctx,
+                    crate::toasts::ToastKind::Info,
+                    format!("Rsync list skipped {skipped} planned copies"),
+                    false,
+                ),
+                Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
+            }
+            return;
+        }
+        if let Some((format, destination, nul)) = export_plan {
             let result = if refresh_plan || new_policy.is_some() {
-                Err("Wait for the refreshed plan before copying".to_string())
+                Err("Wait for the refreshed plan before exporting".to_string())
             } else if let Some(state) = self.ui.tools.sync.as_mut() {
                 state.review.refresh(&state.actions);
-                crate::sync_report::export(state, state.export_scope, format)
+                if nul {
+                    crate::sync_report::export_nul_list(state, state.export_scope, format)
+                } else {
+                    crate::sync_report::export(state, state.export_scope, format)
+                        .map(String::into_bytes)
+                }
             } else {
                 return;
             };
             match result {
-                Ok(text) => self.write_clipboard(&text, "synchronization plan", ctx),
+                Ok(bytes) => {
+                    if let Some(path) = destination {
+                        self.save_sync_export(ctx, path, bytes);
+                    } else if let Ok(text) = String::from_utf8(bytes) {
+                        self.write_clipboard(&text, "synchronization plan", ctx);
+                    }
+                }
                 Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
             }
             return;
@@ -962,6 +1432,48 @@ mod tests {
     };
     use crate::sync::{SyncDirection, SyncPolicy, SyncStatus, test_action};
 
+    #[test]
+    fn compared_direction_is_bound_to_the_original_pair_and_policy() {
+        let left = crate::testutil::TempDir::new();
+        let right = crate::testutil::TempDir::new();
+        let a = left.file("pair", "one");
+        let b = right.file("pair", "two");
+        let mut state = sync_state(left.path(), right.path());
+        state.policy = SyncPolicy::ExistingLeftToRight;
+        let (actions, stamp) =
+            crate::sync_guard::build_plan(left.path(), right.path(), false, false, state.policy)
+                .unwrap();
+        state.actions = actions;
+        state.stamp = Some(stamp);
+
+        assert!(!super::set_compared_direction(
+            &mut state,
+            0,
+            &(b.clone(), a.clone()),
+            SyncDirection::Skip
+        ));
+        let pair = (a, b);
+        assert!(!super::set_compared_direction(
+            &mut state,
+            0,
+            &pair,
+            SyncDirection::ToLeft
+        ));
+        assert!(super::set_compared_direction(
+            &mut state,
+            0,
+            &pair,
+            SyncDirection::ToRight
+        ));
+        assert!(super::set_compared_direction(
+            &mut state,
+            0,
+            &pair,
+            SyncDirection::Skip
+        ));
+        assert_eq!(state.actions[0].direction, SyncDirection::Skip);
+    }
+
     fn sync_state(left: &std::path::Path, right: &std::path::Path) -> super::SyncState {
         super::SyncState {
             compare_contents: false,
@@ -981,6 +1493,8 @@ mod tests {
             allow_large_plan: false,
             marker_enabled: false,
             marker_input: String::new(),
+            max_planned_bytes_input: String::new(),
+            budget_patterns_input: String::new(),
             error: None,
             dry_run: false,
             scan: None,
@@ -1024,7 +1538,7 @@ mod tests {
         assert_eq!(state.actions[0].direction, SyncDirection::Skip);
         assert!(super::edited_directions(&state.actions, state.policy).is_empty());
         let mut forced = state.actions.clone();
-        super::set_all_directions(&mut forced, SyncDirection::ToRight);
+        super::set_all_directions(&mut forced, SyncDirection::ToRight, state.policy);
         assert_eq!(forced[0].direction, SyncDirection::Skip);
         state.compare_contents = false;
         assert!(!crate::sync_report::ready(&state));
@@ -1075,7 +1589,7 @@ mod tests {
         state.review.refresh(&state.actions);
         assert!(state.review.indices.is_empty());
         assert_eq!(state.review.hidden_planned, 1);
-        set_all_directions(&mut state.actions, SyncDirection::ToRight);
+        set_all_directions(&mut state.actions, SyncDirection::ToRight, state.policy);
         state.review.refresh(&state.actions);
         assert_eq!(state.actions, actions);
         assert_eq!(state.review.hidden_planned, 1);
@@ -1116,6 +1630,12 @@ mod tests {
                 SyncPolicy::TwoWay => SyncPolicy::TwoWay,
                 SyncPolicy::MirrorLeftToRight => SyncPolicy::MirrorRightToLeft,
                 SyncPolicy::MirrorRightToLeft => SyncPolicy::MirrorLeftToRight,
+                SyncPolicy::ExistingLeftToRight => SyncPolicy::ExistingRightToLeft,
+                SyncPolicy::ExistingRightToLeft => SyncPolicy::ExistingLeftToRight,
+                SyncPolicy::MissingLeftToRight => SyncPolicy::MissingRightToLeft,
+                SyncPolicy::MissingRightToLeft => SyncPolicy::MissingLeftToRight,
+                SyncPolicy::NewerLeftToRight => SyncPolicy::NewerRightToLeft,
+                SyncPolicy::NewerRightToLeft => SyncPolicy::NewerLeftToRight,
             };
             assert_eq!(swapped.policy, expected_policy);
             assert!(swapped.compare_contents && swapped.dry_run);
@@ -1327,7 +1847,7 @@ mod tests {
             test_action("newer", SyncStatus::LeftNewer, SyncDirection::ToRight),
             test_action("diff", SyncStatus::Differing, SyncDirection::ToRight),
         ];
-        set_all_directions(&mut actions, SyncDirection::ToLeft);
+        set_all_directions(&mut actions, SyncDirection::ToLeft, SyncPolicy::TwoWay);
         let dirs: Vec<_> = actions.iter().map(|a| a.direction).collect();
         assert_eq!(
             dirs,

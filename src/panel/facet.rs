@@ -24,15 +24,71 @@ pub enum KindFacet {
     Docs,
     Archives,
     Code,
+    EmptyFiles,
+    RegularFiles,
+    Symlinks,
+    BrokenSymlinks,
+    #[cfg(unix)]
+    ExecutableFiles,
+    #[cfg(unix)]
+    MultipleHardLinks,
+    #[cfg(unix)]
+    Special(crate::query::SpecialFileType),
 }
 
 /// Active quick-filter facets, `ANDed` with the substring filter. Default is
 /// "no facets" (everything passes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PermissionFacet {
+    pub expression: String,
+    #[serde(skip)]
+    pattern: crate::query::PermissionPattern,
+}
+
+#[cfg(unix)]
+impl PermissionFacet {
+    pub(crate) fn parse(expression: &str) -> Result<Self, crate::query::QueryError> {
+        Ok(Self {
+            expression: expression.to_string(),
+            pattern: crate::query::parse_permissions(expression)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
 pub struct FacetSet {
     pub kind: Option<KindFacet>,
+    pub kinds: [bool; 8],
+    pub extensions: std::sync::Arc<[String]>,
+    pub excluded_extensions: std::sync::Arc<[String]>,
+    pub excluded_names: std::sync::Arc<[String]>,
+    pub excluded_directories: std::sync::Arc<[String]>,
     /// Minimum file size in bytes (folders are not filtered by size).
     pub min_size: Option<u64>,
+    pub permissions: Option<std::sync::Arc<PermissionFacet>>,
+    pub owner_uid: Option<(u64, bool)>,
+    pub group_gid: Option<(u64, bool)>,
+    pub max_size: Option<u64>,
+    pub min_allocated: Option<u64>,
+    pub max_allocated: Option<u64>,
+    pub min_links: Option<u64>,
+    pub max_links: Option<u64>,
+    #[serde(serialize_with = "serialize_date")]
+    pub accessed_after: Option<chrono::NaiveDate>,
+    #[serde(serialize_with = "serialize_date")]
+    pub accessed_before: Option<chrono::NaiveDate>,
+    #[serde(serialize_with = "serialize_date")]
+    pub created_after: Option<chrono::NaiveDate>,
+    #[serde(serialize_with = "serialize_date")]
+    pub created_before: Option<chrono::NaiveDate>,
+    #[serde(serialize_with = "serialize_date")]
+    pub changed_after: Option<chrono::NaiveDate>,
+    #[serde(serialize_with = "serialize_date")]
+    pub changed_before: Option<chrono::NaiveDate>,
+    #[serde(serialize_with = "serialize_date")]
+    pub modified_after: Option<chrono::NaiveDate>,
+    #[serde(serialize_with = "serialize_date")]
+    pub modified_before: Option<chrono::NaiveDate>,
     /// Maximum age in days by mtime (entries with unknown mtime fail this).
     pub max_age_days: Option<u64>,
     /// Minimum age in days by mtime: the entry must be at least this old
@@ -40,7 +96,46 @@ pub struct FacetSet {
     pub min_age_days: Option<u64>,
 }
 
+fn serialize_date<S: serde::Serializer>(
+    date: &Option<chrono::NaiveDate>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match date {
+        Some(date) => serializer.serialize_some(&date.to_string()),
+        None => serializer.serialize_none(),
+    }
+}
+
 impl FacetSet {
+    pub(crate) const KINDS: [Kind; 8] = [
+        Kind::Folder,
+        Kind::Image,
+        Kind::Video,
+        Kind::Audio,
+        Kind::Document,
+        Kind::Code,
+        Kind::Archive,
+        Kind::Other,
+    ];
+
+    pub(crate) fn selected_kinds(&self) -> impl Iterator<Item = Kind> + '_ {
+        Self::KINDS
+            .into_iter()
+            .zip(self.kinds)
+            .filter_map(|(kind, selected)| selected.then_some(kind))
+    }
+
+    pub(crate) fn toggle_category(&mut self, kind: Kind) {
+        if let Some(previous) = self.kind.take().and_then(KindFacet::file_kind) {
+            self.kinds[Self::KINDS
+                .iter()
+                .position(|&item| item == previous)
+                .unwrap()] = true;
+        }
+        let index = Self::KINDS.iter().position(|&item| item == kind).unwrap();
+        self.kinds[index] = !self.kinds[index];
+    }
+
     /// Whether an entry modified at `modified` passes the age facets at
     /// `now`. A future mtime counts as fresh: it passes "max age" and fails
     /// "min age".
@@ -70,44 +165,164 @@ impl FacetSet {
             .min()
     }
 
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.kind.is_none()
+            && !self.kinds.contains(&true)
+            && self.extensions.is_empty()
+            && self.excluded_extensions.is_empty()
+            && self.excluded_names.is_empty()
+            && self.excluded_directories.is_empty()
             && self.min_size.is_none()
+            && self.permissions.is_none()
+            && self.owner_uid.is_none()
+            && self.group_gid.is_none()
+            && self.max_size.is_none()
+            && self.min_allocated.is_none()
+            && self.max_allocated.is_none()
+            && self.min_links.is_none()
+            && self.max_links.is_none()
+            && self.accessed_after.is_none()
+            && self.accessed_before.is_none()
+            && self.created_after.is_none()
+            && self.created_before.is_none()
+            && self.changed_after.is_none()
+            && self.changed_before.is_none()
+            && self.modified_after.is_none()
+            && self.modified_before.is_none()
             && self.max_age_days.is_none()
             && self.min_age_days.is_none()
     }
 
     pub fn active_count(&self) -> usize {
-        usize::from(self.kind.is_some())
+        usize::from(self.kind.is_some() || self.kinds.contains(&true))
+            + usize::from(!self.extensions.is_empty() || !self.excluded_extensions.is_empty())
+            + usize::from(!self.excluded_names.is_empty() || !self.excluded_directories.is_empty())
             + usize::from(self.min_size.is_some())
+            + usize::from(self.permissions.is_some())
+            + usize::from(self.owner_uid.is_some() || self.group_gid.is_some())
+            + usize::from(self.max_size.is_some())
+            + usize::from(self.min_allocated.is_some() || self.max_allocated.is_some())
+            + usize::from(self.min_links.is_some() || self.max_links.is_some())
+            + usize::from(self.accessed_after.is_some() || self.accessed_before.is_some())
+            + usize::from(self.created_after.is_some() || self.created_before.is_some())
+            + usize::from(self.changed_after.is_some() || self.changed_before.is_some())
+            + usize::from(self.modified_after.is_some() || self.modified_before.is_some())
             + usize::from(self.max_age_days.is_some())
             + usize::from(self.min_age_days.is_some())
     }
 }
 
 pub fn filter_is_active(search_query: &str, facets: &FacetSet) -> bool {
-    !search_query.trim().is_empty() || !facets.is_empty()
+    !crate::name_filter::normalized_query(search_query).is_empty() || !facets.is_empty()
 }
 
 /// The [`Kind`] a chip selects.
-const fn chip_kind(kind: KindFacet) -> Kind {
-    match kind {
-        KindFacet::Folders => Kind::Folder,
-        KindFacet::Images => Kind::Image,
-        KindFacet::Docs => Kind::Document,
-        KindFacet::Archives => Kind::Archive,
-        KindFacet::Code => Kind::Code,
+impl KindFacet {
+    pub(crate) const fn file_kind(self) -> Option<Kind> {
+        Some(match self {
+            Self::Folders => Kind::Folder,
+            Self::Images => Kind::Image,
+            Self::Docs => Kind::Document,
+            Self::Archives => Kind::Archive,
+            Self::Code => Kind::Code,
+            Self::RegularFiles | Self::EmptyFiles | Self::Symlinks | Self::BrokenSymlinks => {
+                return None;
+            }
+            #[cfg(unix)]
+            Self::ExecutableFiles | Self::MultipleHardLinks | Self::Special(_) => {
+                return None;
+            }
+        })
     }
+}
+
+fn is_regular_file(entry: &FileEntry) -> bool {
+    !entry.is_dir
+        && !entry.is_symlink()
+        && matches!(
+            &entry.identity,
+            super::ListingIdentity::Captured(identity)
+                if identity.exists && identity.kind == Some(crate::path_identity::PathKind::File)
+        )
 }
 
 /// Whether `entry` passes all active facets, relative to `now`. Pure.
 pub fn facet_matches(entry: &FileEntry, facets: &FacetSet, now: SystemTime) -> bool {
+    if facets.owner_uid.is_some_and(|(uid, exclude)| {
+        !entry
+            .owner_uid
+            .is_some_and(|actual| (actual == uid) != exclude)
+    }) || facets.group_gid.is_some_and(|(gid, exclude)| {
+        !entry
+            .owner_gid
+            .is_some_and(|actual| (actual == gid) != exclude)
+    }) {
+        return false;
+    }
+    if let Some(permissions) = &facets.permissions {
+        let mode = entry.lexical_unix_mode();
+        if !mode.is_some_and(|mode| permissions.pattern.matches(mode)) {
+            return false;
+        }
+    }
+    if !entry.is_dir
+        && facets
+            .excluded_extensions
+            .iter()
+            .any(|extension| crate::query::extension_matches(&entry.name_lower, extension))
+    {
+        return false;
+    }
+    if !facets.extensions.is_empty()
+        && (entry.is_dir
+            || !facets
+                .extensions
+                .iter()
+                .any(|extension| crate::query::extension_matches(&entry.name_lower, extension)))
+    {
+        return false;
+    }
+    if facets.kinds.contains(&true) {
+        let actual = kind_of(entry);
+        if !facets.selected_kinds().any(|kind| kind == actual) {
+            return false;
+        }
+    }
     if let Some(kind) = facets.kind {
         // Classified by the same table saved queries use (`type:` predicates
         // built by `query::from_panel_filter`), so a saved filter matches
         // exactly what the chip shows. Folders are only ever `Folder`, so a
         // folder named `backup.zip` never passes the Archives chip.
-        let ok = kind_of(entry) == chip_kind(kind);
+        let ok = match kind {
+            KindFacet::RegularFiles => is_regular_file(entry),
+            KindFacet::EmptyFiles => !entry.is_dir && entry.size == 0,
+            KindFacet::Symlinks => entry.is_symlink(),
+            KindFacet::BrokenSymlinks => entry
+                .symlink
+                .as_ref()
+                .is_some_and(|link| matches!(link.state, super::LinkTargetState::Missing)),
+            #[cfg(unix)]
+            KindFacet::ExecutableFiles => {
+                is_regular_file(entry)
+                    && entry
+                        .permissions
+                        .as_ref()
+                        .and_then(crate::query::unix_mode)
+                        .is_some_and(|mode| mode & 0o111 != 0)
+            }
+            #[cfg(unix)]
+            KindFacet::MultipleHardLinks => entry.hard_link_count().is_some_and(|count| count >= 2),
+            #[cfg(unix)]
+            KindFacet::Special(special) => {
+                use std::os::unix::fs::PermissionsExt;
+                !entry.is_symlink()
+                    && entry
+                        .permissions
+                        .as_ref()
+                        .is_some_and(|permissions| permissions.mode() & 0o170000 == special.bits())
+            }
+            _ => kind.file_kind() == Some(kind_of(entry)),
+        };
         if !ok {
             return false;
         }
@@ -115,6 +330,51 @@ pub fn facet_matches(entry: &FileEntry, facets: &FacetSet, now: SystemTime) -> b
     if let Some(min) = facets.min_size {
         // Folders are not filtered by size (their byte size is 0 here).
         if !entry.is_dir && entry.size < min {
+            return false;
+        }
+    }
+    if !entry.is_dir && facets.max_size.is_some_and(|max| entry.size > max) {
+        return false;
+    }
+    if (facets.min_allocated.is_some() || facets.max_allocated.is_some())
+        && !entry.allocated_bytes().is_some_and(|bytes| {
+            facets.min_allocated.is_none_or(|min| bytes >= min)
+                && facets.max_allocated.is_none_or(|max| bytes <= max)
+        })
+    {
+        return false;
+    }
+    if (facets.min_links.is_some() || facets.max_links.is_some())
+        && !entry.hard_link_count().is_some_and(|count| {
+            facets.min_links.is_none_or(|min| count >= min)
+                && facets.max_links.is_none_or(|max| count <= max)
+        })
+    {
+        return false;
+    }
+    for (time, after, before) in [
+        (
+            entry.accessed,
+            facets.accessed_after,
+            facets.accessed_before,
+        ),
+        (entry.created, facets.created_after, facets.created_before),
+        (entry.changed, facets.changed_after, facets.changed_before),
+        (
+            entry.modified,
+            facets.modified_after,
+            facets.modified_before,
+        ),
+    ] {
+        if (after.is_some() || before.is_some())
+            && !time.is_some_and(|time| {
+                let midnight = |date: chrono::NaiveDate| {
+                    SystemTime::from(date.and_time(chrono::NaiveTime::MIN).and_utc())
+                };
+                after.is_none_or(|date| time > midnight(date))
+                    && before.is_none_or(|date| time < midnight(date))
+            })
+        {
             return false;
         }
     }
@@ -130,7 +390,7 @@ pub fn facet_matches(entry: &FileEntry, facets: &FacetSet, now: SystemTime) -> b
 /// changes. `None` when no age facet is active or nothing will change.
 pub(super) fn next_age_transition(
     entries: &[FileEntry],
-    facets: FacetSet,
+    facets: &FacetSet,
     now: SystemTime,
 ) -> Option<SystemTime> {
     if facets.max_age_days.is_none() && facets.min_age_days.is_none() {
@@ -308,7 +568,7 @@ mod tests {
             min_size: Some(1),
             ..FacetSet::default()
         };
-        assert_eq!(next_age_transition(&entries, size_only, now), None);
+        assert_eq!(next_age_transition(&entries, &size_only, now), None);
 
         let recent = FacetSet {
             max_age_days: Some(1),
@@ -318,9 +578,69 @@ mod tests {
             + Duration::from_secs(DAY_SECS)
             + Duration::from_nanos(1);
         assert_eq!(
-            next_age_transition(&entries, recent, now),
+            next_age_transition(&entries, &recent, now),
             Some(older_leaves)
         );
-        assert_eq!(next_age_transition(&entries[..1], recent, now), None);
+        assert_eq!(next_age_transition(&entries[..1], &recent, now), None);
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn special_file_facets_use_observed_lexical_kind() {
+    use crate::query::SpecialFileType;
+    let root = crate::testutil::TempDir::new();
+    let fifo = root.path().join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let socket = root.path().join("socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&fifo, &link).unwrap();
+    let fifo = FileEntry::observe_lexical(fifo).unwrap();
+    let socket = FileEntry::observe_lexical(socket).unwrap();
+    let link = FileEntry::observe_lexical(link).unwrap();
+    let now = SystemTime::UNIX_EPOCH;
+    for (kind, yes, no) in [
+        (SpecialFileType::Fifo, &fifo, &socket),
+        (SpecialFileType::Socket, &socket, &fifo),
+    ] {
+        let facets = FacetSet {
+            kind: Some(KindFacet::Special(kind)),
+            ..Default::default()
+        };
+        assert!(facet_matches(yes, &facets, now));
+        assert!(!facet_matches(no, &facets, now));
+        assert!(!facet_matches(&link, &facets, now));
+        assert_eq!(
+            crate::query::from_panel_filter("", &facets).predicates,
+            [crate::query::Predicate::SpecialFileType(kind)]
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn permission_facet_reads_symlink_mode_without_following_target() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = crate::testutil::TempDir::new();
+    let file = root.file("file", "data");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let file = FileEntry::observe_lexical(file).unwrap();
+    let link = FileEntry::observe_lexical(link).unwrap();
+    let facets = FacetSet {
+        permissions: Some(std::sync::Arc::new(PermissionFacet::parse("ux+").unwrap())),
+        ..Default::default()
+    };
+    assert!(!facet_matches(&file, &facets, SystemTime::UNIX_EPOCH));
+    assert!(facet_matches(&link, &facets, SystemTime::UNIX_EPOCH));
+    let query = crate::query::from_panel_filter("", &facets);
+    assert_eq!(query.to_expression(), "perm:ux+");
 }

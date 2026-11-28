@@ -48,12 +48,110 @@ fn content_read_stops_after_the_head_of_a_binary_file() {
     let read = std::cell::Cell::new(0);
     let mut binary = vec![b'a'; 1 << 20];
     binary[100] = 0;
-    assert!(read_text_bytes(Counting(&binary, &read), binary.len() as u64).is_none());
+    assert!(read_text_bytes(Counting(&binary, &read), binary.len() as u64, Default::default()).is_none());
     assert!(read.get() as u64 <= BINARY_SNIFF_BYTES);
 
     let mut late_nul = vec![b'a'; 20_000];
     late_nul[9_000] = 0;
-    assert_eq!(read_text_bytes(&late_nul[..], 20_000).unwrap(), late_nul);
+    assert_eq!(read_text_bytes(&late_nul[..], 20_000, Default::default()).unwrap(), late_nul);
+}
+
+#[test]
+fn binary_as_text_searches_native_zip_and_tar_and_uses_live_content() {
+    let tmp = TempDir::new();
+    let bytes = b"prefix\0needle\n";
+    std::fs::write(tmp.path().join("native.dat"), bytes).unwrap();
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(tmp.path().join("bundle.zip")).unwrap());
+    zip.start_file("zip.dat", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(bytes).unwrap();
+    zip.finish().unwrap();
+    let mut tar = tar::Builder::new(std::fs::File::create(tmp.path().join("bundle.tar")).unwrap());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(bytes.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "tar.dat", &bytes[..]).unwrap();
+    tar.finish().unwrap();
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+
+    for indexed in [false, true] {
+        for (options, expected) in [("", vec![]), ("binary:text", vec!["native.dat", "tar.dat", "zip.dat"])] {
+            let query = Query::parse(&format!("ext:dat content:needle {options}"), MatchMode::Exact).unwrap();
+            assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+            let engine = SearchEngine::default();
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+            } else {
+                engine.start(tmp.path().to_path_buf(), query, 20, Arc::new(|| {}))
+            }.unwrap();
+            let (hits, _) = collect_run(&run);
+            let mut names: Vec<_> = hits.iter().map(|hit| hit.entry.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected);
+        }
+    }
+}
+
+#[test]
+fn forced_encoding_reads_bomless_native_and_archive_content() {
+    let tmp = TempDir::new();
+    let utf16: Vec<_> = "привет".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(tmp.path().join("native.txt"), &utf16).unwrap();
+    let cp1251 = b"\xef\xf0\xe8\xe2\xe5\xf2";
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(tmp.path().join("sample.zip")).unwrap());
+    zip.start_file("member.txt", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(cp1251).unwrap();
+    zip.finish().unwrap();
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+    for (encoding, expected) in [("utf-16le", "native.txt"), ("windows-1251", "member.txt")] {
+        let query = Query::parse(&format!("content:привет encoding:{encoding}"), MatchMode::Exact).unwrap();
+        assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+        let run = SearchEngine::default().start_indexed(
+            Arc::clone(&index), query, 20, Arc::new(|| {}),
+        ).unwrap();
+        let (hits, _) = collect_run(&run);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.name, expected);
+    }
+}
+
+#[test]
+fn search_encoding_accepts_aliases_and_round_trips_legacy_encodings() {
+    let tmp = TempDir::new();
+    let (bytes, _, had_errors) = encoding_rs::SHIFT_JIS.encode("日本語");
+    assert!(!had_errors);
+    std::fs::write(tmp.path().join("legacy.txt"), &bytes).unwrap();
+    let query = Query::parse("content:日本語 encoding:sjis", MatchMode::Exact).unwrap();
+    assert_eq!(query.search_encoding().label(), "Shift_JIS");
+    assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+    assert_eq!(serde_json::from_str::<Query>(&serde_json::to_string(&query).unwrap()).unwrap(), query);
+    assert!(Query::parse("encoding:replacement", MatchMode::Exact).is_err());
+    assert_eq!(name_search(tmp.path(), "content:日本語 encoding:sjis").matched, 1);
+    assert_eq!(name_search(tmp.path(), "content:日本語 encoding:auto").matched, 0);
+}
+
+#[test]
+fn encoding_none_keeps_utf8_bom_in_native_and_archive_matches() {
+    let tmp = TempDir::new();
+    let bytes = b"\xef\xbb\xbfneedle\n";
+    std::fs::write(tmp.path().join("native.txt"), bytes).unwrap();
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(tmp.path().join("sample.zip")).unwrap());
+    zip.start_file("member.txt", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(bytes).unwrap();
+    zip.finish().unwrap();
+    for (encoding, column) in [("auto", 1), ("none", 2), ("utf-8", 1)] {
+        let query = Query::parse(&format!("content:needle encoding:{encoding}"), MatchMode::Exact).unwrap();
+        assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+        let engine = SearchEngine::default();
+        let run = engine.start(tmp.path().to_path_buf(), query, 20, Arc::new(|| {})).unwrap();
+        let (hits, _) = collect_run(&run);
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            let position = hit.explanation.components.iter().find_map(|part| part.position).unwrap();
+            assert_eq!(position.column, column);
+        }
+    }
+    assert_eq!(name_search(tmp.path(), "contentline:needle encoding:none").matched, 0);
 }
 
 #[test]
@@ -805,6 +903,10 @@ fn bom_search_utf16_surrogate_cut_cannot_manufacture_a_word_boundary() {
     let path = tmp.path().join("large.txt");
     let cap = MAX_CONTENT_BYTES as usize;
     let mut bytes = vec![0u8; cap + 2];
+    let query = CompiledQuery::new(
+        Query::parse("contentword:cat archives:off", MatchMode::Exact).unwrap(),
+    )
+    .unwrap();
     for safe in [false, true] {
         for pair in bytes.as_chunks_mut::<2>().0 {
             *pair = [0x20, 0];
@@ -816,19 +918,17 @@ fn bom_search_utf16_surrogate_cut_cannot_manufacture_a_word_boundary() {
             bytes[2..8].copy_from_slice(&[b'c', 0, b'a', 0, b't', 0]);
         }
         std::fs::write(&path, &bytes).unwrap();
-        let engine = SearchEngine::default();
-        let (hits, summary) = collect_run(
-            &engine
-                .start(
-                    tmp.path().to_path_buf(),
-                    Query::parse("contentword:cat archives:off", MatchMode::Exact).unwrap(),
-                    100,
-                    Arc::new(|| {}),
-                )
-                .unwrap(),
+        let entry = file_entry(path.clone(), bytes.len() as u64);
+        let verdict = query.evaluate_content(
+            &entry,
+            &CandidateContent::OnDisk,
+            &mut MatchExplanation::default(),
         );
-        assert_eq!(!hits.is_empty(), safe);
-        assert_eq!(summary.content_skipped, usize::from(!safe));
+        if safe {
+            assert!(matches!(verdict, ContentVerdict::Matched));
+        } else {
+            assert!(matches!(verdict, ContentVerdict::Skipped));
+        }
     }
 }
 
@@ -1179,6 +1279,46 @@ fn content_line_query_handles_terminators_spaces_empty_lines_and_prefixes() {
 }
 
 #[test]
+fn whole_line_regex_respects_truncation_and_never_crosses_line_breaks() {
+    let query = Query::parse(r#"case:smart contentlineregex:"é (a|ab)""#, MatchMode::Fuzzy).unwrap();
+    assert_eq!(
+        Query::parse(&query.to_expression(), MatchMode::Fuzzy).unwrap().predicates,
+        query.predicates,
+    );
+    assert!(Query::parse("contentlineregex:[", MatchMode::Exact).is_err());
+    let compiled = CompiledQuery::new(query).unwrap();
+    let mut explanation = MatchExplanation::default();
+    assert!(matches!(
+        compiled.evaluate_content_text("prefix\nÉ AB\r\nrest", true, &mut explanation),
+        ContentVerdict::Matched
+    ));
+    assert_eq!(explanation.components[0].matched_ranges, vec![(7, 11)]);
+    assert!(matches!(
+        compiled.evaluate_content_text("É AB", true, &mut MatchExplanation::default()),
+        ContentVerdict::Skipped
+    ));
+    for (condition, text) in [
+        ("contentlineregex:cat", "catalog\n"),
+        (r"contentlineregex:(?s)cat.dog", "cat\ndog\n"),
+        ("contentlineregex:^$", ""),
+        ("contentlineregex:^$", "cat\n"),
+    ] {
+        let compiled = CompiledQuery::new(Query::parse(condition, MatchMode::Exact).unwrap()).unwrap();
+        assert!(matches!(
+            compiled.evaluate_content_text(text, false, &mut MatchExplanation::default()),
+            ContentVerdict::NotMatched
+        ), "{condition}: {text:?}");
+    }
+    let negative = CompiledQuery::new(
+        Query::parse("notcontentlineregex:cat", MatchMode::Exact).unwrap()
+    ).unwrap();
+    assert!(matches!(
+        negative.evaluate_content_text("dog\n", true, &mut MatchExplanation::default()),
+        ContentVerdict::Skipped
+    ));
+}
+
+#[test]
 fn content_line_query_agrees_across_native_index_zip_and_tar() {
     let tmp = TempDir::new();
     for (name, text) in [
@@ -1232,6 +1372,28 @@ fn content_line_query_agrees_across_native_index_zip_and_tar() {
                         "zip-other.txt",
                     ],
                 ),
+                (
+                    "contentlineregex:c[ae]t",
+                    vec!["line.txt", "tar-line.txt", "upper.txt", "zip-line.txt"],
+                ),
+                (
+                    "notcontentlineregex:c[ae]t",
+                    vec!["blank.txt", "embedded.txt", "empty.txt", "tar-other.txt", "zip-other.txt"],
+                ),
+                (
+                    "mismatchline:cat",
+                    vec!["blank.txt", "embedded.txt", "line.txt", "tar-other.txt", "zip-other.txt"],
+                ),
+                (
+                    "mismatchlineregex:c[ae]t",
+                    vec!["blank.txt", "embedded.txt", "line.txt", "tar-other.txt", "zip-other.txt"],
+                ),
+                (
+                    r#"minlineregex:"1 cat" maxlineregex:"1 cat""#,
+                    vec!["line.txt", "tar-line.txt", "upper.txt", "zip-line.txt"],
+                ),
+                (r#"lineregexcount:"2..3 cat|other""#, vec!["line.txt"]),
+                (r#"minlineregex:"2 cat|other""#, vec!["line.txt"]),
                 ("case:sensitive contentline:CAT", vec!["upper.txt"]),
                 ("contentline:", vec!["blank.txt"]),
                 (
@@ -1384,6 +1546,41 @@ fn content_word_query_handles_unicode_punctuation_and_unknown_boundaries() {
 }
 
 #[test]
+fn whole_word_regex_respects_unicode_neighbors_and_truncated_boundaries() {
+    let query = Query::parse("case:smart contentwordregex:(кот|dog)[0-9]+", MatchMode::Fuzzy)
+        .unwrap();
+    assert_eq!(
+        Query::parse(&query.to_expression(), MatchMode::Fuzzy).unwrap().predicates,
+        query.predicates,
+    );
+    assert!(Query::parse("contentwordregex:[", MatchMode::Exact).is_err());
+    let compiled = CompiledQuery::new(query).unwrap();
+    let mut explanation = MatchExplanation::default();
+    assert!(matches!(
+        compiled.evaluate_content_text("ёКОТ7 КОТ7!", true, &mut explanation),
+        ContentVerdict::Matched
+    ));
+    assert_eq!(explanation.components[0].matched_ranges, vec![(6, 10)]);
+    for text in ["КОТ7", "КОТ7\u{fffd}", "dog7_"] {
+        assert!(matches!(
+            compiled.evaluate_content_text(text, true, &mut MatchExplanation::default()),
+            ContentVerdict::Skipped
+        ));
+    }
+    let negative = CompiledQuery::new(
+        Query::parse("notcontentwordregex:dog[0-9]+", MatchMode::Exact).unwrap()
+    ).unwrap();
+    assert!(matches!(
+        negative.evaluate_content_text("hotdog7", false, &mut MatchExplanation::default()),
+        ContentVerdict::Matched
+    ));
+    assert!(matches!(
+        negative.evaluate_content_text("no match yet", true, &mut MatchExplanation::default()),
+        ContentVerdict::Skipped
+    ));
+}
+
+#[test]
 fn content_word_query_agrees_across_native_index_zip_and_tar() {
     let tmp = TempDir::new();
     for (name, text) in [
@@ -1434,6 +1631,14 @@ fn content_word_query_agrees_across_native_index_zip_and_tar() {
                         "tar-embedded.txt",
                         "zip-embedded.txt",
                     ],
+                ),
+                (
+                    "contentwordregex:c[ae]t",
+                    vec!["tar-word.txt", "upper.txt", "word.txt", "zip-word.txt"],
+                ),
+                (
+                    "notcontentwordregex:c[ae]t",
+                    vec!["embedded.txt", "empty.txt", "tar-embedded.txt", "zip-embedded.txt"],
                 ),
                 ("case:sensitive contentword:CAT", vec!["upper.txt"]),
                 (
@@ -2395,6 +2600,14 @@ fn owner_id_search_agrees_across_native_cached_tar_and_unknown_zip() {
                 names.sort_unstable();
                 expected.sort_unstable();
                 assert_eq!(names, expected, "{indexed}: {mode:?}: {expression}");
+                for hit in &hits {
+                    let expected = match hit.entry.name.as_str() {
+                        "owned-alpha" | "owned-link" => (i64::MAX as u64, 0),
+                        "owned-beta" => (0, i64::MAX as u64),
+                        _ => (uid, gid),
+                    };
+                    assert_eq!((hit.entry.owner_uid, hit.entry.owner_gid), (Some(expected.0), Some(expected.1)));
+                }
                 assert_eq!(summary.content_skipped, skipped, "{expression}");
                 assert!(hits.iter().all(|h| {
                     h.explanation
@@ -3499,17 +3712,35 @@ fn empty_query_does_not_prove_archive_directories_from_partial_inspection() {
         active: Arc::new(AtomicU64::new(1)),
         scheduler_cancel: crate::workload::CancellationToken::new(),
         requires_content: false,
+        content_read: Default::default(),
         requires_empty: true,
         requires_broken_symlink: false,
         max_depth: None,
         exclusions: Arc::new(Vec::new()),
         directory_exclusions: Arc::new(Vec::new()),
+        directory_markers: Arc::new(Vec::new()),
+        one_file_system: false,
+        follow_symlinks: false,
+        prune_query: None,
         search_archives: true,
+        git_ignore: false,
+        dot_ignore: false,
+        fd_ignore: false,
+        rg_ignore: false,
+        ignore_parents: false,
+        git_global_ignore: false,
+        git_repository_exclude: false,
+        require_git_for_ignore: false,
+        ignore_case: false,
+        custom_ignore_files: Arc::new(Vec::new()),
         archive_password: None,
         hidden_mode: crate::query::HiddenMode::Include,
         unsearched: Cell::new(0),
         archives_capped: Cell::new(false),
         archive_error: RefCell::new(None),
+        ignore_error: RefCell::new(None),
+        ignored_path_examples: RefCell::default(),
+        filesystem_errors: RefCell::default(),
     };
     let mut budget = crate::archive::SearchBudget {
         members: crate::archive::MAX_MEMBERS_PER_RUN - 1,
@@ -4169,6 +4400,8 @@ fn absolute_modified_dates_agree_across_live_indexed_and_archives() {
         for mode in MatchMode::ALL {
             for (condition, expected) in [
                 ("after:2025-01-01", vec!["new.txt"]),
+                ("after:@1735689600", vec!["new.txt"]),
+                ("before:@1735689600", vec!["arch.txt", "old.txt"]),
                 ("before:2025-01-01", vec!["arch.txt", "old.txt"]),
                 ("after:2027-01-01 before:2025-01-01", vec![]),
             ] {
@@ -4728,6 +4961,14 @@ fn relative_directory_query_scopes_native_index_zip_and_tar_separately() {
                     "excludedir:vendor/**/cache*",
                     vec!["file.txt", "keep.txt", "nested.txt"],
                 ),
+                (
+                    "pathglob:**/cache/*.txt notpathglob:**/deep/**",
+                    vec!["drop.txt", "keep.txt", "nested.txt"],
+                ),
+                (
+                    "case:sensitive ipathglob:**/CACHE*/*.TXT notipathglob:**/DEEP/**",
+                    vec!["drop.txt", "keep.txt", "nested.txt", "upper.txt"],
+                ),
                 ("excludedir:**/cache*", vec!["file.txt"]),
                 ("excludedir:vendor/**", vec!["keep.txt", "nested.txt"]),
                 (
@@ -5112,12 +5353,35 @@ fn name_search(root: &Path, expression: &str) -> SearchSummary {
 }
 
 #[test]
+fn filesystem_diagnostics_bound_examples_when_merging_workers() {
+    let mut diagnostics = FilesystemDiagnostics::default();
+    diagnostics.record(|| "first".into());
+    let mut parallel = FilesystemDiagnostics::default();
+    for index in 0..20 {
+        parallel.record(|| format!("folder {index}"));
+    }
+    diagnostics.merge(&parallel);
+    assert_eq!(diagnostics.count, 21);
+    assert_eq!(diagnostics.examples.len(), FILESYSTEM_DIAGNOSTIC_LIMIT);
+    assert_eq!(diagnostics.examples[0], "first");
+    assert_eq!(diagnostics.examples[7], "folder 6");
+    let report = diagnostics.report_text();
+    assert!(report.starts_with("File system errors (21)\nfirst\n"));
+    assert!(report.ends_with("folder 6\n13 additional errors\n"));
+    assert!(!report.contains("folder 7"));
+}
+
+#[test]
 fn unreadable_folders_are_counted_not_dropped() {
     let tmp = TempDir::new();
     // The walk cannot read a root that does not exist; it reports an
     // error item, which used to vanish in `.flatten()`.
     let summary = name_search(&tmp.path().join("missing"), "anything");
     assert_eq!(summary.content_skipped, 1);
+    assert_eq!(summary.filesystem_errors.count, 1);
+    let error = &summary.filesystem_errors.examples[0];
+    assert!(error.contains("missing"), "{error}");
+    assert_eq!(name_search(tmp.path(), "anything").filesystem_errors.count, 0);
 }
 
 #[test]
@@ -5182,17 +5446,35 @@ fn stale_worker_reports_cancellation_before_scanning() {
             active,
             scheduler_cancel: crate::workload::CancellationToken::new(),
             requires_content: false,
+            content_read: Default::default(),
             requires_empty: false,
             requires_broken_symlink: false,
             max_depth: None,
             exclusions: Arc::new(Vec::new()),
             directory_exclusions: Arc::new(Vec::new()),
+            directory_markers: Arc::new(Vec::new()),
+            one_file_system: false,
+            follow_symlinks: false,
+            prune_query: None,
             search_archives: true,
+            git_ignore: false,
+            dot_ignore: false,
+            fd_ignore: false,
+            rg_ignore: false,
+            ignore_parents: false,
+            git_global_ignore: false,
+            git_repository_exclude: false,
+            require_git_for_ignore: false,
+            ignore_case: false,
+            custom_ignore_files: Arc::new(Vec::new()),
             archive_password: None,
             hidden_mode: crate::query::HiddenMode::Include,
             unsearched: Cell::new(0),
             archives_capped: Cell::new(false),
             archive_error: RefCell::new(None),
+            ignore_error: RefCell::new(None),
+            ignored_path_examples: RefCell::default(),
+            filesystem_errors: RefCell::default(),
         },
         CompiledQuery::new(Query::default()).unwrap(),
         100,
@@ -5707,7 +5989,9 @@ fn stable_refresh_keeps_prior_identities_and_ranks_new_hits() {
         },
         accessed: None,
         explanation: MatchExplanation {
+            first_match_text: None,
             total_score: score,
+            occurrences: None,
             components: Vec::new(),
         },
         location: SearchLocation::Native(PathBuf::from(format!("/x/{name}"))),
@@ -5767,6 +6051,7 @@ fn query_history_is_replayable_deduplicated_and_capped() {
             format!("query-{index}"),
             MatchMode::Exact,
             PathBuf::from("/root"),
+            None,
             &SearchSummary {
                 scanned: index,
                 matched: index / 2,
@@ -5780,10 +6065,12 @@ fn query_history_is_replayable_deduplicated_and_capped() {
         "query-54".into(),
         MatchMode::Exact,
         PathBuf::from("/root"),
+        Some(20),
         &SearchSummary::default(),
     );
     assert_eq!(history.entries.len(), HISTORY_CAP);
     assert_eq!(history.entries[0].expression, "query-54");
+    assert_eq!(history.entries[0].result_limit, Some(20));
 }
 
 #[test]
@@ -6160,4 +6447,998 @@ fn synthetic_entries_use_the_panel_placeholders() {
     assert_eq!(file.size_str, crate::panel::format_size(2048));
 
     assert!(synthetic_entry(PathBuf::from("/"), true, 0, None, String::new()).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn one_file_system_search_skips_a_mount_point() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = PathBuf::from("/");
+    let (Ok(root_meta), Ok(dev_meta)) =
+        (std::fs::metadata(&root), std::fs::symlink_metadata("/dev"))
+    else {
+        return;
+    };
+    if root_meta.dev() == dev_meta.dev() || !dev_meta.is_dir() {
+        return;
+    }
+
+    let engine = SearchEngine::default();
+    for (expression, expected) in [
+        ("glob:dev depth:1 archives:off", 1),
+        ("glob:dev depth:1 archives:off filesystem:same", 0),
+    ] {
+        let query = Query::parse(expression, MatchMode::Exact).unwrap();
+        let run = engine
+            .start(root.clone(), query, 10, Arc::new(|| {}))
+            .unwrap();
+        let (hits, summary) = collect_run(&run);
+        assert_eq!(hits.len(), expected);
+        assert!(!summary.cancelled);
+    }
+}
+
+#[test]
+fn ignore_contain_prunes_native_subtrees_for_live_and_indexed_search() {
+    let tmp = TempDir::new();
+    tmp.file("keep.txt", "needle");
+    tmp.file("marked/direct.txt", "needle");
+    tmp.file("marked/child/deep.txt", "needle");
+    tmp.file("other/deeper/ignore me/deep.txt", "needle");
+    tmp.file("other/stays.txt", "needle");
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+    // Observe markers even when added after the index was built.
+    tmp.file("marked/.nosearch", "");
+    tmp.file("other/deeper/ignore me/skip marker", "");
+
+    let run = |indexed: bool| {
+        let query = Query::parse(
+            r#"ext:txt content:needle hidden:exclude ignore-contain:.nosearch ignore-contain:"skip marker""#,
+            MatchMode::Exact,
+        ).unwrap();
+        let engine = SearchEngine::default();
+        let search = if indexed {
+            engine.start_indexed(Arc::clone(&index), query, 100, Arc::new(|| {}))
+        } else {
+            engine.start(tmp.path().to_path_buf(), query, 100, Arc::new(|| {}))
+        }.unwrap();
+        let (hits, summary) = collect_run(&search);
+        assert_eq!(summary.content_skipped, 0);
+        let mut names: Vec<_> = hits.into_iter().map(|hit| hit.entry.name).collect();
+        names.sort_unstable();
+        names
+    };
+
+    for indexed in [false, true] {
+        assert_eq!(run(indexed), ["keep.txt", "stays.txt"]);
+    }
+    tmp.file(".nosearch", "");
+    for indexed in [false, true] {
+        assert!(run(indexed).is_empty());
+    }
+    assert!(Query::parse("ignore-contain:../marker", MatchMode::Exact).is_err());
+}
+
+#[test]
+fn stop_after_ends_the_walk_at_the_requested_match_on_both_providers() {
+    let tmp = TempDir::new();
+    for index in 0..20 {
+        tmp.file(&format!("match-{index}.txt"), "needle");
+    }
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+    for indexed in [false, true] {
+        let run = |expression, cap| {
+            let query = Query::parse(expression, MatchMode::Exact).unwrap();
+            let engine = SearchEngine::default();
+            let search = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, cap, Arc::new(|| {}))
+            } else {
+                engine.start(tmp.path().to_path_buf(), query, cap, Arc::new(|| {}))
+            }.unwrap();
+            collect_run(&search)
+        };
+
+        let (hits, summary) = run("ext:txt content:needle stop-after:10 stop-after:3", 20);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(summary.scanned, 3);
+        assert!(summary.stopped_early && summary.truncated && !summary.cancelled);
+
+        let (_, summary) = run("ext:txt stop-after:10", 2);
+        assert_eq!(summary.matched, 2);
+        assert_eq!(summary.scanned, 3);
+        assert!(summary.truncated && !summary.stopped_early);
+
+        let (_, summary) = run("ext:txt stop-after:21", 20);
+        assert_eq!(summary.matched, 20);
+        assert!(!summary.truncated && !summary.stopped_early);
+    }
+    assert!(Query::parse("stop-after:0", MatchMode::Exact).is_err());
+}
+
+#[test]
+fn exact_path_query_matches_literal_paths_on_live_index_and_archive_searches() {
+    let tmp = TempDir::new();
+    tmp.file("Team notes/[draft].txt", "needle");
+    tmp.file("Team notes/d.txt", "needle");
+    tmp.file("other/[draft].txt", "needle");
+    let archive = tmp.path().join("bundle.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(archive).unwrap());
+    zip.start_file("Team notes/[draft].txt", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(b"needle").unwrap();
+    zip.finish().unwrap();
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+
+    for indexed in [false, true] {
+        let run = |expression| {
+            let query = Query::parse(expression, MatchMode::Regex).unwrap();
+            assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+            let engine = SearchEngine::default();
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+            } else {
+                engine.start(tmp.path().to_path_buf(), query, 20, Arc::new(|| {}))
+            }.unwrap();
+            collect_run(&run).0
+        };
+        let native = run(r#"pathexact:"./Team notes/[draft].txt" content:needle"#);
+        assert_eq!(native.len(), 1);
+        assert!(matches!(native[0].location, SearchLocation::Native(_)));
+        let archived = run(r#"pathexact:"bundle.zip!/Team notes/[draft].txt" content:needle"#);
+        assert_eq!(archived.len(), 1);
+        assert!(matches!(archived[0].location, SearchLocation::ArchiveMember { .. }));
+        let rest = run(r#"ext:txt notpathexact:"Team notes/[draft].txt""#);
+        assert_eq!(rest.len(), 3);
+    }
+
+    let mask = crate::query::compile_search_exact_path("sub/?.txt", true).unwrap();
+    assert!(mask.matches_path(Path::new("/root/sub/?.txt"), Path::new("/root")));
+    assert!(!mask.matches_path(Path::new("/root/sub/a.txt"), Path::new("/root")));
+    assert!(Query::parse("pathexact:../file", MatchMode::Exact).is_err());
+}
+
+#[test]
+fn search_exact_path_alternatives_keep_only_listed_namesakes() {
+    let tmp = TempDir::new();
+    tmp.file("team notes/report.txt", "first");
+    tmp.file("archive/report.txt", "second");
+    tmp.file("unrelated/report.txt", "third");
+    let expression = r#"anypathexact:"team notes/report.txt" ext:txt anypathexact:archive/report.txt"#;
+    let query = Query::parse(expression, MatchMode::Regex).unwrap();
+    assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+    let engine = SearchEngine::default();
+    let run = engine.start(tmp.path().to_path_buf(), query, 20, Arc::new(|| {})).unwrap();
+    let (hits, _) = collect_run(&run);
+    let mut paths: Vec<_> = hits.iter().map(|hit| hit.entry.path.strip_prefix(tmp.path()).unwrap())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths, [Path::new("archive/report.txt"), Path::new("team notes/report.txt")]);
+}
+
+#[test]
+fn gitignore_search_respects_nested_whitelists_and_prunes_ignored_parents() {
+    let tmp = TempDir::new();
+    for path in [
+        "drop.txt", "keep.txt", "nested/include.txt", "nested/drop.txt",
+        "cache/keep.txt", "other/keep.txt",
+    ] {
+        tmp.file(path, "needle");
+    }
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+    tmp.file(".gitignore", "*.txt\n!keep.txt\n/cache/\n");
+    tmp.file("nested/.gitignore", "!include.txt\n");
+    tmp.file("cache/.gitignore", "!keep.txt\n");
+
+    for indexed in [false, true] {
+        for (setting, expected) in [
+            ("gitignore:on", vec!["keep.txt", "nested/include.txt", "other/keep.txt"]),
+            ("gitignore:on gitignore:off", vec![
+                "cache/keep.txt", "drop.txt", "keep.txt", "nested/drop.txt",
+                "nested/include.txt", "other/keep.txt",
+            ]),
+        ] {
+            let expression = format!("ext:txt content:needle hidden:exclude {setting}");
+            let query = Query::parse(&expression, MatchMode::Exact).unwrap();
+            assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+            let engine = SearchEngine::default();
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+            } else {
+                engine.start(tmp.path().to_path_buf(), query, 20, Arc::new(|| {}))
+            }.unwrap();
+            let (hits, summary) = collect_run(&run);
+            assert_eq!(summary.content_skipped, 0);
+            let mut paths: Vec<_> = hits.iter()
+                .map(|hit| hit.entry.path.strip_prefix(tmp.path()).unwrap())
+                .collect();
+            paths.sort_unstable();
+            assert_eq!(paths, expected.into_iter().map(Path::new).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn ignore_case_applies_to_all_rule_sources_in_live_and_indexed_search() {
+    let tmp = TempDir::new();
+    let root = tmp.dir("project/src");
+    tmp.file("project/.gitignore", "/SRC/GIT.TXT\n");
+    tmp.file("project/.git/info/exclude", "/SRC/REPO.TXT\n");
+    tmp.file("project/src/.ignore", "LOCAL.TXT\nKEEP.TXT\n");
+    tmp.file("project/src/.fdignore", "FD.TXT\n!KEEP.TXT\n");
+    tmp.file("project/src/rules", "CUSTOM.TXT\n");
+    for name in ["git", "repo", "local", "fd", "custom", "keep"] {
+        tmp.file(&format!("project/src/{name}.txt"), "needle");
+    }
+    let index = Arc::new(crate::content_index::build_test_index(&root));
+    for indexed in [false, true] {
+        for (setting, count) in [
+            ("", 6),
+            ("ignore-case:on", 1),
+            ("ignore-case:on ignore-case:off", 6),
+        ] {
+            let query = Query::parse(
+                &format!("case:sensitive ext:txt ignore:on ignore-parents:on ignore-file:rules {setting}"),
+                MatchMode::Exact,
+            ).unwrap();
+            assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+            let engine = SearchEngine::default();
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+            } else {
+                engine.start(root.clone(), query, 20, Arc::new(|| {}))
+            }.unwrap();
+            let (hits, summary) = collect_run(&run);
+            assert_eq!(summary.content_skipped, 0);
+            assert_eq!(hits.len(), count);
+            if count == 1 {
+                assert_eq!(hits[0].entry.name, "keep.txt");
+            }
+        }
+    }
+}
+
+#[test]
+fn rgignore_rules_override_dotignore_and_can_be_disabled_independently() {
+    let tmp = TempDir::new();
+    for name in ["hidden.txt", "keep.txt", "fd.txt"] {
+        tmp.file(name, "needle");
+    }
+    tmp.file(".ignore", "keep.txt\n");
+    tmp.file(".rgignore", "# rules\r\nhidden.txt\r\n!keep.txt\r\nfd.txt\r\n\r\nhidden.txt   \r\n");
+    tmp.file(".fdignore", "!fd.txt\n");
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+    for indexed in [false, true] {
+        for (options, expected) in [
+            ("ignore:on", vec!["fd.txt", "keep.txt"]),
+            ("ignore:on rgignore:off", vec!["fd.txt", "hidden.txt"]),
+            ("rgignore:on", vec!["keep.txt"]),
+            ("rgignore:on ignore-bypass:on", vec!["fd.txt", "hidden.txt", "keep.txt"]),
+        ] {
+            let query = Query::parse(&format!("ext:txt {options}"), MatchMode::Exact).unwrap();
+            assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+            let engine = SearchEngine::default();
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+            } else {
+                engine.start(tmp.path().to_path_buf(), query, 20, Arc::new(|| {}))
+            }.unwrap();
+            let (hits, summary) = collect_run(&run);
+            assert_eq!(summary.content_skipped, 0);
+            if options == "ignore:on" {
+                assert_eq!(summary.ignored_path_examples.len(), 1);
+                let example = &summary.ignored_path_examples[0];
+                assert_eq!(example.path, tmp.path().join("hidden.txt"));
+                assert_eq!(example.rule_file.path, tmp.path().join(".rgignore"));
+                let metadata = std::fs::metadata(&example.rule_file.path).unwrap();
+                assert_eq!(example.rule_file.size, metadata.len());
+                assert_eq!(example.rule_file.modified, metadata.modified().ok());
+                assert_eq!(example.pattern, "hidden.txt");
+                assert_eq!(example.rule_line, Some(6));
+                assert!(example.rule_location().ends_with(".rgignore:6"));
+                assert!(example.description().ends_with(".rgignore:6 (hidden.txt)"));
+            } else if options.contains("ignore-bypass:on") {
+                assert!(summary.ignored_path_examples.is_empty());
+            }
+            let mut names: Vec<_> = hits.iter().map(|hit| hit.entry.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected);
+        }
+    }
+}
+
+#[test]
+fn local_ignore_search_respects_source_priority_and_can_disable_git_rules() {
+    let tmp = TempDir::new();
+    for name in ["git.txt", "local.txt", "custom.txt", "nested/reinclude.txt", "nested/prefer-local.txt"] {
+        tmp.file(name, "needle");
+    }
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+    tmp.file(".gitignore", "git.txt\n");
+    tmp.file(".ignore", "local.txt\nreinclude.txt\n!prefer-local.txt\n");
+    tmp.file(".fdignore", "custom.txt\n!reinclude.txt\n");
+    tmp.file("nested/.gitignore", "prefer-local.txt\n");
+
+    for indexed in [false, true] {
+        for (setting, expected) in [
+            ("ignore:on", vec!["nested/prefer-local.txt", "nested/reinclude.txt"]),
+            (
+                "ignore:on fdignore:on git-global:on git-exclude:on ignore-file:missing ignore-bypass:on exclude:custom.txt",
+                vec!["git.txt", "local.txt", "nested/prefer-local.txt", "nested/reinclude.txt"],
+            ),
+            ("ignore:on ignore-bypass:on ignore-bypass:off", vec!["nested/prefer-local.txt", "nested/reinclude.txt"]),
+            ("ignore:on fdignore:off", vec!["custom.txt", "nested/prefer-local.txt"]),
+            ("ignore:on dotignore:off", vec!["local.txt", "nested/reinclude.txt"]),
+            ("fdignore:on", vec!["git.txt", "local.txt", "nested/prefer-local.txt", "nested/reinclude.txt"]),
+            ("dotignore:on", vec!["custom.txt", "git.txt", "nested/prefer-local.txt"]),
+            ("ignore:on gitignore:off", vec!["git.txt", "nested/prefer-local.txt", "nested/reinclude.txt"]),
+            ("gitignore:on", vec!["custom.txt", "local.txt", "nested/reinclude.txt"]),
+        ] {
+            let query = Query::parse(&format!("ext:txt {setting}"), MatchMode::Exact).unwrap();
+            assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+            let engine = SearchEngine::default();
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+            } else {
+                engine.start(tmp.path().to_path_buf(), query, 20, Arc::new(|| {}))
+            }.unwrap();
+            let (hits, summary) = collect_run(&run);
+            assert_eq!(summary.content_skipped, 0);
+            let mut paths: Vec<_> = hits.iter()
+                .map(|hit| hit.entry.path.strip_prefix(tmp.path()).unwrap())
+                .collect();
+            paths.sort_unstable();
+            assert_eq!(paths, expected.into_iter().map(Path::new).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn custom_ignore_files_use_search_root_and_yield_to_directory_rules() {
+    let tmp = TempDir::new();
+    let external = TempDir::new();
+    for name in ["root.txt", "nested/root.txt", "skip.txt", "allow.txt"] {
+        tmp.file(name, "needle");
+    }
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+    tmp.file("rules/custom rules.ignore", "/root.txt\nskip.txt\n");
+    let override_path = external.file("override.ignore", "!skip.txt\nallow.txt\n");
+    tmp.file(".ignore", "!allow.txt\n");
+    let expression = format!(
+        r#"ext:txt ignore:on ignore-file:"rules/custom rules.ignore" ignore-file:"{}""#,
+        override_path.display(),
+    );
+    for indexed in [false, true] {
+        for (options, expected) in [
+            ("", vec!["allow.txt", "nested/root.txt", "skip.txt"]),
+            ("ignore-auto:off", vec!["nested/root.txt", "skip.txt"]),
+            ("ignore-custom:off", vec!["allow.txt", "nested/root.txt", "root.txt", "skip.txt"]),
+            ("ignore-auto:off ignore-custom:off ignore-custom:on", vec!["nested/root.txt", "skip.txt"]),
+        ] {
+            let query = Query::parse(&format!("{expression} {options}"), MatchMode::Exact).unwrap();
+            assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+            let engine = SearchEngine::default();
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+            } else {
+                engine.start(tmp.path().to_path_buf(), query, 20, Arc::new(|| {}))
+            }.unwrap();
+            let (hits, summary) = collect_run(&run);
+            assert_eq!(summary.content_skipped, 0);
+            let mut paths: Vec<_> = hits.iter()
+                .map(|hit| hit.entry.path.strip_prefix(tmp.path()).unwrap())
+                .collect();
+            paths.sort_unstable();
+            assert_eq!(paths, expected.into_iter().map(Path::new).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn git_required_for_ignore_distinguishes_plain_folders_and_repositories() {
+    let tmp = TempDir::new();
+    tmp.file(".gitignore", "outside.txt\n");
+    tmp.file(".ignore", "local.txt\n");
+    tmp.file("outside.txt", "outside");
+    tmp.file("local.txt", "local");
+    tmp.file("repo/.git/HEAD", "ref: refs/heads/main\n");
+    tmp.file("repo/.gitignore", "inside.txt\n");
+    tmp.file("repo/inside.txt", "inside");
+    tmp.file("repo/keep.txt", "keep");
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+    for indexed in [false, true] {
+        for (setting, expected) in [
+            ("git-required:on", vec!["keep.txt", "outside.txt"]),
+            ("git-required:on git-required:off", vec!["keep.txt"]),
+        ] {
+            let query = Query::parse(&format!("ext:txt ignore:on {setting}"), MatchMode::Exact).unwrap();
+            assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+            let engine = SearchEngine::default();
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+            } else {
+                engine.start(tmp.path().to_path_buf(), query, 20, Arc::new(|| {}))
+            }.unwrap();
+            let (hits, summary) = collect_run(&run);
+            assert_eq!(summary.content_skipped, 0);
+            let mut names: Vec<_> = hits.iter().map(|hit| hit.entry.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected);
+        }
+    }
+}
+
+#[test]
+fn repository_excludes_work_from_subfolders_and_linked_worktrees() {
+    for linked in [false, true] {
+        let tmp = TempDir::new();
+        let repo = tmp.dir("worktree");
+        let root = tmp.dir("worktree/src");
+        tmp.file("worktree/src/local.txt", "x");
+        tmp.file("worktree/src/keep.txt", "x");
+        tmp.file("worktree/src/nested/local.txt", "x");
+        tmp.file("worktree/src/.gitignore", "!keep.txt\n");
+        if linked {
+            tmp.file("worktree/.git", "gitdir: ../common/worktrees/demo\n");
+            tmp.file("common/worktrees/demo/commondir", "../..\n");
+            tmp.file("common/info/exclude", "/src/local.txt\n/src/keep.txt\n");
+        } else {
+            tmp.file("worktree/.git/info/exclude", "/src/local.txt\n/src/keep.txt\n");
+        }
+        assert!(repo.is_dir());
+        let index = Arc::new(crate::content_index::build_test_index(&root));
+
+        for indexed in [false, true] {
+            for (setting, expected) in [
+                ("gitignore:on", vec!["keep.txt", "nested/local.txt"]),
+                ("gitignore:off", vec!["keep.txt", "local.txt", "nested/local.txt"]),
+                ("gitignore:on git-exclude:off", vec!["keep.txt", "local.txt", "nested/local.txt"]),
+                ("git-exclude:on", vec!["nested/local.txt"]),
+                ("git-exclude:on git-exclude:off", vec!["keep.txt", "local.txt", "nested/local.txt"]),
+            ] {
+                let query = Query::parse(&format!("ext:txt {setting}"), MatchMode::Exact).unwrap();
+                let engine = SearchEngine::default();
+                let run = if indexed {
+                    engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+                } else {
+                    engine.start(root.clone(), query, 20, Arc::new(|| {}))
+                }.unwrap();
+                let (hits, summary) = collect_run(&run);
+                assert_eq!(summary.content_skipped, 0);
+                let mut paths: Vec<_> = hits.iter()
+                    .map(|hit| hit.entry.path.strip_prefix(&root).unwrap())
+                    .collect();
+                paths.sort_unstable();
+                assert_eq!(paths, expected.into_iter().map(Path::new).collect::<Vec<_>>());
+            }
+        }
+    }
+}
+
+#[test]
+fn parent_ignore_rules_are_opt_in_and_apply_to_live_and_indexed_search() {
+    let tmp = TempDir::new();
+    let root = tmp.dir("project/src");
+    tmp.file("project/.ignore", "/src/skip.txt\n/src/pruned/\n");
+    tmp.file("project/src/.ignore", "!keep.txt\n");
+    tmp.file("project/src/keep.txt", "x");
+    tmp.file("project/src/skip.txt", "x");
+    tmp.file("project/src/pruned/keep.txt", "x");
+    tmp.file("project/src/pruned/.fdignore", "!keep.txt\n");
+    let index = Arc::new(crate::content_index::build_test_index(&root));
+
+    for indexed in [false, true] {
+        for (options, expected) in [
+            ("ignore:on", vec!["keep.txt", "pruned/keep.txt", "skip.txt"]),
+            ("ignore:on ignore-parents:on", vec!["keep.txt"]),
+            ("ignore:on ignore-parents:on ignore-parents:off", vec!["keep.txt", "pruned/keep.txt", "skip.txt"]),
+            ("ignore-parents:on", vec!["keep.txt", "pruned/keep.txt", "skip.txt"]),
+        ] {
+            let query = Query::parse(&format!("ext:txt {options}"), MatchMode::Exact).unwrap();
+            assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+            let engine = SearchEngine::default();
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+            } else {
+                engine.start(root.clone(), query, 20, Arc::new(|| {}))
+            }.unwrap();
+            let (hits, summary) = collect_run(&run);
+            assert_eq!(summary.content_skipped, 0);
+            let mut paths: Vec<_> = hits.iter()
+                .map(|hit| hit.entry.path.strip_prefix(&root).unwrap())
+                .collect();
+            paths.sort_unstable();
+            assert_eq!(paths, expected.into_iter().map(Path::new).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn ignore_diagnostics_name_problem_files_and_keep_valid_rules() {
+    let tmp = TempDir::new();
+    tmp.file("keep.txt", "x");
+    tmp.file("drop.txt", "x");
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+    tmp.file("broken.ignore", "drop.txt\ndangling\\\n");
+
+    for indexed in [false, true] {
+        for (file, expected, detail) in [
+            ("broken.ignore", vec!["keep.txt"], "line 2"),
+            ("missing.ignore", vec!["drop.txt", "keep.txt"], "missing"),
+        ] {
+            let query = Query::parse(&format!("ext:txt ignore-file:{file}"), MatchMode::Exact)
+                .unwrap();
+            let engine = SearchEngine::default();
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+            } else {
+                engine.start(tmp.path().to_path_buf(), query, 20, Arc::new(|| {}))
+            }.unwrap();
+            let (hits, summary) = collect_run(&run);
+            assert_eq!(summary.content_skipped, 1);
+            let error = summary.ignore_error.unwrap();
+            assert!(error.contains(file) && error.contains(detail), "{error}");
+            let mut names: Vec<_> = hits.iter().map(|hit| hit.entry.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected);
+        }
+    }
+}
+
+#[test]
+fn mismatching_line_query_requires_an_actual_complete_line() {
+    let query = Query::parse(r#"mismatchlineregex:"OK [0-9]+""#, MatchMode::Fuzzy).unwrap();
+    assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+    let compiled = CompiledQuery::new(query).unwrap();
+    for (text, partial, expected) in [
+        ("OK 1\r\nERR\r\nOK 2", false, ContentVerdict::Matched),
+        ("OK 1\r\nERR\r\nOK 2", true, ContentVerdict::Matched),
+        ("OK 1\r\nERR", true, ContentVerdict::Skipped),
+        ("OK 1\r\nOK 2", false, ContentVerdict::NotMatched),
+        ("", false, ContentVerdict::NotMatched),
+    ] {
+        let actual = compiled.evaluate_content_text(text, partial, &mut MatchExplanation::default());
+        assert_eq!(std::mem::discriminant(&actual), std::mem::discriminant(&expected), "{text:?}");
+    }
+    assert!(Query::parse("mismatchlineregex:[", MatchMode::Exact).is_err());
+}
+
+#[test]
+fn minimum_matching_lines_counts_distinct_complete_lines() {
+    let query = Query::parse(r#"minlineregex:"2 ERROR.*""#, MatchMode::Fuzzy).unwrap();
+    assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+    let compiled = CompiledQuery::new(query).unwrap();
+    for (text, partial, expected) in [
+        ("ERROR ERROR\n", false, ContentVerdict::NotMatched),
+        ("ERROR 1\r\nERROR 2\r\n", false, ContentVerdict::Matched),
+        ("ERROR 1\rERROR 2\r", false, ContentVerdict::Matched),
+        ("ERROR 1\nERROR 2", true, ContentVerdict::Skipped),
+        ("ERROR 1\nERROR 2\ntrailing", true, ContentVerdict::Matched),
+    ] {
+        let mut explanation = MatchExplanation::default();
+        let actual = compiled.evaluate_content_text(text, partial, &mut explanation);
+        assert_eq!(std::mem::discriminant(&actual), std::mem::discriminant(&expected), "{text:?}");
+        if matches!(actual, ContentVerdict::Matched) {
+            assert!(explanation.components[0].detail.contains("at least 2 lines"));
+        }
+    }
+    assert!(Query::parse(r#"minlineregex:"0 ERROR.*""#, MatchMode::Exact).is_err());
+}
+
+#[test]
+fn maximum_matching_lines_requires_complete_content_and_accepts_zero() {
+    let query = Query::parse(r#"maxlineregex:"1 ERROR.*""#, MatchMode::Fuzzy).unwrap();
+    assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+    let compiled = CompiledQuery::new(query).unwrap();
+    for (text, partial, expected) in [
+        ("", false, ContentVerdict::Matched),
+        ("ERROR 1\r\nOK\n", false, ContentVerdict::Matched),
+        ("ERROR 1\rERROR 2\r", false, ContentVerdict::NotMatched),
+        ("OK\n", true, ContentVerdict::Skipped),
+    ] {
+        let actual = compiled.evaluate_content_text(text, partial, &mut MatchExplanation::default());
+        assert_eq!(std::mem::discriminant(&actual), std::mem::discriminant(&expected), "{text:?}");
+    }
+    let zero = CompiledQuery::new(
+        Query::parse(r#"maxlineregex:"0 ERROR.*""#, MatchMode::Exact).unwrap()
+    ).unwrap();
+    assert!(matches!(
+        zero.evaluate_content_text("OK\n", false, &mut MatchExplanation::default()),
+        ContentVerdict::Matched
+    ));
+    assert!(matches!(
+        zero.evaluate_content_text("ERROR 1\n", false, &mut MatchExplanation::default()),
+        ContentVerdict::NotMatched
+    ));
+}
+
+#[test]
+fn matching_line_range_rejects_counts_outside_its_bounds() {
+    let query = Query::parse(r#"lineregexcount:"2..3 ERROR.*""#, MatchMode::Exact).unwrap();
+    assert_eq!(Query::parse(&query.to_expression(), query.mode).unwrap(), query);
+    let compiled = CompiledQuery::new(query).unwrap();
+    for (count, partial, expected) in [
+        (0, false, ContentVerdict::NotMatched),
+        (1, false, ContentVerdict::NotMatched),
+        (2, false, ContentVerdict::Matched),
+        (3, false, ContentVerdict::Matched),
+        (4, false, ContentVerdict::NotMatched),
+        (2, true, ContentVerdict::Skipped),
+    ] {
+        let text = "ERROR 1\r\n".repeat(count);
+        let actual = compiled.evaluate_content_text(&text, partial, &mut MatchExplanation::default());
+        assert_eq!(std::mem::discriminant(&actual), std::mem::discriminant(&expected));
+    }
+    assert_eq!(
+        Query::parse(r#"lineregexcount:"2 ERROR.*""#, MatchMode::Exact).unwrap().predicates,
+        [Predicate::MatchingLineRange { minimum: 2, maximum: 2, pattern: "ERROR.*".into() }],
+    );
+    assert!(Query::parse(r#"lineregexcount:"3..2 ERROR.*""#, MatchMode::Exact).is_err());
+}
+
+#[test]
+fn content_match_line_numbers_handle_unicode_and_mixed_newlines() {
+    let tmp = TempDir::new();
+    tmp.file("sample.txt", "é first\r\nsecond\rneedle\nlast");
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+
+    for indexed in [false, true] {
+        for expression in ["ext:txt content:needle", "ext:txt anycontent:needle", "ext:txt contentlineregex:needle"] {
+            let query = Query::parse(expression, MatchMode::Exact).unwrap();
+            let engine = SearchEngine::default();
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query, 20, Arc::new(|| {}))
+            } else {
+                engine.start(tmp.path().to_path_buf(), query, 20, Arc::new(|| {}))
+            }.unwrap();
+            let (hits, _) = collect_run(&run);
+            assert_eq!(hits.len(), 1);
+            let explanation = &hits[0].explanation;
+            let component = explanation.components.iter().find(|item| item.field == "content").unwrap();
+            assert_eq!(component.position, Some(MatchPosition { line: 3, column: 1, byte_column: 1, end_line: 3, end_byte_column: 7 }));
+            assert!(explanation.summary().contains("Line 3"));
+            assert_eq!(component.line_context.as_deref(), Some("2  second\n3  needle\n4  last"));
+        }
+    }
+}
+
+#[test]
+fn search_context_clips_long_lines_near_the_match_and_marks_partial_text() {
+    let query = Query::parse("content:needle content:later", MatchMode::Exact).unwrap();
+    let compiled = CompiledQuery::new(query).unwrap();
+    let text = format!("previous\n{}needle\r\nlater", "é".repeat(300));
+    let mut explanation = MatchExplanation::default();
+    assert!(matches!(
+        compiled.evaluate_content_text(&text, true, &mut explanation),
+        ContentVerdict::Matched
+    ));
+    let context = explanation.components[0].line_context.as_deref().unwrap();
+    assert_eq!(explanation.components[0].position, Some(MatchPosition { line: 2, column: 301, byte_column: 601, end_line: 2, end_byte_column: 607 }));
+    assert!(context.starts_with("1  previous\n2  …"));
+    assert!(context.ends_with("needle\n3  later…"));
+    assert!(context.chars().count() < 120);
+    assert!(explanation.components[1].line_context.is_none());
+    assert_eq!(explanation.components[1].position, Some(MatchPosition { line: 3, column: 1, byte_column: 1, end_line: 3, end_byte_column: 6 }));
+}
+
+#[test]
+fn search_context_radius_keeps_positions_and_handles_mixed_line_endings() {
+    let source = "one\r\n\r\nthree\rneedle\r\nfive\nsix\rseven";
+    for (query, expected) in [
+        ("content:needle context:0", "4  needle"),
+        ("content:needle context:2", "2  \n3  three\n4  needle\n5  five\n6  six"),
+        ("content:needle context:1 context:5", "1  one\n2  \n3  three\n4  needle\n5  five\n6  six\n7  seven"),
+        ("content:needle context-before:0 context:2 context-after:3", "4  needle\n5  five\n6  six\n7  seven"),
+        ("content:needle context-after:0 context-before:2", "2  \n3  three\n4  needle"),
+    ] {
+        let compiled = CompiledQuery::new(Query::parse(query, MatchMode::Exact).unwrap()).unwrap();
+        let mut explanation = MatchExplanation::default();
+        assert!(matches!(
+            compiled.evaluate_content_text(source, false, &mut explanation),
+            ContentVerdict::Matched
+        ));
+        let component = &explanation.components[0];
+        assert_eq!(component.line_context.as_deref(), Some(expected));
+        assert_eq!(component.position.unwrap().line, 4);
+    }
+    assert!(Query::parse("content:needle context:6", MatchMode::Exact).is_err());
+    assert!(Query::parse("content:needle context:-1", MatchMode::Exact).is_err());
+    assert!(Query::parse("content:needle context-before:6", MatchMode::Exact).is_err());
+    assert!(Query::parse("content:needle context-after:-1", MatchMode::Exact).is_err());
+    let query = Query::parse("content:needle context-before:2 context-after:4", MatchMode::Exact).unwrap();
+    assert_eq!(Query::parse(&query.to_expression(), MatchMode::Exact).unwrap(), query);
+}
+
+#[test]
+fn explicit_content_regex_crosses_lines_without_changing_name_match_mode() {
+    let tmp = TempDir::new();
+    tmp.file("report.txt", "header\r\nBEGIN\r\nvalues\r\nEND\r\n");
+    tmp.file("report-single.txt", "BEGIN only");
+    tmp.file("unrelated.txt", "BEGIN\nEND");
+    let index = Arc::new(crate::content_index::build_test_index(tmp.path()));
+    let expression = "name:rpt contentregex:(?s)BEGIN.*END";
+    let query = Query::parse(expression, MatchMode::Fuzzy).unwrap();
+    assert_eq!(Query::parse(&query.to_expression(), MatchMode::Fuzzy).unwrap(), query);
+    for indexed in [false, true] {
+        let engine = SearchEngine::default();
+        let run = if indexed {
+            engine.start_indexed(Arc::clone(&index), query.clone(), 20, Arc::new(|| {}))
+        } else {
+            engine.start(tmp.path().to_path_buf(), query.clone(), 20, Arc::new(|| {}))
+        }
+        .unwrap();
+        let (hits, _) = collect_run(&run);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.name, "report.txt");
+        let position = hits[0].explanation.components.iter().find_map(|item| item.position).unwrap();
+        assert_eq!((position.line, position.column, position.end_line), (2, 1, 4));
+    }
+
+    let query = Query::parse("notcontentregex:(?s)BEGIN.*END", MatchMode::Exact).unwrap();
+    let compiled = CompiledQuery::new(query).unwrap();
+    assert!(matches!(
+        compiled.evaluate_content_text("BEGIN\nEND", false, &mut MatchExplanation::default()),
+        ContentVerdict::NotMatched
+    ));
+    assert!(matches!(
+        compiled.evaluate_content_text("BEGIN\n", true, &mut MatchExplanation::default()),
+        ContentVerdict::Skipped
+    ));
+    assert!(Query::parse("contentregex:[", MatchMode::Exact).is_err());
+}
+
+#[test]
+fn multiline_match_excerpt_retains_both_ends_and_context_after_the_match() {
+    let query = Query::parse(
+        "contentregex:(?s)BEGIN.*END context-before:1 context-after:1",
+        MatchMode::Exact,
+    )
+    .unwrap();
+    let compiled = CompiledQuery::new(query).unwrap();
+    let source = format!("before\r\nBEGIN\rfirst\nsecond\r\n{}END\r\nafter", "middle\r\n".repeat(20));
+    let mut explanation = MatchExplanation::default();
+    assert!(matches!(
+        compiled.evaluate_content_text(&source, false, &mut explanation),
+        ContentVerdict::Matched
+    ));
+    let component = &explanation.components[0];
+    let position = component.position.unwrap();
+    assert_eq!((position.line, position.end_line, position.end_byte_column), (2, 25, 4));
+    assert!(explanation.summary().contains("Lines 2–25"));
+    assert_eq!(
+        explanation.first_match_text.as_deref(),
+        Some(&source[source.find("BEGIN").unwrap()..source.find("END").unwrap() + 3]),
+    );
+    let mut large = MatchExplanation::default();
+    let oversized = format!("BEGIN{}END", "x".repeat(4096));
+    assert!(matches!(
+        compiled.evaluate_content_text(&oversized, false, &mut large),
+        ContentVerdict::Matched
+    ));
+    assert!(large.first_match_text.is_none());
+    assert_eq!(
+        component.line_context.as_deref(),
+        Some("1  before\n2  BEGIN\n3  first\n4  second\n…\n25  END\n26  after")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn follow_symlinks_search_uses_live_paths_and_stops_relative_cycles() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempDir::new();
+    let outside = TempDir::new();
+    outside.file("report.txt", "needle");
+    root.file("local/own.txt", "needle");
+    symlink(outside.path(), root.path().join("alias")).unwrap();
+    symlink("..", root.path().join("local/back")).unwrap();
+    symlink("missing", root.path().join("broken")).unwrap();
+    let index = Arc::new(crate::content_index::build_test_index(root.path()));
+    let engine = SearchEngine::default();
+
+    let query = Query::parse("content:needle ext:txt archives:off", MatchMode::Exact).unwrap();
+    let run = engine
+        .start(root.path().to_path_buf(), query, 100, Arc::new(|| {}))
+        .unwrap();
+    let (hits, _) = collect_run(&run);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].entry.path.ends_with("local/own.txt"));
+
+    let query = Query::parse(
+        "content:needle ext:txt archives:off follow:symlinks",
+        MatchMode::Exact,
+    )
+    .unwrap();
+    assert!(query.to_expression().contains("follow:symlinks"));
+    let run = engine
+        .start_indexed(index, query, 100, Arc::new(|| {}))
+        .unwrap();
+    let (hits, summary) = collect_run(&run);
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|hit| hit.entry.path.ends_with("alias/report.txt")));
+    assert!(hits.iter().any(|hit| hit.entry.path.ends_with("local/own.txt")));
+    assert!(!summary.truncated);
+    assert_eq!(summary.filesystem_errors.count, 2);
+    assert!(summary.filesystem_errors.examples.iter().any(|message| message.contains("loop")));
+    assert!(summary.filesystem_errors.examples.iter().any(|message| message.contains("broken")));
+}
+
+#[test]
+fn occurrence_list_shows_nonempty_matches_in_source_order() {
+    let content = "é cat cat\r\nDog\rCat";
+    let root = TempDir::new();
+    root.file("sample.txt", content);
+    let engine = SearchEngine::default();
+    let query = Query::parse(
+        r#"contentregex:"Dog|cat|^" content:cat occurrences:list"#,
+        MatchMode::Exact,
+    ).unwrap();
+    assert!(query.to_expression().contains("occurrences:list"));
+    let run = engine.start(root.path().into(), query, 10, Arc::new(|| {})).unwrap();
+    let (hits, _) = collect_run(&run);
+    assert_eq!(hits.len(), 1);
+    let occurrences = hits[0].explanation.occurrences.as_deref().unwrap();
+    let rows: Vec<_> = occurrences.rows.iter().map(|row| (row.line, row.column, row.text.as_str())).collect();
+    assert_eq!(rows, [(1, 3, "cat"), (1, 7, "cat"), (2, 1, "Dog"), (3, 1, "Cat")]);
+    assert_eq!(occurrences.rows.iter().map(|row| row.byte_column).collect::<Vec<_>>(), [4, 8, 1, 1]);
+    assert!(!occurrences.incomplete);
+}
+
+#[test]
+fn occurrence_list_tracks_multiline_end_in_decoded_utf8() {
+    let query = Query::parse(r#"contentregex:"é\r\nβ" occurrences:list"#, MatchMode::Exact).unwrap();
+    let compiled = CompiledQuery::new(query).unwrap();
+    let mut explanation = MatchExplanation::default();
+    assert!(matches!(
+        compiled.evaluate_content_text("xé\r\nβz", false, &mut explanation),
+        ContentVerdict::Matched
+    ));
+    let occurrence = &explanation.occurrences.unwrap().rows[0];
+    assert_eq!((occurrence.line, occurrence.byte_column), (1, 2));
+    assert_eq!((occurrence.end_line, occurrence.end_byte_column), (2, 3));
+    assert_eq!((occurrence.start_byte_offset, occurrence.end_byte_offset), (1, 7));
+}
+
+#[test]
+fn occurrence_list_marks_bounded_or_partial_results() {
+    let query = Query::parse("content:cat occurrences:list", MatchMode::Exact).unwrap();
+    let compiled = CompiledQuery::new(query).unwrap();
+    let mut explanation = MatchExplanation::default();
+    assert!(matches!(
+        compiled.evaluate_content_text(&"cat ".repeat(40), false, &mut explanation),
+        ContentVerdict::Matched
+    ));
+    let occurrences = explanation.occurrences.take().unwrap();
+    assert!(occurrences.incomplete);
+    assert_eq!(occurrences.rows.len(), 32);
+    assert_eq!(occurrences.rows[31].column, 125);
+
+    let mut explanation = MatchExplanation::default();
+    assert!(matches!(
+        compiled.evaluate_content_text("cat cat", true, &mut explanation),
+        ContentVerdict::Matched
+    ));
+    let occurrences = explanation.occurrences.unwrap();
+    assert!(occurrences.incomplete);
+    assert_eq!(occurrences.rows.len(), 1);
+}
+
+#[test]
+fn prune_matching_folders_retains_matches_without_reading_their_descendants() {
+    let root = TempDir::new();
+    root.file("match-top/match-child.txt", "needle");
+    root.file("container/match-nested/match-hidden.txt", "needle");
+    root.file("container/match-visible.txt", "needle");
+    let index = Arc::new(crate::content_index::build_test_index(root.path()));
+    let engine = SearchEngine::default();
+
+    let query = Query::parse("glob:match* archives:off", MatchMode::Exact).unwrap();
+    let run = engine
+        .start(root.path().to_path_buf(), query, 100, Arc::new(|| {}))
+        .unwrap();
+    let (hits, unpruned) = collect_run(&run);
+    assert_eq!(hits.len(), 5);
+
+    let query = Query::parse("glob:match* archives:off prune:matches", MatchMode::Exact).unwrap();
+    assert!(query.to_expression().contains("prune:matches"));
+    let run = engine
+        .start_indexed(index, query, 100, Arc::new(|| {}))
+        .unwrap();
+    let (hits, pruned) = collect_run(&run);
+    let names: std::collections::BTreeSet<_> =
+        hits.iter().map(|hit| hit.entry.name.as_str()).collect();
+    assert_eq!(names, ["match-nested", "match-top", "match-visible.txt"].into());
+    assert_eq!(pruned.scanned + 2, unpruned.scanned);
+    assert!(!pruned.truncated);
+
+    let query = Query::parse(
+        "glob:match* content:needle archives:off prune:matches",
+        MatchMode::Exact,
+    ).unwrap();
+    let run = engine
+        .start(root.path().to_path_buf(), query, 100, Arc::new(|| {}))
+        .unwrap();
+    let (hits, _) = collect_run(&run);
+    assert_eq!(hits.len(), 3);
+}
+
+#[test]
+fn full_path_query_includes_root_and_preserves_archive_member_paths() {
+    let root = TempDir::new();
+    let folder = root.path().join("Root Marker");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("keep.txt"), "text").unwrap();
+    std::fs::write(folder.join("skip.txt"), "text").unwrap();
+    write_zip(&folder.join("bundle.zip"), "inner/keep.txt", b"text");
+    let index = Arc::new(crate::content_index::build_test_index(&folder));
+    let engine = SearchEngine::default();
+
+    for (expression, expected) in [
+        (r#"path:"Root Marker" ext:txt"#, 0),
+        (r#"fullpath:"Root Marker" notfullpath:skip.txt ext:txt"#, 2),
+    ] {
+        let query = Query::parse(expression, MatchMode::Exact).unwrap();
+        assert_eq!(
+            Query::parse(&query.to_expression(), MatchMode::Exact).unwrap().predicates,
+            query.predicates,
+        );
+        for indexed in [false, true] {
+            let run = if indexed {
+                engine.start_indexed(Arc::clone(&index), query.clone(), 100, Arc::new(|| {}))
+            } else {
+                engine.start(folder.clone(), query.clone(), 100, Arc::new(|| {}))
+            }.unwrap();
+            let (hits, _) = collect_run(&run);
+            assert_eq!(hits.len(), expected, "{expression} indexed={indexed}");
+            if expected > 0 {
+                assert!(hits.iter().any(|hit| matches!(
+                    &hit.location,
+                    SearchLocation::Native(path) if path == &folder.join("keep.txt")
+                )));
+                assert!(hits.iter().any(|hit| matches!(
+                    &hit.location,
+                    SearchLocation::ArchiveMember { member, .. }
+                        if member == Path::new("inner/keep.txt")
+                )));
+            }
+        }
+    }
+    let prefix = regex::escape(&folder.to_string_lossy()).replace('\\', "\\\\");
+    let query = Query::parse(&format!(r#"fullpath:"^{prefix}.*keep[.]txt$" ext:txt"#), MatchMode::Regex).unwrap();
+    let run = engine.start(folder.clone(), query, 100, Arc::new(|| {})).unwrap();
+    assert_eq!(collect_run(&run).0.len(), 2);
+    assert!(Query::parse("notfullpath:[", MatchMode::Regex).is_err());
+}
+
+#[test]
+fn full_path_globs_match_root_components_and_archive_members() {
+    let temp = TempDir::new();
+    temp.file("Root Marker/deep/keep.txt", "text");
+    temp.file("Root Marker/deep/skip.txt", "text");
+    let root = temp.path().join("Root Marker");
+    write_zip(&root.join("bundle.zip"), "nested/keep.txt", b"text");
+    let index = Arc::new(crate::content_index::build_test_index(&root));
+    let engine = SearchEngine::default();
+    let query = Query::parse(
+        r#"case:sensitive ifullpathglob:"**/root marker/**/*.txt" notfullpathglob:**/skip.txt"#,
+        MatchMode::Exact,
+    ).unwrap();
+    assert_eq!(
+        Query::parse(&query.to_expression(), MatchMode::Exact).unwrap().predicates,
+        query.predicates,
+    );
+    for indexed in [false, true] {
+        let run = if indexed {
+            engine.start_indexed(Arc::clone(&index), query.clone(), 100, Arc::new(|| {}))
+        } else {
+            engine.start(root.clone(), query.clone(), 100, Arc::new(|| {}))
+        }.unwrap();
+        let (hits, _) = collect_run(&run);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.entry.name == "keep.txt"));
+        assert!(hits.iter().any(|hit| matches!(hit.location, SearchLocation::ArchiveMember { .. })));
+    }
+    let relative = Query::parse(r#"pathglob:"**/Root Marker/**/*.txt""#, MatchMode::Exact).unwrap();
+    let run = engine.start(root, relative, 100, Arc::new(|| {})).unwrap();
+    assert!(collect_run(&run).0.is_empty());
 }

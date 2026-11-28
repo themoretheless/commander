@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
+mod ignore_files;
 mod providers;
 use providers::*;
 mod compiled_query;
@@ -82,29 +83,82 @@ impl FileIdentity {
     }
 }
 
+/// One-based position in decoded text, measured in Unicode scalar values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatchPosition {
+    pub line: usize,
+    pub column: usize,
+    /// One-based byte column in decoded UTF-8 text.
+    pub byte_column: usize,
+    /// Inclusive last line of the recorded match.
+    pub end_line: usize,
+    /// One-based exclusive UTF-8 byte column on the last matched line.
+    pub end_byte_column: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MatchComponent {
     pub field: &'static str,
     pub detail: String,
     pub score: i32,
     pub matched_ranges: Vec<(usize, usize)>,
+    pub position: Option<MatchPosition>,
+    pub line_context: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct MatchOccurrence {
+    /// Zero-based byte offsets into decoded UTF-8; the end is exclusive.
+    pub(crate) start_byte_offset: usize,
+    pub(crate) end_byte_offset: usize,
+    pub(crate) line: usize,
+    pub(crate) byte_column: usize,
+    pub(crate) column: usize,
+    /// Last line touched by the match.
+    pub(crate) end_line: usize,
+    /// Exclusive UTF-8 byte column on the last matched line.
+    pub(crate) end_byte_column: usize,
+    pub(crate) text: String,
+    pub(crate) text_clipped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct MatchOccurrences {
+    pub(crate) rows: Vec<MatchOccurrence>,
+    pub(crate) incomplete: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MatchExplanation {
     pub total_score: i32,
+    pub first_match_text: Option<String>,
     pub components: Vec<MatchComponent>,
+    pub(crate) occurrences: Option<Box<MatchOccurrences>>,
 }
 
 impl MatchExplanation {
+    pub fn first_position(&self) -> Option<MatchPosition> {
+        self.components.iter().find_map(|component| component.position)
+    }
+
     pub fn summary(&self) -> String {
         self.components
             .iter()
             .map(|component| {
+                let detail = match component.position {
+                    Some(position) if position.end_line > position.line => format!(
+                        "Lines {}–{}, starting at column {} — {}",
+                        position.line, position.end_line, position.column, component.detail,
+                    ),
+                    Some(position) => format!(
+                        "Line {}, column {} — {}", position.line, position.column, component.detail,
+                    ),
+                    None => component.detail.clone(),
+                };
                 if component.score == 0 {
-                    component.detail.clone()
+                    detail
                 } else {
-                    format!("{} ({:+})", component.detail, component.score)
+                    format!("{detail} ({:+})", component.score)
                 }
             })
             .collect::<Vec<_>>()
@@ -147,6 +201,75 @@ impl SearchHit {
     }
 }
 
+const FILESYSTEM_DIAGNOSTIC_LIMIT: usize = 8;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilesystemDiagnostics {
+    pub count: usize,
+    pub examples: Vec<String>,
+}
+
+impl FilesystemDiagnostics {
+    pub(crate) fn report_text(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut report = format!("File system errors ({})\n", self.count);
+        for example in &self.examples {
+            report.push_str(example);
+            report.push('\n');
+        }
+        let remaining = self.remaining();
+        if remaining > 0 {
+            writeln!(report, "{remaining} additional errors").expect("writing to String cannot fail");
+        }
+        report
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.count.saturating_sub(self.examples.len())
+    }
+
+    fn record(&mut self, describe: impl FnOnce() -> String) {
+        self.count = self.count.saturating_add(1);
+        if self.examples.len() < FILESYSTEM_DIAGNOSTIC_LIMIT {
+            self.examples.push(describe());
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.count = self.count.saturating_add(other.count);
+        let remaining = FILESYSTEM_DIAGNOSTIC_LIMIT.saturating_sub(self.examples.len());
+        self.examples.extend(other.examples.iter().take(remaining).cloned());
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IgnoredPathExample {
+    pub path: PathBuf,
+    pub rule_file: crate::panel::PreviewIdentity,
+    pub pattern: String,
+    pub rule_line: Option<usize>,
+}
+
+impl IgnoredPathExample {
+    pub(crate) fn rule_location(&self) -> String {
+        let path = self.rule_file.path.to_string_lossy().escape_debug().to_string();
+        match self.rule_line {
+            Some(line) => format!("{path}:{line}"),
+            None => path,
+        }
+    }
+
+    pub(crate) fn description(&self) -> String {
+        format!(
+            "{} — {} ({})",
+            self.path.to_string_lossy().escape_debug(),
+            self.rule_location(),
+            self.pattern.escape_debug(),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchSummary {
     pub scanned: usize,
@@ -157,8 +280,12 @@ pub struct SearchSummary {
     /// Why the first archive that would not open was skipped (corrupt,
     /// encrypted, unreadable), so the count above has a reason to show.
     pub archive_error: Option<String>,
+    pub ignore_error: Option<String>,
+    pub ignored_path_examples: Vec<IgnoredPathExample>,
+    pub filesystem_errors: FilesystemDiagnostics,
     pub elapsed: Duration,
     pub truncated: bool,
+    pub stopped_early: bool,
     pub cancelled: bool,
 }
 
@@ -204,12 +331,27 @@ pub struct ProviderRequest {
     active: Arc<AtomicU64>,
     scheduler_cancel: crate::workload::CancellationToken,
     requires_content: bool,
+    content_read: crate::search_text::ReadOptions,
     requires_empty: bool,
     requires_broken_symlink: bool,
     max_depth: Option<usize>,
     exclusions: Arc<Vec<regex::Regex>>,
-    directory_exclusions: Arc<Vec<crate::query::DirectoryMask>>,
+    directory_exclusions: Arc<Vec<crate::query::SearchPathMask>>,
+    directory_markers: Arc<Vec<String>>,
+    one_file_system: bool,
+    follow_symlinks: bool,
+    prune_query: Option<(Arc<CompiledQuery>, SystemTime)>,
     search_archives: bool,
+    git_ignore: bool,
+    dot_ignore: bool,
+    fd_ignore: bool,
+    rg_ignore: bool,
+    ignore_parents: bool,
+    git_global_ignore: bool,
+    git_repository_exclude: bool,
+    require_git_for_ignore: bool,
+    ignore_case: bool,
+    custom_ignore_files: Arc<Vec<PathBuf>>,
     archive_password: Option<zeroize::Zeroizing<String>>,
     hidden_mode: crate::query::HiddenMode,
     /// Folders and archives a provider could not read; reported with
@@ -219,16 +361,62 @@ pub struct ProviderRequest {
     archives_capped: Cell<bool>,
     /// The first archive open error of this search.
     archive_error: RefCell<Option<String>>,
+    ignore_error: RefCell<Option<String>>,
+    ignored_path_examples: RefCell<Vec<IgnoredPathExample>>,
+    filesystem_errors: RefCell<FilesystemDiagnostics>,
 }
 
 impl ProviderRequest {
+    fn uses_ignore_rules(&self) -> bool {
+        self.git_ignore || self.dot_ignore || self.fd_ignore || self.rg_ignore || self.git_global_ignore
+            || self.git_repository_exclude || !self.custom_ignore_files.is_empty()
+    }
+
     fn cancelled(&self) -> bool {
         self.scheduler_cancel.is_cancelled()
             || self.active.load(Ordering::Acquire) != self.generation
     }
 
+    fn ignore_rules(&self, root: &Path) -> ignore_files::Rules {
+        let global = self.git_global_ignore.then(ignore::gitignore::gitconfig_excludes_path).flatten();
+        ignore_files::Rules::new(
+            root,
+            ignore_files::RuleSources {
+                git: self.git_ignore,
+                dot_ignore: self.dot_ignore,
+                fd_ignore: self.fd_ignore,
+                rg_ignore: self.rg_ignore,
+                repository: self.git_repository_exclude,
+                require_git: self.require_git_for_ignore,
+            },
+            self.ignore_parents,
+            self.ignore_case,
+            &self.custom_ignore_files,
+            global.as_deref(),
+        )
+    }
+
     fn note_unsearched(&self) {
         self.unsearched.set(self.unsearched.get().saturating_add(1));
+    }
+
+    fn note_filesystem_error(&self, describe: impl FnOnce() -> String) {
+        self.note_unsearched();
+        self.filesystem_errors.borrow_mut().record(describe);
+    }
+
+    fn merge_filesystem_errors(&self, errors: &FilesystemDiagnostics) {
+        self.unsearched.set(self.unsearched.get().saturating_add(errors.count));
+        self.filesystem_errors.borrow_mut().merge(errors);
+    }
+
+    fn collect_ignore_diagnostics(&self, rules: &mut ignore_files::Rules) {
+        let problems = &rules.problems;
+        self.ignored_path_examples.replace(std::mem::take(&mut rules.examples));
+        self.unsearched.set(self.unsearched.get().saturating_add(problems.count));
+        if let Some(error) = &problems.first {
+            self.ignore_error.borrow_mut().get_or_insert_with(|| error.clone());
+        }
     }
 
     fn note_archive_error(&self, error: &str) {
@@ -328,6 +516,15 @@ impl SearchEngine {
         notify: Notify,
         password: Option<zeroize::Zeroizing<String>>,
     ) -> Result<SearchRun, QueryError> {
+        if query.requires_live_search() {
+            return self.start_with_archive_password(
+                index.root.clone(),
+                query,
+                cap,
+                notify,
+                password,
+            );
+        }
         self.start_provider(
             query,
             cap,
@@ -397,17 +594,35 @@ impl SearchEngine {
                         active,
                         scheduler_cancel,
                         requires_content: compiled.requires_content,
+                        content_read: compiled.content_read,
                         requires_empty: compiled.requires_empty,
                         requires_broken_symlink: compiled.requires_broken_symlink,
                         max_depth: compiled.max_depth,
                         exclusions: Arc::clone(&compiled.exclusions),
                         directory_exclusions: Arc::clone(&compiled.directory_exclusions),
+                        directory_markers: Arc::clone(&compiled.directory_markers),
+                        one_file_system: compiled.one_file_system,
+                        follow_symlinks: compiled.follow_symlinks,
+                        prune_query: None,
                         search_archives: compiled.search_archives,
+                        git_ignore: compiled.git_ignore,
+                        dot_ignore: compiled.dot_ignore,
+                        fd_ignore: compiled.fd_ignore,
+                        rg_ignore: compiled.rg_ignore,
+                        ignore_parents: compiled.ignore_parents,
+                        git_global_ignore: compiled.git_global_ignore,
+                        git_repository_exclude: compiled.git_repository_exclude,
+                        require_git_for_ignore: compiled.require_git_for_ignore,
+                        ignore_case: compiled.ignore_case,
+                        custom_ignore_files: Arc::clone(&compiled.custom_ignore_files),
                         archive_password,
                         hidden_mode: compiled.hidden_mode,
                         unsearched: Cell::new(0),
                         archives_capped: Cell::new(false),
                         archive_error: RefCell::new(None),
+                        ignore_error: RefCell::new(None),
+                        ignored_path_examples: RefCell::default(),
+                        filesystem_errors: RefCell::default(),
                     },
                     compiled,
                     cap.max(1),
@@ -503,7 +718,7 @@ fn excluded_directory_path(
     path: &Path,
     root: &Path,
     is_dir: bool,
-    patterns: &[crate::query::DirectoryMask],
+    patterns: &[crate::query::SearchPathMask],
 ) -> bool {
     if patterns.is_empty() {
         return false;
@@ -519,7 +734,7 @@ fn excluded_directory_path(
         let full_path = root.join(&directory);
         if patterns
             .iter()
-            .any(|pattern| pattern.matches_directory(&full_path, root))
+            .any(|pattern| pattern.matches_path(&full_path, root))
         {
             return true;
         }
@@ -726,6 +941,10 @@ pub fn synthetic_entry(
 }
 
 fn local_datetime(time: SystemTime) -> Option<chrono::DateTime<chrono::Local>> {
+    utc_datetime(time).map(|utc| utc.with_timezone(&chrono::Local))
+}
+
+pub(crate) fn utc_datetime(time: SystemTime) -> Option<chrono::DateTime<chrono::Utc>> {
     let (secs, nanos) = match time.duration_since(std::time::UNIX_EPOCH) {
         Ok(after) => (i64::try_from(after.as_secs()).ok()?, after.subsec_nanos()),
         Err(error) => {
@@ -741,8 +960,7 @@ fn local_datetime(time: SystemTime) -> Option<chrono::DateTime<chrono::Local>> {
             }
         }
     };
-    let utc = chrono::DateTime::from_timestamp(secs, nanos)?;
-    Some(utc.with_timezone(&chrono::Local))
+    chrono::DateTime::from_timestamp(secs, nanos)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -750,6 +968,8 @@ pub struct QueryHistoryEntry {
     pub expression: String,
     pub mode: MatchMode,
     pub root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_limit: Option<usize>,
     pub result_count: usize,
     pub scanned: usize,
     pub duration_ms: u64,
@@ -768,6 +988,7 @@ impl QueryHistory {
         expression: String,
         mode: MatchMode,
         root: PathBuf,
+        result_limit: Option<usize>,
         summary: &SearchSummary,
     ) {
         self.tick = self.tick.saturating_add(1);
@@ -780,6 +1001,7 @@ impl QueryHistory {
                 expression,
                 mode,
                 root,
+                result_limit,
                 result_count: summary.matched,
                 scanned: summary.scanned,
                 duration_ms: summary.elapsed.as_millis().min(u128::from(u64::MAX)) as u64,

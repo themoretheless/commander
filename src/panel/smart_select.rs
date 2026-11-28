@@ -108,14 +108,47 @@ impl PanelState {
     }
 
     /// Select every filtered file sharing the cursor file's extension. Does
-    /// nothing if the cursor is on `..`, a folder, or an extension-less file.
+    /// nothing if the cursor is on `..` or a folder.
     /// Returns how many entries were added.
     pub fn select_same_extension_as_cursor(&mut self) -> usize {
         let ext = match self.cursor_entry() {
-            Some(e) if !e.is_dir && !e.extension.is_empty() => e.extension.clone(),
+            Some(e) if !e.is_dir => e.extension.clone(),
             _ => return 0,
         };
         self.select_filtered_where(|entry| !entry.is_dir && entry.extension == ext)
+    }
+
+    pub fn select_more_with_selected_extensions(&mut self) -> usize {
+        let extensions: std::collections::HashSet<_> = self
+            .visible_selected()
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| entry.extension.clone())
+            .collect();
+        if extensions.is_empty() {
+            return 0;
+        }
+        self.select_filtered_where(|entry| !entry.is_dir && extensions.contains(&entry.extension))
+    }
+
+    pub fn select_more_with_selected_stems(&mut self) -> usize {
+        let stems: std::collections::HashSet<_> = self
+            .visible_selected()
+            .filter(|entry| !entry.is_dir)
+            .filter_map(|entry| {
+                Path::new(&entry.name_lower)
+                    .file_stem()
+                    .map(std::ffi::OsStr::to_owned)
+            })
+            .collect();
+        if stems.is_empty() {
+            return 0;
+        }
+        self.select_filtered_where(|entry| {
+            !entry.is_dir
+                && Path::new(&entry.name_lower)
+                    .file_stem()
+                    .is_some_and(|stem| stems.contains(stem))
+        })
     }
 
     /// Change visible files sharing the cursor's final-extension-free name.
@@ -170,7 +203,7 @@ impl PanelState {
     /// Subtract only visible matching files, leaving hidden picks and folders intact.
     pub fn deselect_same_extension_as_cursor(&mut self) -> usize {
         let ext = match self.cursor_entry() {
-            Some(entry) if !entry.is_dir && !entry.extension.is_empty() => entry.extension.clone(),
+            Some(entry) if !entry.is_dir => entry.extension.clone(),
             _ => return 0,
         };
         let mut removed = 0;

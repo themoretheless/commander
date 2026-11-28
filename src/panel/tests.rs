@@ -3088,6 +3088,119 @@ fn bare_extension_term_matches_by_extension() {
 }
 
 #[test]
+fn excluded_directory_filter_preserves_files_with_the_same_name() {
+    let mut panel = panel_with(vec![
+        entry("cache files", true, 0),
+        entry("cache files", false, 1),
+        entry("source", true, 0),
+    ]);
+    let facets = FacetSet {
+        excluded_directories: vec!["cache files".into()].into(),
+        ..Default::default()
+    };
+    panel.set_facets(facets.clone());
+    let visible: Vec<_> = (0..panel.filtered_count())
+        .map(|index| panel.filtered_get(index).unwrap())
+        .collect();
+    assert_eq!(visible.len(), 2);
+    assert!(
+        visible
+            .iter()
+            .any(|entry| entry.name == "cache files" && !entry.is_dir)
+    );
+    assert!(
+        visible
+            .iter()
+            .any(|entry| entry.name == "source" && entry.is_dir)
+    );
+    let query = crate::query::from_panel_filter("", &facets);
+    let restored = crate::query::Query::parse(&query.to_expression(), query.mode).unwrap();
+    assert_eq!(
+        restored.predicates,
+        [crate::query::Predicate::ExcludeDirGlob(
+            "cache files".into()
+        )]
+    );
+}
+
+#[test]
+fn excluded_name_filter_composes_with_name_matching_and_retains_directories() {
+    let mut panel = panel_with(vec![
+        entry("report.txt", false, 1),
+        entry("report.TMP", false, 1),
+        entry("report.bak", true, 0),
+        entry("report.old draft", false, 1),
+        entry("other.txt", false, 1),
+    ]);
+    panel.set_search_query("glob:report.*");
+    let facets = FacetSet {
+        excluded_names: vec!["*.tmp".into(), "*.bak".into(), "*.old draft".into()].into(),
+        ..Default::default()
+    };
+    panel.set_facets(facets.clone());
+    let query = crate::query::from_panel_filter(panel.search_query(), &facets);
+    let restored = crate::query::Query::parse(&query.to_expression(), query.mode).unwrap();
+    assert_eq!(restored, query);
+    for (name, expected) in [
+        ("report.txt", true),
+        ("report.TMP", false),
+        ("report.bak", true),
+        ("report.old draft", false),
+        ("other.txt", false),
+    ] {
+        let row = panel.entries().iter().find(|row| row.name == name).unwrap();
+        assert_eq!(
+            (0..panel.filtered_count())
+                .any(|index| panel.filtered_get(index).unwrap().name == name),
+            expected
+        );
+        assert_eq!(restored.matches(row, SystemTime::UNIX_EPOCH), expected);
+    }
+}
+
+#[test]
+fn paused_filters_resume_without_losing_the_query_or_selection() {
+    let mut panel = panel_with(vec![entry("a.txt", false, 1), entry("b.bin", false, 1)]);
+    let selected = panel.entries()[1].path.clone();
+    panel.toggle_select(selected);
+    panel.set_search_query("glob:*.txt");
+    assert_eq!(panel.filtered_count(), 1);
+
+    panel.toggle_filter_pause();
+    assert!(panel.filters_paused());
+    assert_eq!(panel.filtered_count(), 2);
+    assert_eq!(panel.search_query(), "glob:*.txt");
+    assert_eq!(panel.selected_count(), 1);
+
+    panel.toggle_filter_pause();
+    assert_eq!(panel.filtered_count(), 1);
+    panel.toggle_filter_pause();
+    panel.set_search_query("glob:*.bin");
+    assert!(!panel.filters_paused());
+    assert_eq!(panel.filtered_get(0).unwrap().name, "b.bin");
+    assert_eq!(panel.selected_count(), 1);
+}
+
+#[test]
+fn filter_navigation_wraps_over_visible_entries_only() {
+    let mut panel = panel_with(vec![
+        entry("a.txt", false, 1),
+        entry("b.bin", false, 1),
+        entry("c.txt", false, 1),
+    ]);
+    panel.set_search_query("glob:*.txt");
+    panel.set_cursor(0);
+    for (forward, expected) in [(true, "a.txt"), (false, "c.txt"), (true, "a.txt")] {
+        panel.step_filter_match(forward);
+        assert_eq!(panel.cursor_entry().unwrap().name, expected);
+        assert!(panel.scroll_to_cursor());
+    }
+    panel.set_search_query("glob:*.missing");
+    panel.step_filter_match(true);
+    assert!(panel.cursor_entry().is_none());
+}
+
+#[test]
 fn type_ahead_jumps_by_prefix_then_substring() {
     let mut p = panel_with(vec![
         entry("apple.txt", false, 1),
@@ -4123,7 +4236,7 @@ fn select_largest_ignores_files_hidden_by_the_filter() {
 }
 
 #[test]
-fn select_same_extension_does_nothing_off_a_file_with_an_extension() {
+fn select_same_extension_requires_a_file_and_supports_empty_extensions() {
     let mut p = panel_with(with_extensions(vec![
         entry("box", true, 0),
         entry("Makefile", false, 1),
@@ -4131,11 +4244,16 @@ fn select_same_extension_does_nothing_off_a_file_with_an_extension() {
         entry("b.rs", false, 1),
     ]));
     p.sort_entries(); // box, a.rs, b.rs, Makefile
-    for (row, what) in [(0, ".."), (1, "a folder"), (4, "an extension-less file")] {
+    for (row, what) in [(0, ".."), (1, "a folder")] {
         p.set_cursor(row);
         assert_eq!(p.select_same_extension_as_cursor(), 0, "cursor on {what}");
         assert!(p.selection_is_empty(), "cursor on {what}");
     }
+    p.set_cursor(4);
+    assert_eq!(p.select_same_extension_as_cursor(), 1);
+    assert_eq!(selected_names(&p), ["Makefile".to_string()].into());
+    assert_eq!(p.deselect_same_extension_as_cursor(), 1);
+    assert!(p.selection_is_empty());
 }
 
 #[test]

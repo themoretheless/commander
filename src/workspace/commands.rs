@@ -101,11 +101,16 @@ impl Workspace {
         }
     }
 
-    pub(super) fn cursor_page_down(&mut self) {
+    pub(super) fn move_cursor_page(&mut self, down: bool, half: bool) {
         let panel = self.active_panel();
         let page = panel.page_rows().max(1);
-        let max = panel.filtered_count();
-        panel.set_cursor((panel.cursor() + page).min(max));
+        let step = if half { page.div_ceil(2) } else { page };
+        let cursor = if down {
+            panel.cursor().saturating_add(step).min(panel.filtered_count())
+        } else {
+            panel.cursor().saturating_sub(step)
+        };
+        panel.set_cursor(cursor);
         panel.set_scroll_to_cursor(true);
     }
 
@@ -261,6 +266,7 @@ impl Workspace {
     }
 
     pub(super) fn toggle_preview_pane(&mut self) {
+        self.inactive_panel_mut().preview_pinned = false;
         if self.inactive_panel().preview.is_some() {
             self.inactive_panel_mut().preview = None;
         } else {
@@ -290,7 +296,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn open_cursor_folder_in_other_pane(&mut self) {
+    pub(super) fn open_cursor_folder_in_pane(&mut self, destination: ActivePanel) {
         if self.pending_op.is_some() {
             return;
         }
@@ -300,10 +306,60 @@ impl Workspace {
             .filter(|entry| entry.is_dir)
             .map(|entry| entry.path.clone())
         {
-            let other = self.inactive_panel_mut();
-            other.preview = None;
-            other.navigate_to(target);
+            let panel = match destination {
+                ActivePanel::Left => &mut self.left,
+                ActivePanel::Right => &mut self.right,
+            };
+            panel.preview = None;
+            panel.navigate_to(target);
         }
+    }
+
+    pub(super) fn folder_return_point(&mut self, command: Command) {
+        if self.pending_op.is_some() {
+            return;
+        }
+        if command == Command::SetReturnPoint {
+            let path = self.active_panel_ref().current_path.clone();
+            self.set_folder_return_point(self.active, path);
+        } else {
+            self.go_to_folder_return_point(self.active);
+        }
+    }
+
+    pub(crate) fn go_to_folder_return_point(&mut self, side: ActivePanel) -> bool {
+        if self.pending_op.is_some() {
+            return false;
+        }
+        let panel = match side {
+            ActivePanel::Left => &mut self.left,
+            ActivePanel::Right => &mut self.right,
+        };
+        let path = panel.return_point.clone();
+        if path == panel.current_path {
+            return false;
+        }
+        if !path.is_dir() {
+            self.notice("The return point is unavailable".into());
+            return false;
+        }
+        panel.preview = None;
+        panel.navigate_to(path);
+        true
+    }
+
+    pub(crate) fn set_folder_return_point(&mut self, side: ActivePanel, path: PathBuf) -> bool {
+        if self.pending_op.is_some() || !path.is_absolute() {
+            return false;
+        }
+        let panel = match side {
+            ActivePanel::Left => &mut self.left,
+            ActivePanel::Right => &mut self.right,
+        };
+        let message = format!("Return point set to {}", path.display());
+        panel.return_point = path;
+        self.notice(message);
+        true
     }
 
     pub(super) fn go_home_or_root(&mut self, cmd: Command) {
@@ -330,22 +386,16 @@ impl Workspace {
         }
     }
 
-    pub(super) fn align_panes(&mut self, cmd: Command) {
+    pub(super) fn align_panes(&mut self, side: ActivePanel) {
         if self.pending_op.is_some() || self.deletes.is_active() || self.has_any_pending_ui_modal()
         {
             return;
         }
-        let pull = cmd == Command::MatchOtherPane;
-        let target = if pull {
-            self.inactive_panel().current_path.clone()
-        } else {
-            self.active_panel_ref().current_path.clone()
+        let (source, destination) = match side {
+            ActivePanel::Left => (&self.right, &mut self.left),
+            ActivePanel::Right => (&self.left, &mut self.right),
         };
-        let destination = if pull {
-            self.active_panel()
-        } else {
-            self.inactive_panel_mut()
-        };
+        let target = source.current_path.clone();
         if destination.current_path != target {
             destination.preview = None;
             destination.navigate_to(target);
@@ -413,9 +463,13 @@ impl Workspace {
 
     pub(super) fn sort_active_panel(&mut self, cmd: Command) {
         let (column, label) = match cmd {
+            Command::SortByNameLength => (crate::panel::SortColumn::NameLength, "filename byte length"),
             Command::SortByStem => (crate::panel::SortColumn::Stem, "name without extension"),
             Command::SortByName => (crate::panel::SortColumn::Name, "name"),
             Command::SortByHardLinks => (crate::panel::SortColumn::HardLinks, "hard-link count"),
+            Command::SortByOwner => (crate::panel::SortColumn::Owner, "owner ID"),
+            Command::SortByGroup => (crate::panel::SortColumn::Group, "group ID"),
+            Command::SortByPermissions => (crate::panel::SortColumn::Permissions, "permissions"),
             Command::SortByInode => (crate::panel::SortColumn::Inode, "inode"),
             Command::SortByAllocated => (crate::panel::SortColumn::Allocated, "allocated size"),
             Command::SortBySize => (crate::panel::SortColumn::Size, "size"),
@@ -472,9 +526,14 @@ impl Workspace {
         let ext = self
             .active_panel_ref()
             .cursor_entry()
-            .filter(|entry| !entry.is_dir && !entry.extension.is_empty())
+            .filter(|entry| !entry.is_dir)
             .map(|entry| entry.extension.clone());
         let message = match ext {
+            Some(ext) if ext.is_empty() => smart_select_message(
+                self.active_panel().select_same_extension_as_cursor(),
+                ("file without an extension", "files without extensions"),
+                "No more files without extensions to select here",
+            ),
             Some(ext) => {
                 let added = self.active_panel().select_same_extension_as_cursor();
                 let (one, many) = (format!(".{ext} file"), format!(".{ext} files"));
@@ -484,7 +543,7 @@ impl Workspace {
                     &format!("No more .{ext} files to select here"),
                 )
             }
-            None => "Highlight a file with an extension first".to_string(),
+            None => "Highlight a file first".to_string(),
         };
         self.notice(message);
     }

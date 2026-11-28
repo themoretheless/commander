@@ -1,4 +1,7 @@
 //! Frozen per-tab Back/Forward menus; opening them performs no filesystem work.
+use super::miller_browser::{
+    FolderLocationAction, FolderOrigin, FolderTabRequest, folder_tab_actions_with_location,
+};
 use super::*;
 
 #[derive(Clone)]
@@ -23,6 +26,8 @@ pub(super) fn history_menu(
     tab_revision: u64,
     side: &str,
     back: bool,
+    request: &mut Option<FolderTabRequest>,
+    location: &mut Option<FolderLocationAction>,
 ) {
     let key = response.id.with("history-menu-binding");
     let capture = |panel: &PanelState| Binding {
@@ -66,7 +71,9 @@ pub(super) fn history_menu(
                             format!("{}  {}", index + 1, path.to_string_lossy().escape_debug());
                         let row = ui
                             .add_enabled(valid, egui::Button::new(&label).truncate())
-                            .on_hover_text(&label);
+                            .on_hover_text(format!(
+                                "{label}\nMiddle-click for a background tab. Right-click for folder actions"
+                            ));
                         #[cfg(any(test, feature = "visual-qa"))]
                         ui.ctx().data_mut(|d| {
                             d.insert_temp(
@@ -76,7 +83,29 @@ pub(super) fn history_menu(
                         });
                         #[cfg(not(any(test, feature = "visual-qa")))]
                         let _ = side;
-                        if row.clicked() && binding.matches(panel, tab_revision) {
+                        let mut row_request = None;
+                        let mut row_location = None;
+                        if binding.matches(panel, tab_revision) {
+                            folder_tab_actions_with_location(
+                                &row,
+                                &binding.owner,
+                                binding.generation,
+                                path,
+                                FolderOrigin::History {
+                                    revision: binding.tab_revision,
+                                    index,
+                                },
+                                &mut row_request,
+                                Some(&mut row_location),
+                            );
+                        }
+                        if row_request.is_some() {
+                            *request = row_request;
+                            ui.close();
+                        } else if row_location.is_some() {
+                            *location = row_location;
+                            ui.close();
+                        } else if row.clicked() && binding.matches(panel, tab_revision) {
                             panel.go_to_history(&binding.trail, index);
                             ui.close();
                         }
@@ -123,7 +152,32 @@ mod tests {
 
     #[test]
     fn history_menu_pointer_selects_the_original_slot_and_refuses_a_stale_popup() {
-        for stale in [false, true] {
+        for (stale, button, action) in [
+            (false, egui::PointerButton::Primary, None),
+            (true, egui::PointerButton::Primary, None),
+            (false, egui::PointerButton::Middle, None),
+            (true, egui::PointerButton::Middle, None),
+            (
+                false,
+                egui::PointerButton::Secondary,
+                Some("Open in new tab"),
+            ),
+            (
+                false,
+                egui::PointerButton::Secondary,
+                Some("Open in background tab"),
+            ),
+            (
+                false,
+                egui::PointerButton::Secondary,
+                Some("Copy folder link"),
+            ),
+            (
+                true,
+                egui::PointerButton::Secondary,
+                Some("Copy folder link"),
+            ),
+        ] {
             let root = TempDir::new();
             let a = root.dir("a");
             let b = root.dir("b");
@@ -136,6 +190,8 @@ mod tests {
             let mut time = 0.0;
             let mut frame = |panel: &mut PanelState, events| {
                 time += 0.1;
+                let mut request = None;
+                let mut location = None;
                 crate::testutil::discard_egui_output(ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
@@ -151,9 +207,18 @@ mod tests {
                         ui.ctx().data_mut(|d| {
                             d.insert_temp(egui::Id::new("history-test-button"), response.rect)
                         });
-                        history_menu(&response, panel, 7, "left", true);
+                        history_menu(
+                            &response,
+                            panel,
+                            7,
+                            "left",
+                            true,
+                            &mut request,
+                            &mut location,
+                        );
                     },
                 ));
+                (request, location)
             };
             let pointer = |pos, button, pressed| {
                 vec![
@@ -193,17 +258,61 @@ mod tests {
                 })
                 .unwrap()
                 .center();
-            if stale {
+            if stale && action.is_none() {
                 panel.navigate_to(changed.clone());
             }
-            frame(
-                &mut panel,
-                pointer(target, egui::PointerButton::Primary, true),
-            );
-            frame(
-                &mut panel,
-                pointer(target, egui::PointerButton::Primary, false),
-            );
+            let pressed = frame(&mut panel, pointer(target, button, true));
+            let released = frame(&mut panel, pointer(target, button, false));
+            let mut request = released.0.or(pressed.0);
+            let mut location = released.1.or(pressed.1);
+            if let Some(label) = action {
+                assert!(request.is_none());
+                frame(&mut panel, vec![]);
+                let path = root.path().to_path_buf();
+                let pos = ctx
+                    .data(|d| {
+                        d.get_temp::<egui::Rect>(egui::Id::new(("miller-open-menu", &path, label)))
+                    })
+                    .expect("history context action should be visible")
+                    .center();
+                if stale {
+                    panel.navigate_to(changed.clone());
+                }
+                let pressed = frame(&mut panel, pointer(pos, egui::PointerButton::Primary, true));
+                let released = frame(
+                    &mut panel,
+                    pointer(pos, egui::PointerButton::Primary, false),
+                );
+                request = released.0.or(pressed.0);
+                location = released.1.or(pressed.1);
+            }
+            if action == Some("Copy folder link") {
+                assert!(request.is_none());
+                assert_eq!(
+                    location,
+                    (!stale).then(|| FolderLocationAction::Copy(root.path().into(), true))
+                );
+                assert_eq!(panel.current_path, if stale { changed } else { b });
+                assert!(!panel.can_go_forward());
+                continue;
+            }
+            assert!(location.is_none());
+            if !stale && (button == egui::PointerButton::Middle || action.is_some()) {
+                let request = request.expect("history tab action should create a request");
+                assert_eq!(request.folder, root.path());
+                assert_eq!(
+                    request.origin,
+                    FolderOrigin::History {
+                        revision: 7,
+                        index: 0
+                    }
+                );
+                assert_eq!(request.activate, action == Some("Open in new tab"));
+                assert_eq!(panel.current_path, b);
+                assert!(!panel.can_go_forward());
+                continue;
+            }
+            assert!(request.is_none());
             frame(&mut panel, vec![]);
             assert_eq!(
                 panel.current_path,

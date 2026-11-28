@@ -15,6 +15,7 @@ pub enum DirInputError {
     Unavailable,
     UnsupportedTilde,
     UnclosedQuote,
+    InvalidFileUrl,
 }
 
 impl fmt::Display for DirInputError {
@@ -26,6 +27,7 @@ impl fmt::Display for DirInputError {
             Self::Unavailable => "Path cannot be accessed",
             Self::UnsupportedTilde => "~user expansion is not supported",
             Self::UnclosedQuote => "Close the path with the same quote character",
+            Self::InvalidFileUrl => "Enter a valid local file URL",
         })
     }
 }
@@ -76,9 +78,79 @@ pub fn path_input_text(input: &str) -> Result<&str, DirInputError> {
     Ok(text)
 }
 
+pub(crate) fn is_file_url(input: &str) -> bool {
+    input
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+}
+
+/// A drive path in a file URL must survive ordinary Win32 path parsing.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_file_url_tail_is_valid(tail: &str) -> bool {
+    tail.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .all(|part| {
+            let base = part
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(' ')
+                .to_ascii_uppercase();
+            let device = matches!(
+                base.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            ) || ["COM", "LPT"].iter().any(|&prefix| {
+                base.strip_prefix(prefix).is_some_and(|suffix| {
+                    matches!(
+                        suffix,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                })
+            });
+            !device
+                && !part.starts_with(' ')
+                && !part.ends_with([' ', '.'])
+                && !part.contains(['<', '>', ':', '"', '|', '?', '*'])
+                && !part.chars().any(|ch| ch <= '\u{1f}')
+        })
+}
+
+pub(crate) fn parse_local_file_url(input: &str) -> Result<PathBuf, DirInputError> {
+    let error = DirInputError::InvalidFileUrl;
+    let bytes = crate::bookmark_exchange::decode_local_file_uri_bytes(input).map_err(|_| error)?;
+    if bytes.contains(&0) {
+        return Err(error);
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    };
+    #[cfg(windows)]
+    let path = {
+        let [b'/', drive, b':', b'/', ..] = bytes.as_slice() else {
+            return Err(error);
+        };
+        if !drive.is_ascii_alphabetic() {
+            return Err(error);
+        }
+        let path = std::str::from_utf8(&bytes[1..]).map_err(|_| error)?;
+        if !windows_file_url_tail_is_valid(&path[3..]) {
+            return Err(error);
+        }
+        PathBuf::from(path.replace('/', "\\"))
+    };
+    #[cfg(not(any(unix, windows)))]
+    let path = PathBuf::from(String::from_utf8(bytes).map_err(|_| error)?);
+    path.is_absolute().then_some(path).ok_or(error)
+}
+
 /// Parse go-to-path input without touching the filesystem or canonicalizing it.
 pub fn parse_dir_input(input: &str, home: &Path) -> Result<PathBuf, DirInputError> {
     let trimmed = path_input_text(input)?;
+    if is_file_url(input.trim_start()) {
+        return parse_local_file_url(trimmed);
+    }
     if trimmed.starts_with('~') && trimmed != "~" && !trimmed.starts_with("~/") {
         return Err(DirInputError::UnsupportedTilde);
     }
@@ -94,8 +166,18 @@ pub fn parse_dir_input(input: &str, home: &Path) -> Result<PathBuf, DirInputErro
     Ok(expanded)
 }
 
+#[derive(Debug)]
+pub enum ProbedLocation {
+    Folder(PathBuf),
+    Entry(PathBuf),
+}
+
 pub trait DirectoryProbePort: Send + Sync {
     fn probe(&self, path: &Path) -> Result<PathBuf, DirInputError>;
+
+    fn probe_location(&self, path: &Path) -> Result<ProbedLocation, DirInputError> {
+        self.probe(path).map(ProbedLocation::Folder)
+    }
 }
 
 pub struct FsDirectoryProbe;
@@ -115,6 +197,27 @@ impl DirectoryProbePort for FsDirectoryProbe {
         }
         std::fs::canonicalize(path).map_err(|_| DirInputError::Unavailable)
     }
+
+    fn probe_location(&self, path: &Path) -> Result<ProbedLocation, DirInputError> {
+        match self.probe(path) {
+            Ok(folder) => Ok(ProbedLocation::Folder(folder)),
+            Err(DirInputError::NotDirectory | DirInputError::Missing)
+                if std::fs::symlink_metadata(path).is_ok() =>
+            {
+                Ok(ProbedLocation::Entry(path.to_path_buf()))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+pub(crate) fn rename_suffix(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let extension = path.extension()?.to_str()?;
+    if extension.is_empty() {
+        return None;
+    }
+    Some(&name[name.len() - extension.len() - 1..])
 }
 
 /// Validate a proposed basename against an exact sibling-name snapshot.
@@ -439,5 +542,29 @@ mod tests {
             FsDirectoryProbe.probe(Path::new("\0")),
             Err(DirInputError::Unavailable)
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn go_to_path_accepts_local_file_urls_and_preserves_native_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let home = Path::new("/home");
+        let path = parse_dir_input(" FILE://localhost/work/My%20Project%23%FF ", home).unwrap();
+        assert_eq!(path.as_os_str().as_bytes(), b"/work/My Project#\xff");
+        for url in ["file://server/work", "file:///work/%ZZ", "file:///work/%00"] {
+            assert_eq!(
+                parse_dir_input(url, home),
+                Err(DirInputError::InvalidFileUrl)
+            );
+        }
+    }
+    #[test]
+    fn windows_file_url_tail_preserves_ordinary_names_and_refuses_devices() {
+        for path in ["", "/My Project #1/Отчёты", r"\data\.config", "COM10/report"] {
+            assert!(windows_file_url_tail_is_valid(path), "{path:?}");
+        }
+        for path in ["folder./child", "folder /child", " NUL", "aux.txt", "COM¹/file", "data:stream", "a/../b"] {
+            assert!(!windows_file_url_tail_is_valid(path), "{path:?}");
+        }
     }
 }

@@ -23,6 +23,8 @@ pub enum Command {
     CursorPageUp,
     /// Move down by one visible page.
     CursorPageDown,
+    CursorHalfPageUp,
+    CursorHalfPageDown,
     /// Move the cursor by `n` rows (negative = up, positive = down),
     /// clamped to the filtered view. Driven by the vim-style `j`/`k` chords,
     /// with an optional leading count (e.g. `5j`).
@@ -44,6 +46,8 @@ pub enum Command {
     GoUp,
     GoHome,
     GoRoot,
+    SetReturnPoint,
+    GoToReturnPoint,
     /// Cmd+[: walk back through this panel's directory history.
     JumpBack,
     /// Cmd+]: walk forward again after a [`JumpBack`](Command::JumpBack).
@@ -57,6 +61,7 @@ pub enum Command {
     BookmarkSelectedFolders,
     OpenFavorites,
     OpenTabs,
+    OpenClosedTabs,
     SortFavorites(crate::bookmarks::FavoriteOrder),
     ImportFavoritesGtk,
     ExportFavoritesGtk,
@@ -71,13 +76,25 @@ pub enum Command {
     /// F3: open/close preview in the other panel.
     TogglePreview,
     RequestCopy,
+    DuplicateSelection,
     RequestMove,
+    StageFilesForCopy,
+    StageFilesForMove,
+    PasteStagedFiles,
+    PasteStagedFilesOverwrite,
+    PasteStagedFilesFollowLinks,
+    LinkStagedFiles,
+    RelativeLinkStagedFiles,
+    HardLinkStagedFiles,
+    ClearStagedFiles,
     CreateDir,
     CreateDirOther,
     CreateEmptyFile,
+    BatchCreate,
     RequestDelete,
     /// F2 / Cmd+R: rename the entry under the cursor.
     BeginRename,
+    BeginRenameKeepExtension,
     /// Cmd+Shift+R: open the batch-rename studio for the selection.
     BeginBatchRename,
     /// Cmd+Shift+S: open the directory-synchronisation sheet.
@@ -85,8 +102,10 @@ pub enum Command {
     /// Cmd+E: point the inactive panel at the active panel's directory.
     EqualizePanels,
     MatchOtherPane,
+    MatchPaneToOpposite(crate::workspace::ActivePanel),
     /// Cmd+U: swap the left and right panels.
     SwapPanels,
+    SwapVisibleTabs,
     /// Cmd+G: open the select-by-mask input.
     BeginSelectMask,
     /// Open the run-command / open-with bar for the current selection.
@@ -116,6 +135,8 @@ pub enum Command {
     DiskTreemap,
     /// Cmd+F: open the recursive find sheet.
     BeginFind,
+    FindWithPaneFilter,
+    FindInFolderWithPaneFilter,
     FindCursorHardlinks,
     /// Cmd+Shift+F: move keyboard focus into the active pane's filter box.
     FocusFilter,
@@ -125,6 +146,8 @@ pub enum Command {
     OpenProjectCollections,
     /// Cmd+Shift+C: copy the selection's full path(s) to the clipboard.
     CopyPath,
+    CopyPathForwardSlash,
+    CopyPathBackslash,
     /// Copy the selection's file name(s).
     CopyName,
     CopyNameWithoutExtension,
@@ -132,6 +155,8 @@ pub enum Command {
     CopyFileDetails,
     /// Copy the selection's parent directory path(s).
     CopyParentPath,
+    CopyParentFileUrl,
+    CopyParentPathWithSeparator,
     CopyFolderPath,
     CopyFolderUrl,
     /// Copy the selection as `file://` URL(s).
@@ -146,6 +171,7 @@ pub enum Command {
     SelectSameNamed,
     /// Select active-panel entries that have no same-named entry in the other.
     SelectOnlyHere,
+    SelectNewerOrUniqueBoth(crate::panel::SelectionTarget),
     /// Select entries present in both panels but differing in size/mtime.
     SelectDiffering,
     /// Select entries present in both panels with identical size and mtime.
@@ -168,6 +194,14 @@ pub enum Command {
     ToggleTheme,
     ShowListView,
     ShowIconsView,
+    ToggleAbsoluteDates,
+    ToggleExactSizes,
+    CopyListingColumnsToOtherPane,
+    SaveListingColumns(usize),
+    ApplyListingColumns(usize),
+    ApplyListingColumnsToBoth(usize),
+    ApplyListingColumnsToPaneTabs(usize),
+    ResetListingColumns,
     NewTab,
     CloseTab,
     PinTab,
@@ -175,6 +209,7 @@ pub enum Command {
     ProtectTab,
     UnprotectTab,
     ReopenClosedTab,
+    ReopenOtherPaneClosedTab,
     EditPermissions,
     EditTimestamps,
     NextTab,
@@ -188,10 +223,20 @@ pub enum Command {
     OpenSelectedFoldersBackgroundTabs,
     /// Navigate the other pane to the highlighted folder without moving focus.
     OpenFolderOtherPane,
+    OpenFolderInPane(crate::workspace::ActivePanel),
     CopyTabsToOther,
+    CopyOpenTabPaths,
+    DuplicateActiveTab,
+    CopyActiveTabToOther,
+    ShowActiveFolderInOtherPane,
+    MoveActiveTabToOther,
     MoveTabLeft,
     MoveTabRight,
     CloseDuplicateTabs,
+    CloseDuplicateTabsBothPanes,
+    SortTabsByTitle,
+    SortTabsByPath,
+    GroupProtectedTabs,
     CloseOtherTabs,
     CloseTabsLeft,
     CloseTabsRight,
@@ -205,6 +250,26 @@ pub enum Command {
     /// Open interrupted-operation recovery, rollback, and staging cleanup.
     OpenRecoveryCenter,
     ToggleHidden,
+    ResetFolderView,
+    CopyFilterToOtherPane,
+    ClearPaneFilters,
+    TogglePaneFilterPause,
+    FilterByCursorExtension,
+    AddCursorExtensionToFilter,
+    ExcludeCursorExtension,
+    AddCursorExtensionToExclusions,
+    FilterByCursorStem,
+    #[cfg(unix)]
+    FilterByCursorOwner,
+    #[cfg(unix)]
+    FilterByCursorGroup,
+    #[cfg(unix)]
+    FilterByCursorPermissions,
+    FilterBySelectedExtensions,
+    ExcludeSelectedExtensions,
+    ExcludeCursorFolder,
+    ExcludeCursorFile,
+    ExcludeSelectedNames,
     /// Toggle whether folders are pinned to the top of the active listing.
     ToggleFoldersFirst,
     ToggleFoldersByName,
@@ -214,10 +279,15 @@ pub enum Command {
     /// Sort the active panel by name (again: flip the order).
     SortByName,
     SortByStem,
+    SortByNameLength,
+    ShuffleListing,
     /// Sort the active panel by size (again: flip the order).
     SortBySize,
     SortByAllocated,
     SortByInode,
+    SortByPermissions,
+    SortByOwner,
+    SortByGroup,
     SortByHardLinks,
     /// Sort the active panel by modification time (again: flip the order).
     SortByModified,
@@ -238,6 +308,8 @@ pub enum Command {
     SelectCursorHardlinks,
     /// Select files sharing the cursor file's extension.
     SelectLikeCursor,
+    SelectLikeSelectedExtensions,
+    SelectLikeSelectedStems,
     DeselectLikeCursor,
     SelectSameStem,
     DeselectSameStem,
@@ -322,9 +394,12 @@ pub struct CommandContext {
     pub active_tab_protected: bool,
     pub active_tab_pinned: bool,
     pub other_tab_count: usize,
+    pub can_show_active_folder_in_other_pane: bool,
     pub active_tab_index: usize,
     pub duplicate_tabs: usize,
+    pub duplicate_tabs_in_either_pane: bool,
     pub closed_tabs: usize,
+    pub other_closed_tabs: usize,
     pub closable_tabs_left: usize,
     pub closable_tabs_right: usize,
     pub visible_files: usize,
@@ -333,6 +408,8 @@ pub struct CommandContext {
     pub cursor_has_regular_identity: bool,
     pub other_entries: usize,
     pub picked_entries: usize,
+    pub has_staged_files: bool,
+    pub has_staged_copy: bool,
     pub selected_entries: usize,
     pub local_selected_entries: usize,
     pub selected_visible_files: usize,
@@ -348,8 +425,8 @@ pub struct CommandContext {
     pub cursor_selected: bool,
     pub cursor_is_dir: bool,
     pub cursor_is_file: bool,
-    pub cursor_is_symlink: bool,
     pub cursor_has_extension: bool,
+    pub cursor_is_symlink: bool,
     pub can_go_up: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
@@ -406,9 +483,13 @@ pub enum CommandPredicate {
     ConfirmationClosed,
     TransferQueueIdle,
     HasPickedEntry,
+    HasLocalPickedEntry,
+    HasStagedFiles,
+    HasStagedCopy,
     HasCursorEntry,
     CursorIsDirectory,
     CursorIsFile,
+    CursorHasExtension,
     CursorIsSymlink,
     HasTransferSource,
     CanUndo,
@@ -428,7 +509,6 @@ pub enum CommandPredicate {
     HasSelectedVisibleFolder,
     HasOtherEntry,
     HasListingEntry,
-    CursorHasExtension,
     CanGoBack,
     CanGoForward,
     CanGoUp,
@@ -439,6 +519,8 @@ pub enum CommandPredicate {
     CanAddTab,
     CanAddSelectedFolderTabs,
     CanCopyTabsToOther,
+    CanAddOtherTab,
+    CanShowActiveFolderInOtherPane,
     CanCloseTab,
     ActiveTabUnprotected,
     ActiveTabProtected,
@@ -447,7 +529,9 @@ pub enum CommandPredicate {
     CanMoveTabLeft,
     CanMoveTabRight,
     HasDuplicateTabs,
+    HasDuplicateTabsInEitherPane,
     HasClosedTab,
+    HasOtherClosedTab,
     HasClosableTabLeft,
     HasClosableTabRight,
     HasClosableOtherTab,
@@ -481,6 +565,14 @@ impl CommandPredicate {
             Self::CanAddTab => (
                 context.tab_count < crate::workspace::tabs::MAX_TABS,
                 "This pane already has eight tabs",
+            ),
+            Self::CanShowActiveFolderInOtherPane => (
+                context.can_show_active_folder_in_other_pane,
+                "The other pane needs an existing matching tab or room for a new tab",
+            ),
+            Self::CanAddOtherTab => (
+                context.other_tab_count < crate::workspace::tabs::MAX_TABS,
+                "The other pane already has eight tabs",
             ),
             Self::CanCopyTabsToOther => (
                 context.tab_count > 0
@@ -535,9 +627,17 @@ impl CommandPredicate {
                 context.closable_tabs_left > 0 || context.closable_tabs_right > 0,
                 "No other unprotected folder tabs",
             ),
+            Self::HasOtherClosedTab => (
+                context.other_closed_tabs > 0,
+                "The other pane has no closed tabs",
+            ),
             Self::HasClosedTab => (
                 context.closed_tabs > 0,
                 "No recently closed folder tabs in this pane",
+            ),
+            Self::HasDuplicateTabsInEitherPane => (
+                context.duplicate_tabs_in_either_pane,
+                "Neither pane has duplicate folder tabs that can be closed",
             ),
             Self::HasDuplicateTabs => (
                 context.duplicate_tabs > 0,
@@ -557,9 +657,17 @@ impl CommandPredicate {
             Self::ConfirmationClosed => (!context.pending_operation, PENDING_REASON),
             Self::TransferQueueIdle => (!context.transfer_queue_busy, QUEUE_REASON),
             Self::HasPickedEntry => (context.picked_entries > 0, PICK_REASON),
+            Self::HasLocalPickedEntry => (
+                context.selected_entries > 0
+                    || (context.local_selected_entries == 0 && context.cursor_entry),
+                "Select or highlight an item in this folder",
+            ),
+            Self::HasStagedFiles => (context.has_staged_files, "No files are staged"),
+            Self::HasStagedCopy => (context.has_staged_copy, "Stage files for copy first"),
             Self::HasCursorEntry => (context.cursor_entry, CURSOR_REASON),
             Self::CursorIsDirectory => (context.cursor_is_dir, "Highlight a destination folder"),
             Self::CursorIsSymlink => (context.cursor_is_symlink, "Highlight a symbolic link"),
+            Self::CursorHasExtension => (context.cursor_has_extension, "Highlight a file with an extension"),
             Self::CursorIsFile => (
                 context.cursor_is_file,
                 "Highlight a ZIP, TAR or tar.gz file",
@@ -570,7 +678,7 @@ impl CommandPredicate {
             ),
             Self::CanUndo => (context.can_undo, "Nothing to undo"),
             Self::CanRedo => (context.can_redo, "Nothing to redo"),
-            Self::CanDiff => (context.can_diff, "Select two files or a matching file pair"),
+            Self::CanDiff => (context.can_diff, "Select two files or place a cursor on a file in each pane"),
             Self::PreviewTarget => (
                 context.preview_open || context.cursor_is_file,
                 "Highlight a file to preview",
@@ -611,10 +719,6 @@ impl CommandPredicate {
             ),
             Self::HasOtherEntry => (context.other_entries > 0, "The other panel is empty"),
             Self::HasListingEntry => (context.listing_entries > 0, VISIBLE_REASON),
-            Self::CursorHasExtension => (
-                context.cursor_has_extension,
-                "Highlight a file with an extension",
-            ),
             Self::CanGoBack => (context.can_go_back, "No earlier folder in history"),
             Self::CanGoForward => (context.can_go_forward, "No later folder in history"),
             Self::CanGoUp => (context.can_go_up, "Already at the filesystem root"),
@@ -681,7 +785,6 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
     const VISIBLE: &[P] = &[P::HasVisibleEntry];
     const COMPARE: &[P] = &[P::HasVisibleEntry, P::HasOtherEntry];
     const VISIBLE_FILES: &[P] = &[P::HasVisibleFile];
-    const EXTENSION: &[P] = &[P::CursorHasExtension];
     const LISTING: &[P] = &[P::HasListingEntry];
     const CURSOR: &[P] = &[P::HasCursorEntry];
     // Browse archive opens the highlighted entry, not the selection.
@@ -696,8 +799,11 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
         SortFavorites(_) => &[P::ConfirmationClosed],
         CursorNextSelected => &[P::ConfirmationClosed, P::CanNextSelected],
         CursorPreviousSelected => &[P::ConfirmationClosed, P::CanPreviousSelected],
-        EqualizePanels | MatchOtherPane => &[P::ConfirmationClosed, P::PaneFoldersDiffer],
-        OpenTabs => &[P::ConfirmationClosed],
+        EqualizePanels | MatchOtherPane | MatchPaneToOpposite(_) => {
+            &[P::ConfirmationClosed, P::PaneFoldersDiffer]
+        }
+        OpenTabs | SwapVisibleTabs => &[P::ConfirmationClosed],
+        OpenClosedTabs => &[P::ConfirmationClosed, P::HasClosedTab],
         FocusLeftPanel | FocusRightPanel => &[P::ConfirmationClosed],
         SaveSelection => &[P::ConfirmationClosed, P::CanSaveSelection],
         RestoreSelection => &[P::ConfirmationClosed, P::CanRestoreSelection],
@@ -717,6 +823,10 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
         CloseTabsLeft => &[P::ConfirmationClosed, P::HasClosableTabLeft],
         CloseTabsRight => &[P::ConfirmationClosed, P::HasClosableTabRight],
         CloseDuplicateTabs => &[P::ConfirmationClosed, P::HasDuplicateTabs],
+        SortTabsByTitle | SortTabsByPath | GroupProtectedTabs => {
+            &[P::ConfirmationClosed, P::CanCloseTab]
+        }
+        CloseDuplicateTabsBothPanes => &[P::ConfirmationClosed, P::HasDuplicateTabsInEitherPane],
         EditPermissions | EditTimestamps => &[
             P::MutationsAllowed,
             P::ConfirmationClosed,
@@ -725,8 +835,16 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
             P::ActiveWritable,
             P::UnixPermissions,
         ],
+        ReopenOtherPaneClosedTab => &[
+            P::ConfirmationClosed,
+            P::CanAddOtherTab,
+            P::HasOtherClosedTab,
+        ],
         ReopenClosedTab => &[P::ConfirmationClosed, P::CanAddTab, P::HasClosedTab],
-        NewTab => &[P::ConfirmationClosed, P::CanAddTab],
+        NewTab | DuplicateActiveTab => &[P::ConfirmationClosed, P::CanAddTab],
+        MoveActiveTabToOther => &[P::ConfirmationClosed, P::CanCloseTab, P::CanAddOtherTab],
+        CopyActiveTabToOther => &[P::ConfirmationClosed, P::CanAddOtherTab],
+        ShowActiveFolderInOtherPane => &[P::ConfirmationClosed, P::CanShowActiveFolderInOtherPane],
         CopyTabsToOther => &[P::ConfirmationClosed, P::CanCopyTabsToOther],
         OpenSelectedFoldersBackgroundTabs => &[
             P::ConfirmationClosed,
@@ -736,7 +854,7 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
         OpenFolderTab | OpenFolderBackgroundTab => {
             &[P::ConfirmationClosed, P::CanAddTab, P::CursorIsDirectory]
         }
-        OpenFolderOtherPane => &[P::ConfirmationClosed, P::CursorIsDirectory],
+        OpenFolderOtherPane | OpenFolderInPane(_) => &[P::ConfirmationClosed, P::CursorIsDirectory],
         CloseTab => &[
             P::ConfirmationClosed,
             P::CanCloseTab,
@@ -744,11 +862,39 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
         ],
         NextTab | PreviousTab => &[P::ConfirmationClosed, P::CanCloseTab],
         RequestCopy => COPY,
+        DuplicateSelection => &[
+            P::MutationsAllowed,
+            P::ConfirmationClosed,
+            P::HasLocalPickedEntry,
+            P::ActiveWritable,
+        ],
         RequestMove => MOVE,
+        StageFilesForCopy => &[P::ConfirmationClosed, P::HasPickedEntry],
+        StageFilesForMove => &[P::ConfirmationClosed, P::HasPickedEntry, P::ActiveWritable],
+        PasteStagedFiles | PasteStagedFilesOverwrite => &[
+            P::MutationsAllowed,
+            P::ConfirmationClosed,
+            P::HasStagedFiles,
+            P::ActiveWritable,
+        ],
+        PasteStagedFilesFollowLinks => &[
+            P::MutationsAllowed,
+            P::ConfirmationClosed,
+            P::HasStagedCopy,
+            P::ActiveWritable,
+        ],
+        LinkStagedFiles | RelativeLinkStagedFiles | HardLinkStagedFiles => &[
+            P::MutationsAllowed,
+            P::ConfirmationClosed,
+            P::TransferQueueIdle,
+            P::HasStagedFiles,
+            P::ActiveWritable,
+        ],
+        ClearStagedFiles => &[P::ConfirmationClosed, P::HasStagedFiles],
         RequestDelete => DELETE,
         MoveIntoCursorFolder | CopyIntoCursorFolder => TRANSFER_INTO,
         CreateDir => MUTATE_ACTIVE,
-        CreateEmptyFile => &[
+        CreateEmptyFile | BatchCreate => &[
             P::MutationsAllowed,
             P::ConfirmationClosed,
             P::ActiveWritable,
@@ -756,6 +902,7 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
         CreateDirOther => &[P::MutationsAllowed, P::InactiveWritable],
         BeginSync => SYNC,
         BeginRename => RENAME,
+        BeginRenameKeepExtension => &[P::MutationsAllowed, P::CursorHasExtension, P::ActiveWritable],
         BeginBatchRename | GatherIntoFolder => MUTATE_SELECTION,
         CreateSymlink | CreateRelativeSymlink | CreateHardlink => COPY,
         BeginRunBar => RUN_SELECTION,
@@ -770,7 +917,11 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
         | CopyName
         | CopyNameWithoutExtension
         | CopyFileDetails
+        | CopyPathForwardSlash
+        | CopyPathBackslash
         | CopyParentPath
+        | CopyParentFileUrl
+        | CopyParentPathWithSeparator
         | CopyFileUrl
         | CopyShellPath
         | CopyRelativePath => PICKED,
@@ -779,6 +930,7 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
         }
         SelectVisibleSymlinks | InvertVisibleSymlinks => VISIBLE,
         DeselectVisibleSymlinks => &[P::HasSelectedVisibleEntry],
+        SelectNewerOrUniqueBoth(_) => &[],
         SelectSameNamed | SelectDiffering | SelectIdentical => COMPARE,
         SelectJunk | SelectLargest | SelectEmptyFiles | SelectVisibleFiles => VISIBLE_FILES,
         FindCursorHardlinks => &[P::ConfirmationClosed, P::CursorHasRegularIdentity],
@@ -792,7 +944,22 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
         DeselectVisibleFolders => &[P::HasSelectedVisibleFolder],
         InvertVisibleFiles => VISIBLE_FILES,
         InvertVisibleFolders => &[P::HasVisibleFolder],
-        SelectLikeCursor | DeselectLikeCursor => EXTENSION,
+        FilterByCursorStem
+        | FilterByCursorExtension
+        | AddCursorExtensionToFilter
+        | ExcludeCursorExtension
+        | AddCursorExtensionToExclusions
+        | SelectLikeCursor
+        | DeselectLikeCursor => CURSOR_FILE,
+        #[cfg(unix)]
+        FilterByCursorOwner | FilterByCursorGroup | FilterByCursorPermissions => CURSOR,
+        ExcludeCursorFile => CURSOR_FILE,
+        ExcludeSelectedNames => &[P::HasSelectedVisibleEntry],
+        ExcludeCursorFolder => &[P::CursorIsDirectory],
+        FilterBySelectedExtensions
+        | ExcludeSelectedExtensions
+        | SelectLikeSelectedExtensions
+        | SelectLikeSelectedStems => &[P::HasSelectedVisibleFile],
         SelectSameStem | DeselectSameStem => CURSOR_FILE,
         CopyListingText | CopyListingCsv | CopyListingMarkdown | CopyListingJson => LISTING,
         ToggleSelect | ExtendSelectUp | ExtendSelectDown | ExtendSelectHome | ExtendSelectEnd
@@ -803,7 +970,7 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
             &[P::ConfirmationClosed, P::HasCursorEntry, P::CursorIsSymlink]
         }
         GoUp => UP,
-        WorkspaceProfiles | GoHome | GoRoot => &[P::ConfirmationClosed],
+        WorkspaceProfiles | GoHome | GoRoot | SetReturnPoint | GoToReturnPoint => &[P::ConfirmationClosed],
         Activate => ACTIVATE,
         _ => &[],
     }
@@ -955,14 +1122,17 @@ const fn entry(
 #[rustfmt::skip]
 pub const CATALOG: &[CommandEntry] = &[
     entry("Copy to other panel", "F5", "file copy duplicate transfer send", Command::RequestCopy),
+    entry("Duplicate selection here", "", "file folder duplicate selection copy same current folder", Command::DuplicateSelection),
     entry("Move to other panel", "F6", "file move transfer relocate send", Command::RequestMove),
     entry("Move selection into highlighted folder", "Cmd+Enter", "file move selection drop highlighted cursor folder keyboard", Command::MoveIntoCursorFolder),
     entry("Copy selection into highlighted folder", "Cmd+Shift+Enter", "file copy selection drop highlighted cursor folder keyboard", Command::CopyIntoCursorFolder),
+    entry("Create files and folders from list", "", "new bulk batch create files folders paste list", Command::BatchCreate),
     entry("New empty file", "", "file create new empty text document touch txt", Command::CreateEmptyFile),
     entry("New folder", "F7", "file new folder directory mkdir create", Command::CreateDir),
     entry("New folder in other panel", "Shift+F7", "file new folder directory mkdir create opposite destination other panel", Command::CreateDirOther),
     entry("New folder with selection", "Cmd+Shift+N", "file new folder with selection gather group move into subfolder", Command::GatherIntoFolder),
     entry("Delete (to Trash)", "F8", "file delete remove trash", Command::RequestDelete),
+    entry("Rename without changing extension", "Shift+F2", "file rename basename stem keep extension", Command::BeginRenameKeepExtension),
     entry("Rename", "F2", "file rename edit name", Command::BeginRename),
     entry("Batch rename", "Cmd+Shift+R", "file batch rename bulk multi rename studio", Command::BeginBatchRename),
     entry("Synchronize panels", "Cmd+Shift+S", "panels sync synchronize mirror compare", Command::BeginSync),
@@ -971,15 +1141,30 @@ pub const CATALOG: &[CommandEntry] = &[
     entry("Disk usage map", "Cmd+Shift+M", "view disk usage map treemap size", Command::DiskTreemap),
     entry("Find hard-link aliases of cursor", "", "find search recursive hardlink hard link aliases same inode device identity cursor", Command::FindCursorHardlinks),
     entry("Find files", "Cmd+F", "file find recursive search", Command::BeginFind),
+    entry("Find in this folder with filter", "", "find search direct children current pane filter", Command::FindInFolderWithPaneFilter),
+    entry("Find recursively with filter", "", "find search recursive current pane filter", Command::FindWithPaneFilter),
     entry("Filter this pane", "Cmd+Shift+F", "filter pane narrow quick search focus", Command::FocusFilter),
     entry("Open saved search", "", "file saved search smart folder", Command::OpenSavedSearch),
     entry("Project collections", "", "project collection workspace roots virtual view", Command::OpenProjectCollections),
+    entry("Copy path with forward slashes", "", "clipboard copy full path forward slash separator", Command::CopyPathForwardSlash),
+    entry("Copy path with backslashes", "", "clipboard copy full path backslash separator", Command::CopyPathBackslash),
+    entry("Stage files for copy", "", "clipboard yank copy files paste later", Command::StageFilesForCopy),
+    entry("Stage files for move", "", "clipboard cut move files paste later", Command::StageFilesForMove),
+    entry("Paste staged files here", "", "clipboard paste transfer current folder", Command::PasteStagedFiles),
+    entry("Paste staged files and replace existing items", "", "clipboard paste overwrite conflicts current folder", Command::PasteStagedFilesOverwrite),
+    entry("Paste staged files and copy link targets", "", "clipboard paste follow symbolic symlink dereference", Command::PasteStagedFilesFollowLinks),
+    entry("Create symlinks to staged files here", "", "clipboard absolute symbolic links yank", Command::LinkStagedFiles),
+    entry("Create relative symlinks to staged files here", "", "clipboard relative symbolic links yank", Command::RelativeLinkStagedFiles),
+    entry("Create hard links to staged files here", "", "clipboard hardlink yank", Command::HardLinkStagedFiles),
+    entry("Clear staged files", "", "clipboard clear cancel cut yank", Command::ClearStagedFiles),
     entry("Copy path", "Cmd+Shift+C", "clipboard copy path", Command::CopyPath),
     entry("Copy name", "", "clipboard copy name filename", Command::CopyName),
     entry("Copy file details (TSV)", "", "clipboard copy file details columns name size modified table spreadsheet tsv", Command::CopyFileDetails),
     entry("Copy name without extension", "", "clipboard copy filename stem basename no suffix extension", Command::CopyNameWithoutExtension),
     entry("Copy current folder path", "", "clipboard copy directory current folder location path empty", Command::CopyFolderPath),
     entry("Copy current folder as file URL", "", "clipboard copy current folder directory location file url link empty", Command::CopyFolderUrl),
+    entry("Copy parent path with trailing separator", "", "clipboard copy parent directory trailing slash separator", Command::CopyParentPathWithSeparator),
+    entry("Copy parent folder link", "", "clipboard copy parent directory file URL", Command::CopyParentFileUrl),
     entry("Copy parent path", "", "clipboard copy parent folder path", Command::CopyParentPath),
     entry("Copy as file URL", "", "clipboard copy url file url", Command::CopyFileUrl),
     entry("Copy shell-escaped path", "", "clipboard copy shell escaped path", Command::CopyShellPath),
@@ -1001,6 +1186,9 @@ pub const CATALOG: &[CommandEntry] = &[
     entry("Select all", "Cmd+A", "selection select all mark all", Command::SelectAll),
     entry("Invert selection", "Cmd+Shift+I", "selection invert reverse flip", Command::InvertSelection),
     entry("Select files also in other panel", "", "selection same name matching files compare", Command::SelectSameNamed),
+    entry("Select newer or unique files in both panels", "", "selection compare directories newer unique missing both panes", Command::SelectNewerOrUniqueBoth(crate::panel::SelectionTarget::Files)),
+    entry("Select unique folders in both panels", "", "selection compare directories missing folders both panes", Command::SelectNewerOrUniqueBoth(crate::panel::SelectionTarget::Folders)),
+    entry("Select newer files and unique items in both panels", "", "selection compare directories newer files unique folders both panes", Command::SelectNewerOrUniqueBoth(crate::panel::SelectionTarget::Both)),
     entry("Select files only in this panel", "", "selection only here unique missing other panel compare diff", Command::SelectOnlyHere),
     entry("Select files differing from other panel", "", "selection differing changed modified other panel compare diff", Command::SelectDiffering),
     entry("Select files identical to other panel", "", "selection identical same equal other panel compare diff dedupe", Command::SelectIdentical),
@@ -1020,6 +1208,8 @@ pub const CATALOG: &[CommandEntry] = &[
     entry("Select hard-link aliases of cursor", "", "selection hardlink hard link aliases same inode device physical identity cursor", Command::SelectCursorHardlinks),
     entry("Select 10 largest allocated files", "", "selection largest allocated disk blocks physical storage heavy top ten", Command::SelectLargestAllocated),
     entry("Select 10 largest files", "", "selection largest biggest top size files heavy", Command::SelectLargest),
+    entry("Select more files with the same names (ignore extensions)", "", "selection expand selected names stems alternate file formats", Command::SelectLikeSelectedStems),
+    entry("Select more files with the same extensions", "", "selection expand selected file extensions suffix", Command::SelectLikeSelectedExtensions),
     entry("Select files like cursor (same extension)", "", "selection same extension like cursor type matching", Command::SelectLikeCursor),
     entry("Select files with cursor's name (ignore extension)", "", "selection same stem basename name without extension", Command::SelectSameStem),
     entry("Deselect files with cursor's name (ignore extension)", "", "selection unselect subtract same stem basename name without extension", Command::DeselectSameStem),
@@ -1060,13 +1250,38 @@ pub const CATALOG: &[CommandEntry] = &[
     entry("Apply workspace profile", "", "workspace profile apply load roots filters restore", Command::ApplyWorkspaceProfile),
     entry("Select by mask", "Cmd+G", "selection mask glob pattern wildcard", Command::BeginSelectMask),
     entry("Run command on selection", "", "run command shell open with terminal execute tool launcher", Command::BeginRunBar),
+    entry("Exclude selected names", "", "filter hide selected files folders exclude masks", Command::ExcludeSelectedNames),
+    entry("Exclude current file name", "", "filter hide file cursor exclude mask", Command::ExcludeCursorFile),
+    entry("Exclude current folder name", "", "filter hide folder directory cursor exclude mask", Command::ExcludeCursorFolder),
+    entry("Exclude selected file extensions", "", "filter hide exclude suffix extensions marked selected files", Command::ExcludeSelectedExtensions),
+    entry("Filter by selected file extensions", "", "filter suffix extensions marked selected files", Command::FilterBySelectedExtensions),
+    #[cfg(unix)]
+    entry("Filter by current entry owner", "", "filter same owner uid cursor", Command::FilterByCursorOwner),
+    #[cfg(unix)]
+    entry("Filter by current entry group", "", "filter same group gid cursor", Command::FilterByCursorGroup),
+    #[cfg(unix)]
+    entry("Filter by current entry permissions", "", "filter same permissions mode cursor", Command::FilterByCursorPermissions),
+    entry("Filter by current file name (ignore extension)", "", "filter same stem basename cursor file", Command::FilterByCursorStem),
+    entry("Add current file extension to exclusions", "", "filter exclude add hide suffix cursor file", Command::AddCursorExtensionToExclusions),
+    entry("Exclude current file extension", "", "filter hide same extension suffix cursor file", Command::ExcludeCursorExtension),
+    entry("Add current file extension to filter", "", "filter include add suffix cursor file", Command::AddCursorExtensionToFilter),
+    entry("Filter by current file extension", "", "filter same extension suffix cursor file", Command::FilterByCursorExtension),
+    entry("Pause or resume pane filters", "", "filter pause resume temporarily show all files", Command::TogglePaneFilterPause),
+    entry("Clear pane filters", "", "clear reset file filter text facets type size date", Command::ClearPaneFilters),
+    entry("Copy filter to other pane", "", "filter apply same query facets opposite panel", Command::CopyFilterToOtherPane),
+    entry("Reset folder view", "", "view reset defaults folder appearance density list", Command::ResetFolderView),
     entry("Toggle hidden files", "Cmd+H", "view hidden show hidden dotfiles invisible", Command::ToggleHidden),
     entry("Sort: folders first (toggle)", "", "sort folders first dirs top order grouping directories", Command::ToggleFoldersFirst),
     entry("Sort: case-sensitive names (toggle)", "", "sort case sensitive uppercase lowercase Unicode names ordering", Command::ToggleCaseSensitiveSort),
     entry("Sort: folders by name first (toggle)", "", "sort folders directories name first alphabetical independent files", Command::ToggleFoldersByName),
     entry("Sort: natural order (toggle)", "", "sort natural numeric ascii alphabetical order names file10", Command::ToggleNaturalSort),
+    entry("Shuffle file list", "", "sort random shuffle files folders listing", Command::ShuffleListing),
+    entry("Sort by filename byte length", "", "sort filename name length bytes longest shortest", Command::SortByNameLength),
     entry("Sort by name without extension", "", "sort stem basename name no extension suffix alphabetical order", Command::SortByStem),
     entry("Sort by name", "", "sort name alphabetical filename order a-z", Command::SortByName),
+    entry("Sort by owner ID", "", "sort owner user uid ownership", Command::SortByOwner),
+    entry("Sort by group ID", "", "sort group gid ownership", Command::SortByGroup),
+    entry("Sort by permissions", "", "sort permissions unix octal mode access bits", Command::SortByPermissions),
     entry("Sort by inode", "", "sort inode device filesystem identity hard links aliases number", Command::SortByInode),
     entry("Sort by hard-link count", "", "sort hard link count links nlink aliases observed shared file", Command::SortByHardLinks),
     entry("Sort by allocated size", "", "sort allocated disk blocks physical sparse storage largest smallest", Command::SortByAllocated),
@@ -1079,38 +1294,67 @@ pub const CATALOG: &[CommandEntry] = &[
     entry("Sort by kind", "", "sort kind category group images docs code archives", Command::SortByKind),
     entry("Reverse sort order", "", "sort reverse flip order ascending descending invert", Command::ReverseSort),
     entry("Compare panels (toggle)", "", "compare panels differences diff highlight mirror", Command::ToggleCompare),
+    entry("Browse recently closed tabs", "", "view tabs history restore reopen search closed", Command::OpenClosedTabs),
     entry("Switch folder tab", "Cmd+Shift+A", "view tabs list all open search switch left right chooser", Command::OpenTabs),
     entry("New folder tab", "Cmd+T", "view tabs new duplicate pane folder", Command::NewTab),
     entry("Open highlighted folder in new tab", "", "view tabs open folder", Command::OpenFolderTab),
-    entry("Open highlighted folder in background tab", "", "view tabs open folder background keep focus", Command::OpenFolderBackgroundTab),
+    entry("Open highlighted folder in background tab", "Cmd+Up", "view tabs open folder background keep focus", Command::OpenFolderBackgroundTab),
     entry("Open selected folders in background tabs", "", "view tabs open selected visible folders directories group batch background keep focus", Command::OpenSelectedFoldersBackgroundTabs),
-    entry("Open highlighted folder in other pane", "", "navigation directory opposite target browse folder keep focus", Command::OpenFolderOtherPane),
+    entry("Open highlighted folder in left pane", "", "navigation directory transfer left panel browse folder", Command::OpenFolderInPane(crate::workspace::ActivePanel::Left)),
+    entry("Open highlighted folder in right pane", "", "navigation directory transfer right panel browse folder", Command::OpenFolderInPane(crate::workspace::ActivePanel::Right)),
+    entry("Open highlighted folder in other pane", "Ctrl+O", "navigation directory opposite target browse folder keep focus", Command::OpenFolderOtherPane),
+    entry("Duplicate active folder tab", "Cmd+Shift+Y", "view tabs duplicate clone active current background", Command::DuplicateActiveTab),
+    entry("Move active folder tab to other pane", "Cmd+Shift+O", "view tabs move active current transfer opposite panel background", Command::MoveActiveTabToOther),
+    entry("Show current folder in other pane", "", "view tabs target source opposite panel same directory reuse", Command::ShowActiveFolderInOtherPane),
+    entry("Copy active folder tab to other pane", "", "view tabs copy active current opposite panel background", Command::CopyActiveTabToOther),
+    entry("Copy all open folder tab paths", "", "view tabs clipboard directories paths list", Command::CopyOpenTabPaths),
     entry("Copy all folder tabs to other pane", "", "view tabs copy all opposite panel group background", Command::CopyTabsToOther),
+    entry("Reopen closed folder tab in other pane", "", "view tabs reopen restore recently closed opposite panel", Command::ReopenOtherPaneClosedTab),
     entry("Reopen closed folder tab", "Cmd+Shift+T", "view tabs reopen restore recently closed undo", Command::ReopenClosedTab),
     entry("Pin folder tab to current folder", "", "view tabs pin home reset return reactivate temporary navigation", Command::PinTab),
     entry("Unpin folder tab", "", "view tabs unpin home reset stop return", Command::UnpinTab),
     entry("Protect folder tab from closing", "", "view tabs protect lock keep prevent close", Command::ProtectTab),
     entry("Unprotect folder tab", "", "view tabs unprotect unlock allow close", Command::UnprotectTab),
     entry("Close folder tab", "Cmd+Shift+W", "view tabs close pane", Command::CloseTab),
-    entry("Go to folder tab 1", "", "view tabs position index jump 1", Command::GoToTab(0)),
-    entry("Go to folder tab 2", "", "view tabs position index jump 2", Command::GoToTab(1)),
-    entry("Go to folder tab 3", "", "view tabs position index jump 3", Command::GoToTab(2)),
-    entry("Go to folder tab 4", "", "view tabs position index jump 4", Command::GoToTab(3)),
-    entry("Go to folder tab 5", "", "view tabs position index jump 5", Command::GoToTab(4)),
-    entry("Go to folder tab 6", "", "view tabs position index jump 6", Command::GoToTab(5)),
-    entry("Go to folder tab 7", "", "view tabs position index jump 7", Command::GoToTab(6)),
-    entry("Go to folder tab 8", "", "view tabs position index jump 8", Command::GoToTab(7)),
-    entry("First folder tab", "", "view tabs first beginning jump", Command::FirstTab),
-    entry("Last folder tab", "", "view tabs last end jump", Command::LastTab),
+    entry("Go to folder tab 1", "Alt+1", "view tabs position index jump 1", Command::GoToTab(0)),
+    entry("Go to folder tab 2", "Alt+2", "view tabs position index jump 2", Command::GoToTab(1)),
+    entry("Go to folder tab 3", "Alt+3", "view tabs position index jump 3", Command::GoToTab(2)),
+    entry("Go to folder tab 4", "Alt+4", "view tabs position index jump 4", Command::GoToTab(3)),
+    entry("Go to folder tab 5", "Alt+5", "view tabs position index jump 5", Command::GoToTab(4)),
+    entry("Go to folder tab 6", "Alt+6", "view tabs position index jump 6", Command::GoToTab(5)),
+    entry("Go to folder tab 7", "Alt+7", "view tabs position index jump 7", Command::GoToTab(6)),
+    entry("Go to folder tab 8", "Alt+8", "view tabs position index jump 8", Command::GoToTab(7)),
+    entry("First folder tab", "Cmd+Shift+Home", "view tabs first beginning jump", Command::FirstTab),
+    entry("Last folder tab", "Cmd+Shift+End", "view tabs last end jump", Command::LastTab),
     entry("Next folder tab", "Cmd+Shift+]", "view tabs next pane", Command::NextTab),
     entry("Previous folder tab", "Cmd+Shift+[", "view tabs previous pane", Command::PreviousTab),
-    entry("Move folder tab left", "", "view tabs reorder move left", Command::MoveTabLeft),
-    entry("Move folder tab right", "", "view tabs reorder move right", Command::MoveTabRight),
+    entry("Move folder tab left", "Cmd+Shift+PageUp", "view tabs reorder move left", Command::MoveTabLeft),
+    entry("Move folder tab right", "Cmd+Shift+PageDown", "view tabs reorder move right", Command::MoveTabRight),
     entry("Close other folder tabs", "", "view tabs close others keep current protected", Command::CloseOtherTabs),
     entry("Close folder tabs to the left", "", "view tabs close left group protected", Command::CloseTabsLeft),
     entry("Close folder tabs to the right", "", "view tabs close right group protected", Command::CloseTabsRight),
+    entry("Sort folder tabs by title", "", "view tabs order alphabetically name title", Command::SortTabsByTitle),
+    entry("Group protected folder tabs first", "", "view tabs order protected keep prevent close", Command::GroupProtectedTabs),
+    entry("Sort folder tabs by path", "", "view tabs order directory full path", Command::SortTabsByPath),
+    entry("Close duplicate folder tabs in both panes", "", "view tabs deduplicate cleanup left right all", Command::CloseDuplicateTabsBothPanes),
     entry("Close duplicate folder tabs", "", "view tabs deduplicate cleanup duplicate close", Command::CloseDuplicateTabs),
     entry("View as list", "", "view list table browser", Command::ShowListView),
+    entry("Reset file list columns", "", "view reset default columns layout metadata date size", Command::ResetListingColumns),
+    entry("Save file list columns preset 1", "", "view columns layout save preset", Command::SaveListingColumns(0)),
+    entry("Apply file list columns preset 1", "", "view columns layout apply preset", Command::ApplyListingColumns(0)),
+    entry("Apply file list columns preset 1 to both panes", "", "view columns layout apply preset both panels", Command::ApplyListingColumnsToBoth(0)),
+    entry("Apply file list columns preset 1 to all tabs in pane", "", "view columns layout apply preset folder tabs panel", Command::ApplyListingColumnsToPaneTabs(0)),
+    entry("Save file list columns preset 2", "", "view columns layout save preset", Command::SaveListingColumns(1)),
+    entry("Apply file list columns preset 2", "", "view columns layout apply preset", Command::ApplyListingColumns(1)),
+    entry("Apply file list columns preset 2 to both panes", "", "view columns layout apply preset both panels", Command::ApplyListingColumnsToBoth(1)),
+    entry("Apply file list columns preset 2 to all tabs in pane", "", "view columns layout apply preset folder tabs panel", Command::ApplyListingColumnsToPaneTabs(1)),
+    entry("Save file list columns preset 3", "", "view columns layout save preset", Command::SaveListingColumns(2)),
+    entry("Apply file list columns preset 3", "", "view columns layout apply preset", Command::ApplyListingColumns(2)),
+    entry("Apply file list columns preset 3 to both panes", "", "view columns layout apply preset both panels", Command::ApplyListingColumnsToBoth(2)),
+    entry("Apply file list columns preset 3 to all tabs in pane", "", "view columns layout apply preset folder tabs panel", Command::ApplyListingColumnsToPaneTabs(2)),
+    entry("Copy file list columns to other pane", "", "view copy columns layout metadata size date format opposite pane", Command::CopyListingColumnsToOtherPane),
+    entry("Toggle exact byte sizes in file list", "", "view exact size bytes file folder allocated", Command::ToggleExactSizes),
+    entry("Toggle absolute dates in file list", "", "view timestamp date relative absolute local time modified created accessed", Command::ToggleAbsoluteDates),
     entry("View as icons", "", "view icons grid thumbnails browser", Command::ShowIconsView),
     entry("Switch light/dark theme", "", "view theme dark light mode appearance colors", Command::ToggleTheme),
     entry("Size bars (toggle)", "", "view size bars graph usage proportion", Command::ToggleSizeBars),
@@ -1118,17 +1362,24 @@ pub const CATALOG: &[CommandEntry] = &[
     entry("Cycle density", "Cmd+Shift+D", "view density rows compact comfortable spacious", Command::CycleDensity),
     entry("Keyboard shortcuts", "F1", "help keyboard shortcuts reference", Command::KeyboardHelp),
     entry("Toggle preview", "F3", "view preview quick look viewer inspect", Command::TogglePreview),
+    entry("Move cursor up half a page", "Cmd+PageUp", "navigation cursor half page up scroll", Command::CursorHalfPageUp),
+    entry("Move cursor down half a page", "Cmd+PageDown", "navigation cursor half page down scroll", Command::CursorHalfPageDown),
     entry("Go to next selected entry", "", "navigation cursor next selected marked picked down", Command::CursorNextSelected),
     entry("Go to previous selected entry", "", "navigation cursor previous selected marked picked up", Command::CursorPreviousSelected),
     entry("Go to first visible file", "", "navigation cursor first file skip folders start", Command::CursorFirstFile),
     entry("Go to last visible file", "", "navigation cursor last file skip folders end", Command::CursorLastFile),
+    entry("Set folder return point", "Cmd+Shift+J", "navigation bookmark remember jump back point tab", Command::SetReturnPoint),
+    entry("Go to folder return point", "Cmd+Shift+B", "navigation return saved jump back point tab", Command::GoToReturnPoint),
     entry("Go to home folder", "Cmd+Shift+H", "navigation home user directory personal folder", Command::GoHome),
-    entry("Go to disk root", "", "navigation root filesystem drive volume top directory", Command::GoRoot),
+    entry("Go to disk root", "Ctrl+Backspace", "navigation root filesystem drive volume top directory", Command::GoRoot),
     entry("Focus left pane", "", "panels focus left activate source target", Command::FocusLeftPanel),
     entry("Focus right pane", "", "panels focus right activate source target", Command::FocusRightPanel),
-    entry("Open other pane’s folder here", "", "panels equalize current same directory other opposite pull match folder", Command::MatchOtherPane),
+    entry("Open other pane’s folder here", "Ctrl+\\", "panels equalize current same directory other opposite pull match folder", Command::MatchOtherPane),
+    entry("Match left pane to right pane", "", "navigation left equal right same folder directory", Command::MatchPaneToOpposite(crate::workspace::ActivePanel::Left)),
+    entry("Match right pane to left pane", "", "navigation right equal left same folder directory", Command::MatchPaneToOpposite(crate::workspace::ActivePanel::Right)),
     entry("Equalize panels", "Cmd+E", "panels equalize same folder mirror", Command::EqualizePanels),
     entry("Swap panels", "Cmd+U", "panels swap exchange switch sides", Command::SwapPanels),
+    entry("Swap visible folder tabs", "Cmd+Shift+U", "panels swap exchange active current tabs visible", Command::SwapVisibleTabs),
     entry("Undo", "Cmd+Z", "history undo revert rollback", Command::Undo),
     entry("Redo", "Cmd+Shift+Z", "history redo repeat", Command::Redo),
 ];
@@ -1136,10 +1387,17 @@ pub const CATALOG: &[CommandEntry] = &[
 /// A command-palette row: the catalog entry plus the matched character ranges
 /// over its label (half-open char indices), so the UI can highlight them.
 pub struct CommandMatch {
+    pub display_label: Option<String>,
     pub label: &'static str,
     pub shortcut: &'static str,
     pub command: Command,
     pub matched: Vec<(usize, usize)>,
+}
+
+impl CommandMatch {
+    pub fn display_label(&self) -> &str {
+        self.display_label.as_deref().unwrap_or(self.label)
+    }
 }
 
 /// How often and how recently a palette command has been run, keyed by label.
@@ -1197,8 +1455,26 @@ pub fn rank_with_shortcuts(
     now: u64,
     shortcuts: impl Fn(Command, &str) -> Vec<String>,
 ) -> Vec<CommandMatch> {
+    rank_with_preset_names(query, usage, now, &[None; 3], shortcuts)
+}
+
+pub fn rank_with_preset_names(
+    query: &str,
+    usage: &UsageStats,
+    now: u64,
+    preset_names: &[Option<&str>; 3],
+    shortcuts: impl Fn(Command, &str) -> Vec<String>,
+) -> Vec<CommandMatch> {
+    let preset_name = |command| match command {
+        Command::ApplyListingColumns(slot) => preset_names.get(slot).copied().flatten(),
+        _ => None,
+    };
+    let display_label = |item: &CommandEntry| {
+        preset_name(item.command).map(|name| format!("{name} · {}", item.label))
+    };
     let query = query.trim();
-    let to_match = |item: &CommandEntry, matched| CommandMatch {
+    let to_match = |item: &CommandEntry, display_label, matched| CommandMatch {
+        display_label,
         label: item.label,
         shortcut: item.shortcut,
         command: item.command,
@@ -1216,14 +1492,15 @@ pub fn rank_with_shortcuts(
         });
         return indexed
             .into_iter()
-            .map(|(_, item)| to_match(item, Vec::new()))
+            .map(|(_, item)| to_match(item, display_label(item), Vec::new()))
             .collect();
     }
 
     let mut scored: Vec<(bool, i32, usize, CommandMatch)> = Vec::new();
     for (i, item) in CATALOG.iter().enumerate() {
         let mut best: Option<(i32, Vec<(usize, usize)>)> = None;
-        if let Some(ms) = crate::fuzzy::score(query, item.label) {
+        let label = display_label(item);
+        if let Some(ms) = crate::fuzzy::score(query, label.as_deref().unwrap_or(item.label)) {
             best = Some((ms.score, ms.matched_ranges));
         }
         if let Some(score) = shortcuts(item.command, item.shortcut)
@@ -1242,10 +1519,11 @@ pub fn rank_with_shortcuts(
         if let Some((score, matched)) = best {
             let total = combined_score(score, usage.uses.get(item.label), now);
             scored.push((
-                item.label.eq_ignore_ascii_case(query),
+                item.label.eq_ignore_ascii_case(query)
+                    || preset_name(item.command).is_some_and(|name| name.eq_ignore_ascii_case(query)),
                 total,
                 i,
-                to_match(item, matched),
+                to_match(item, label, matched),
             ));
         }
     }
@@ -1340,6 +1618,11 @@ pub fn filter_commands(query: &str) -> Vec<CommandMatch> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum KeyCode {
     Tab,
+    ControlTab,
+    AltDigit(u8),
+    ControlBackspace,
+    ControlBackslash,
+    ControlO,
     Up,
     Down,
     Home,
@@ -1358,6 +1641,7 @@ pub enum KeyCode {
     F8,
     Delete,
     A,
+    B,
     C,
     E,
     G,
@@ -1375,6 +1659,8 @@ pub enum KeyCode {
     U,
     V,
     N,
+    O,
+    Y,
     Z,
     T,
     W,
@@ -1400,21 +1686,34 @@ pub const fn map_key(press: KeyPress) -> Option<Command> {
     use KeyCode::*;
     match press.code {
         Tab => Some(Command::SwitchPanel),
+        ControlTab if press.shift => Some(Command::PreviousTab),
+        ControlTab => Some(Command::NextTab),
+        AltDigit(n @ 1..=8) => Some(Command::GoToTab((n - 1) as usize)),
+        Up if press.command && !press.shift => Some(Command::OpenFolderBackgroundTab),
         Up if press.shift => Some(Command::ExtendSelectUp),
         Down if press.shift => Some(Command::ExtendSelectDown),
+        Home if press.command && press.shift => Some(Command::FirstTab),
+        End if press.command && press.shift => Some(Command::LastTab),
         Home if press.shift => Some(Command::ExtendSelectHome),
         End if press.shift => Some(Command::ExtendSelectEnd),
+        PageUp if press.command && press.shift => Some(Command::MoveTabLeft),
+        PageDown if press.command && press.shift => Some(Command::MoveTabRight),
         PageUp if press.shift => Some(Command::ExtendSelectPageUp),
         PageDown if press.shift => Some(Command::ExtendSelectPageDown),
         Up => Some(Command::CursorUp),
         Down => Some(Command::CursorDown),
         Home => Some(Command::CursorHome),
         End => Some(Command::CursorEnd),
+        PageUp if press.command => Some(Command::CursorHalfPageUp),
+        PageDown if press.command => Some(Command::CursorHalfPageDown),
         PageUp => Some(Command::CursorPageUp),
         PageDown => Some(Command::CursorPageDown),
         Enter if press.command && press.shift => Some(Command::CopyIntoCursorFolder),
         Enter if press.command => Some(Command::MoveIntoCursorFolder),
         Enter => Some(Command::Activate),
+        ControlBackspace => Some(Command::GoRoot),
+        ControlBackslash => Some(Command::MatchOtherPane),
+        ControlO => Some(Command::OpenFolderOtherPane),
         Backspace => Some(Command::GoUp),
         T if press.command && press.shift => Some(Command::ReopenClosedTab),
         T if press.command => Some(Command::NewTab),
@@ -1431,6 +1730,7 @@ pub const fn map_key(press: KeyPress) -> Option<Command> {
         // Only a bare `.` repeats; Cmd+. is a system/cancel chord elsewhere.
         Period if !press.command => Some(Command::RepeatLast),
         F1 => Some(Command::KeyboardHelp),
+        F2 if press.shift && !press.command => Some(Command::BeginRenameKeepExtension),
         F2 => Some(Command::BeginRename),
         R if press.command && press.shift => Some(Command::BeginBatchRename),
         R if press.command => Some(Command::BeginRename),
@@ -1438,6 +1738,7 @@ pub const fn map_key(press: KeyPress) -> Option<Command> {
         D if press.command && press.shift => Some(Command::CycleDensity),
         D if press.command => Some(Command::DiffFiles),
         M if press.command && press.shift => Some(Command::DiskTreemap),
+        O if press.command && press.shift => Some(Command::MoveActiveTabToOther),
         N if press.command && press.shift => Some(Command::GatherIntoFolder),
         F if press.command && press.shift => Some(Command::FocusFilter),
         F if press.command => Some(Command::BeginFind),
@@ -1451,14 +1752,18 @@ pub const fn map_key(press: KeyPress) -> Option<Command> {
         A if press.command && press.shift => Some(Command::OpenTabs),
         A if press.command => Some(Command::SelectAll),
         E if press.command => Some(Command::EqualizePanels),
+        U if press.command && press.shift => Some(Command::SwapVisibleTabs),
         U if press.command => Some(Command::SwapPanels),
         G if press.command => Some(Command::BeginSelectMask),
         I if press.command && press.shift => Some(Command::InvertSelection),
         I if press.command => Some(Command::ToggleInfo),
         L if press.command => Some(Command::BeginGoToPath),
         P if press.command => Some(Command::BeginRecent),
+        Y if press.command && press.shift => Some(Command::DuplicateActiveTab),
         Z if press.command && press.shift => Some(Command::Redo),
         Z if press.command => Some(Command::Undo),
+        J if press.command && press.shift => Some(Command::SetReturnPoint),
+        B if press.command && press.shift => Some(Command::GoToReturnPoint),
         J if press.command => Some(Command::ToggleQueuePanel),
         K if press.command => Some(Command::BeginPalette),
         H if press.command && press.shift => Some(Command::GoHome),
@@ -1509,7 +1814,7 @@ mod tests {
         );
         assert_eq!(
             availability(Command::DiffFiles, &context).reason,
-            Some("Select two files or a matching file pair")
+            Some("Select two files or place a cursor on a file in each pane")
         );
         assert_eq!(
             availability(Command::Undo, &context).reason,
@@ -1806,6 +2111,8 @@ mod tests {
     fn navigation_keys_map() {
         assert_eq!(map_key(press(KeyCode::Home)), Some(Command::CursorHome));
         assert_eq!(map_key(press(KeyCode::End)), Some(Command::CursorEnd));
+        assert_eq!(map_key(cmd_press(KeyCode::PageUp)), Some(Command::CursorHalfPageUp));
+        assert_eq!(map_key(cmd_press(KeyCode::PageDown)), Some(Command::CursorHalfPageDown));
         assert_eq!(map_key(press(KeyCode::PageUp)), Some(Command::CursorPageUp));
         assert_eq!(
             map_key(press(KeyCode::PageDown)),
@@ -1863,6 +2170,17 @@ mod tests {
     fn palette_binds_to_cmd_k() {
         assert_eq!(map_key(cmd_press(KeyCode::K)), Some(Command::BeginPalette));
         assert_eq!(map_key(press(KeyCode::K)), None);
+    }
+
+    #[test]
+    fn palette_finds_named_column_presets_without_changing_the_usage_key() {
+        let names = [None, Some("Photo Review"), None];
+        let rows = rank_with_preset_names("photo review", &UsageStats::default(), 0, &names, |_, _| Vec::new());
+        let row = &rows[0];
+        assert_eq!(row.command, Command::ApplyListingColumns(1));
+        assert_eq!(row.label, "Apply file list columns preset 2");
+        assert_eq!(row.display_label(), "Photo Review · Apply file list columns preset 2");
+        assert!(!row.matched.is_empty());
     }
 
     #[test]
@@ -2058,6 +2376,10 @@ mod tests {
     #[test]
     fn rename_binds_to_f2_and_cmd_r() {
         assert_eq!(map_key(press(KeyCode::F2)), Some(Command::BeginRename));
+        assert_eq!(
+            map_key(KeyPress { shift: true, ..press(KeyCode::F2) }),
+            Some(Command::BeginRenameKeepExtension)
+        );
         assert_eq!(map_key(cmd_press(KeyCode::R)), Some(Command::BeginRename));
         // Plain R types text; it must not trigger rename.
         assert_eq!(map_key(press(KeyCode::R)), None);
@@ -2185,11 +2507,20 @@ mod tests {
             Command::EditTimestamps,
             Command::RequestCopy,
             Command::RequestMove,
+            Command::PasteStagedFiles,
+            Command::PasteStagedFilesOverwrite,
+            Command::PasteStagedFilesFollowLinks,
+            Command::LinkStagedFiles,
+            Command::RelativeLinkStagedFiles,
+            Command::HardLinkStagedFiles,
             Command::CreateDir,
             Command::CreateDirOther,
             Command::CreateEmptyFile,
+            Command::DuplicateSelection,
+            Command::BatchCreate,
             Command::RequestDelete,
             Command::BeginRename,
+            Command::BeginRenameKeepExtension,
             Command::BeginBatchRename,
             Command::BeginSync,
             Command::BeginRunBar,
@@ -2274,9 +2605,13 @@ mod tests {
             shortcut.split('+').collect()
         };
         let (key, modifiers) = keys.split_last().unwrap();
+        let mut control = false;
+        let mut alt = false;
         for modifier in modifiers {
             match *modifier {
                 "Cmd" => press.command = true,
+                "Ctrl" => control = true,
+                "Alt" => alt = true,
                 "Shift" => press.shift = true,
                 other => panic!("unknown modifier {other} in {shortcut}"),
             }
@@ -2290,10 +2625,18 @@ mod tests {
             "F7" => KeyCode::F7,
             "F8" => KeyCode::F8,
             "Enter" => KeyCode::Enter,
+            "Backspace" if control => KeyCode::ControlBackspace,
+            "\\" if control => KeyCode::ControlBackslash,
+            "PageUp" => KeyCode::PageUp,
+            "Up" => KeyCode::Up,
+            "Home" => KeyCode::Home,
+            "End" => KeyCode::End,
+            "PageDown" => KeyCode::PageDown,
             "[" => KeyCode::BracketLeft,
             "]" => KeyCode::BracketRight,
             "." => KeyCode::Period,
             "A" => KeyCode::A,
+            "B" => KeyCode::B,
             "C" => KeyCode::C,
             "D" => KeyCode::D,
             "E" => KeyCode::E,
@@ -2306,13 +2649,17 @@ mod tests {
             "L" => KeyCode::L,
             "M" => KeyCode::M,
             "N" => KeyCode::N,
+            "O" if control => KeyCode::ControlO,
+            "O" => KeyCode::O,
             "P" => KeyCode::P,
             "R" => KeyCode::R,
             "S" => KeyCode::S,
             "T" => KeyCode::T,
             "W" => KeyCode::W,
             "U" => KeyCode::U,
+            "Y" => KeyCode::Y,
             "Z" => KeyCode::Z,
+            digit if alt => KeyCode::AltDigit(digit.parse().expect("numeric tab shortcut")),
             other => panic!("unknown key {other} in {shortcut}"),
         };
         press

@@ -50,6 +50,16 @@ impl PanelState {
         }
     }
 
+    pub(crate) fn focus_child_path(&mut self, path: PathBuf) {
+        self.initial_focus_child = None;
+        let focus = PendingFocus::ExactChild(path);
+        if self.can_async_list() && self.listing_job.is_awaiting() {
+            self.listing_job.set_focus(focus);
+        } else {
+            self.apply_pending_focus(focus);
+        }
+    }
+
     /// Filtered position of the child called `name`. An exact match wins;
     /// otherwise a case-insensitive one, so a path typed as `…/downloads` on
     /// a case-insensitive volume still lands on `Downloads` after Go Up.

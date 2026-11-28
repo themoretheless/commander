@@ -21,7 +21,8 @@ impl App {
             } else {
                 format!("{} items", count)
             };
-            let alt = ctx.input(|input| input.modifiers.alt);
+            use crate::operation_view::DragEffect;
+            let effect = ctx.input(|input| drag_effect(input.modifiers));
             let target = session.target;
             // A drop while other work runs is cancelled (`drop_dragged_as`), so
             // say why up front instead of announcing a move that never happens.
@@ -34,7 +35,7 @@ impl App {
             let announcement = if let Some(reason) = busy {
                 crate::operation_view::DragAnnouncement::rejected(reason)
             } else {
-                self.drag_announcement.get_or_compute(target, alt, || {
+                self.drag_announcement.get_or_compute(target, effect, || {
                     let Some(target) = target else {
                         return crate::operation_view::DragAnnouncement::rejected(
                             "point at a folder or the other pane",
@@ -48,14 +49,11 @@ impl App {
                         crate::operation_view::DragAnnouncement::rejected(
                             "destination volume is read-only",
                         )
-                    } else if let Some(reason) = drag_path_rejection(target, drag_entries, alt) {
+                    } else if let Some(reason) =
+                        drag_path_rejection(target, drag_entries, effect != DragEffect::Move)
+                    {
                         crate::operation_view::DragAnnouncement::rejected(reason)
                     } else {
-                        let effect = if alt {
-                            crate::operation_view::DragEffect::Copy
-                        } else {
-                            crate::operation_view::DragEffect::Move
-                        };
                         crate::operation_view::DragAnnouncement::valid(target.clone(), effect)
                     }
                 })
@@ -111,7 +109,7 @@ impl App {
         }
         let t = self.colors;
         let miss = self.ui.type_ahead_miss;
-        let label = type_ahead_label(buffer, miss);
+        let label = type_ahead_label(buffer, miss, self.ui.type_ahead_match.as_deref());
         egui::Area::new(egui::Id::new("type_ahead_overlay"))
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -50.0])
             .order(egui::Order::Tooltip)

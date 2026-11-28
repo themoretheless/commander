@@ -5,14 +5,66 @@ use super::*;
 /// What the user asked for while the member list was drawn; applied after the frame.
 #[derive(Default)]
 pub(super) struct ListingActions {
-    pub(super) extract_selected: bool,
-    pub(super) extract_all: bool,
+    pub(super) extract: Option<ExtractScope>,
+    pub(super) test_member: Option<usize>,
+    pub(super) reveal_member: Option<usize>,
+    pub(super) copy_member_path: Option<String>,
+    pub(super) check_output_space: Option<PathBuf>,
     pub(super) copy_members: Option<Result<(String, usize), String>>,
+    pub(super) save_members: Option<Result<(PathBuf, String), String>>,
     pub(super) sort_requested: Option<ArchiveField>,
     pub(super) navigate: Option<Option<PathBuf>>,
-    pub(super) history_requested: Option<bool>,
+    pub(super) flat_view: Option<bool>,
+    pub(super) browse_branch: Option<PathBuf>,
+    pub(super) history_requested: Option<(bool, usize)>,
 }
 
+fn folder_crumb(
+    ui: &mut egui::Ui,
+    tree: &crate::archive_tree::Tree,
+    folder: &std::path::Path,
+    label: &str,
+    actions: &mut ListingActions,
+) {
+    let children = tree.children(folder);
+    let response = ui.button(label);
+    if response.clicked() {
+        actions.navigate = Some(Some(folder.to_owned()));
+    }
+    if children.is_empty() {
+        return;
+    }
+    let response = response.on_hover_text("Right-click to open a direct subfolder.");
+    let menu_id = ui.make_persistent_id(("archive-crumb-children", folder));
+    egui::Popup::context_menu(&response).id(menu_id).show(|ui| {
+        ui.set_width(260.0);
+        let row_height = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical().max_height(240.0).show_rows(
+            ui,
+            row_height,
+            children.len(),
+            |ui, range| {
+                for &child in &children[range] {
+                    let path = &tree.directories[child].path;
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy();
+                    if ui
+                        .add(egui::Button::new(name).truncate())
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        actions.navigate = Some(Some(path.clone()));
+                        ui.close();
+                    }
+                }
+            },
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn listing_ui(
     ui: &mut egui::Ui,
     state: &mut ArchiveState,
@@ -20,7 +72,11 @@ pub(super) fn listing_ui(
     cursor_move: Option<MemberCursorMove>,
     toggle_cursor: bool,
     rows_height: f32,
-    dest: &std::path::Path,
+    other_panel_path: &std::path::Path,
+    favorites: &[crate::bookmarks::Bookmark],
+    recent_outputs: &std::collections::VecDeque<PathBuf>,
+    default_output: &mut Option<PathBuf>,
+    export_idle: bool,
 ) -> ListingActions {
     let mut actions = ListingActions::default();
     let Some(listing) = &state.listing else {
@@ -67,50 +123,171 @@ pub(super) fn listing_ui(
                 });
                 if let Some(error) = &state.member_filter.folder_input_error { ui.colored_label(t.accent_red, error); }
                 ui.small("Internal folder path; empty or / opens archive root. Existing filters stay active.");
+                let filter = &mut state.member_filter;
+                let search_id = ui.make_persistent_id("archive-folder-search");
+                let (movement, enter) = if ui.memory(|memory| memory.has_focus(search_id)) {
+                    ui.input_mut(|input| {
+                        let up = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+                        let down = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+                        let enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                        (down as isize - up as isize, enter)
+                    })
+                } else {
+                    (0, false)
+                };
+                ui.add(egui::TextEdit::singleline(&mut filter.folder_search)
+                    .id(search_id)
+                    .char_limit(256)
+                    .hint_text("Find folders by name or path"))
+                    .on_hover_text("Use Up and Down to choose a result, then Enter to open it.");
+                if !filter.folder_search.trim().is_empty() {
+                    const PAGE_SIZE: usize = 12;
+                    if filter.folder_search_results.as_ref().is_none_or(|(query, _)| query != &filter.folder_search) {
+                        let rows = tree.find_folders(&filter.folder_search);
+                        filter.folder_search_results = Some((filter.folder_search.clone(), rows));
+                        filter.folder_search_selected = 0;
+                    }
+                    let (_, rows) = filter.folder_search_results.as_ref().unwrap();
+                    if rows.is_empty() {
+                        ui.weak("No matching folders");
+                    }
+                    filter.folder_search_selected = filter.folder_search_selected
+                        .saturating_add_signed(movement)
+                        .min(rows.len().saturating_sub(1));
+                    let start = filter.folder_search_selected / PAGE_SIZE * PAGE_SIZE;
+                    let end = (start + PAGE_SIZE).min(rows.len());
+                    let mut target = if enter { rows.get(filter.folder_search_selected).copied() } else { None };
+                    for (index, &row) in (start..end).zip(&rows[start..end]) {
+                        let folder = &tree.directories[row].path;
+                        let label = folder.to_string_lossy().escape_debug().to_string();
+                        if ui.add(egui::Button::new(&label).small().truncate()
+                            .selected(index == filter.folder_search_selected))
+                            .on_hover_text(label).clicked()
+                        {
+                            filter.folder_search_selected = index;
+                            target = Some(row);
+                        }
+                    }
+                    if let Some(row) = target {
+                        let folder = &tree.directories[row].path;
+                        filter.folder_input = folder.to_str().unwrap_or_default().to_owned();
+                        filter.folder_input_error = None;
+                        actions.navigate = Some(Some(folder.clone()));
+                    }
+                    if rows.len() > PAGE_SIZE {
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(start > 0, egui::Button::new("Previous").small()).clicked() {
+                                filter.folder_search_selected = start.saturating_sub(PAGE_SIZE);
+                                ui.memory_mut(|memory| memory.request_focus(search_id));
+                            }
+                            ui.small(format!("{}–{} of {}", start + 1, end, rows.len()));
+                            if ui.add_enabled(end < rows.len(), egui::Button::new("Next").small()).clicked() {
+                                filter.folder_search_selected = end;
+                                ui.memory_mut(|memory| memory.request_focus(search_id));
+                            }
+                        });
+                    }
+                } else {
+                    filter.folder_search_results = None;
+                    filter.folder_search_selected = 0;
+                }
             });
     }
     ui.horizontal_wrapped(|ui| {
         for (back, label) in [(true, "Back"), (false, "Forward")] {
-            let enabled = if back {
-                !state.member_filter.past.is_empty()
+            let history = if back {
+                &state.member_filter.past
             } else {
-                !state.member_filter.future.is_empty()
+                &state.member_filter.future
             };
+            let enabled = !history.is_empty();
             let response = ui
                 .add_enabled(enabled, egui::Button::new(label))
                 .on_hover_text(if back {
-                    "Previous view inside this archive"
+                    "Previous view inside this archive. Right-click to choose a history entry."
                 } else {
-                    "Next view inside this archive"
+                    "Next view inside this archive. Right-click to choose a history entry."
                 });
             if response.clicked() {
-                actions.history_requested = Some(back);
+                actions.history_requested = Some((back, 1));
+            }
+            if enabled {
+                response.context_menu(|ui| {
+                    ui.set_width(260.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for (offset, point) in history.iter().rev().enumerate() {
+                                let mut label = match point.folder.as_ref() {
+                                    None => "All members".to_owned(),
+                                    Some(path) if path.as_os_str().is_empty() => {
+                                        "Archive root".to_owned()
+                                    }
+                                    Some(path) => path.to_string_lossy().escape_debug().to_string(),
+                                };
+                                if point.recursive {
+                                    label.push_str(" (including subfolders)");
+                                }
+                                if ui
+                                    .add(egui::Button::new(&label).truncate())
+                                    .on_hover_text(label)
+                                    .clicked()
+                                {
+                                    actions.history_requested = Some((back, offset + 1));
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
             }
         }
 
+        let flat = state.member_filter.folder.is_none();
+        let folders_available = listing.tree.is_ok();
+        if folders_available
+            && ui.input_mut(|input| {
+                input.events.iter().any(|event| matches!(
+                event,
+                egui::Event::Key { key: egui::Key::F6, pressed: true, repeat: false, modifiers, .. }
+                    if modifiers.is_none()
+            )) && input.consume_key(egui::Modifiers::NONE, egui::Key::F6)
+            })
+        {
+            actions.flat_view = Some(!flat);
+        }
         if ui
-            .selectable_label(state.member_filter.folder.is_none(), "All members")
+            .selectable_label(flat, "All members")
+            .on_hover_text("Show the flat archive list. F6 switches views.")
             .clicked()
         {
-            actions.navigate = Some(None);
+            actions.flat_view = Some(true);
         }
         if ui
             .add_enabled(
-                listing.tree.is_ok(),
-                egui::Button::new("Folders").selected(state.member_filter.folder.is_some()),
+                folders_available,
+                egui::Button::new("Folders").selected(!flat),
             )
+            .on_hover_text("Return to the last folder view. F6 switches views.")
             .clicked()
         {
-            actions.navigate = Some(Some(PathBuf::new()));
+            actions.flat_view = Some(false);
         }
     });
     if let Err(error) = &listing.tree {
         ui.small(error);
     }
-    if let Some(folder) = &state.member_filter.folder {
+    if let (Some(folder), Ok(tree)) = (&state.member_filter.folder, &listing.tree) {
         ui.horizontal_wrapped(|ui| {
+            let mut recursive = state.member_filter.recursive;
+            if ui.checkbox(&mut recursive, "Include subfolders").changed() {
+                if recursive {
+                    actions.browse_branch = Some(folder.clone());
+                } else {
+                    actions.navigate = Some(Some(folder.clone()));
+                }
+            }
             if ui.button("Select folder contents").on_hover_text("Add all listed members in this folder and its subfolders, including filtered-out members").clicked() {
-                select_folder_contents(listing, folder, &mut state.selected);
+                change_folder_selection(listing, folder, &mut state.selected, true);
             }
         });
         egui::ScrollArea::horizontal()
@@ -125,15 +302,23 @@ pub(super) fn listing_ui(
                             folder.parent().unwrap_or(std::path::Path::new("")).into(),
                         ));
                     }
-                    if ui.button("Archive root").clicked() {
-                        actions.navigate = Some(Some(PathBuf::new()));
-                    }
+                    folder_crumb(
+                        ui,
+                        tree,
+                        std::path::Path::new(""),
+                        "Archive root",
+                        &mut actions,
+                    );
                     let mut prefix = PathBuf::new();
                     for part in folder.components() {
                         prefix.push(part.as_os_str());
-                        if ui.button(part.as_os_str().to_string_lossy()).clicked() {
-                            actions.navigate = Some(Some(prefix.clone()));
-                        }
+                        folder_crumb(
+                            ui,
+                            tree,
+                            &prefix,
+                            &part.as_os_str().to_string_lossy(),
+                            &mut actions,
+                        );
                     }
                 });
             });
@@ -218,13 +403,19 @@ pub(super) fn listing_ui(
     if let Some(Err(error)) = &state.member_filter.modified_pattern {
         ui.colored_label(ui.visuals().error_fg_color, format!("Modified: {error}"));
     }
-    ui.horizontal_wrapped(|ui| {
+    let sfv_directory =
+        archive_sfv_directory(state, other_panel_path).map(std::borrow::Cow::into_owned);
+    let listing_directory = ui.horizontal_wrapped(|ui| {
         ui.label("Copy:");
         for format in crate::archive_export::Format::ALL {
+            if format == crate::archive_export::Format::Sfv && listing.kind != crate::archive::ArchiveKind::Zip {
+                continue;
+            }
             let response = ui.selectable_value(&mut state.copy_format, format, format.label());
             let response = response.on_hover_text(match format {
                 crate::archive_export::Format::NamesWithoutExtension => "Remove only the final suffix lexically: archive.tar.gz becomes archive.tar; .env stays .env. Applies to directory names too.",
                 crate::archive_export::Format::ParentFolders => "Copy distinct internal parent folders in displayed order; . means the archive root. The count on Copy refers to source members.",
+                crate::archive_export::Format::Sfv => "Export declared ZIP CRC-32 values without reading file data. Verify from the extraction root with the archive folder structure preserved.",
                 _ => "Copy listing metadata only, without extracting or reading member contents.",
             });
             #[cfg(feature = "visual-qa")]
@@ -243,13 +434,74 @@ pub(super) fn listing_ui(
                 actions.copy_members = Some(crate::archive_export::format(&state.path, listing, &rows, state.copy_format).map(|text| (text, count)));
             }
         }
-    });
+        let match_count = state.search_match_rows.len();
+        if match_count > 0 && ui.button(format!("Copy search matches ({match_count})"))
+            .on_hover_text("Copy the original search matches in archive order, including entries hidden by the current view.")
+            .clicked()
+        {
+            actions.copy_members = Some(crate::archive_export::format(
+                &state.path, listing, &state.search_match_rows, state.copy_format,
+            ).map(|text| (text, match_count)));
+        }
+        let directory = if state.copy_format == crate::archive_export::Format::Sfv {
+            sfv_directory.as_deref()
+        } else {
+            Some(other_panel_path)
+        };
+        let save = ui.add_enabled(export_idle && directory.is_some(), egui::Button::new("Save listing"))
+            .on_hover_text(directory.as_ref().map_or_else(
+                || "Choose an extraction folder and wait for any active extraction".to_owned(),
+                |directory| format!("Save the chosen format in {}", directory.display()),
+            ));
+        egui::Popup::menu(&save).show(|ui| {
+            let Some(directory) = directory else { return; };
+            let mut save_rows = |rows: &[usize]| {
+                actions.save_members = Some(crate::archive_export::format(&state.path, listing, rows, state.copy_format)
+                    .map(|text| (directory.join(state.copy_format.listing_filename()), text)));
+            };
+            for (selected_only, label) in [(false, "Save visible"), (true, "Save selected")] {
+                let enabled = if selected_only {
+                    state.selected.iter().any(|&row| row < listing.members.len())
+                } else {
+                    state.member_filter.visible.iter().any(|&row| row < listing.members.len())
+                };
+                if ui.add_enabled(export_idle && enabled, egui::Button::new(label)).clicked() {
+                    let rows = state.member_filter.copy_rows(listing, &state.selected, selected_only);
+                    save_rows(&rows);
+                    ui.close();
+                }
+            }
+            if match_count > 0 && ui.add_enabled(export_idle, egui::Button::new("Save search matches"))
+                .on_hover_text("Save the original search matches in archive order, including entries hidden by the current view.")
+                .clicked()
+            {
+                save_rows(&state.search_match_rows);
+                ui.close();
+            }
+            let all_label = if listing.truncated {
+                format!("Save all {} listed", listing.members.len())
+            } else {
+                "Save all members".to_owned()
+            };
+            if ui.add_enabled(export_idle && !listing.members.is_empty(), egui::Button::new(all_label))
+                .on_hover_text("Save all real listed members in the current sort order, including those hidden by filters or folder navigation.")
+                .clicked()
+            {
+                save_rows(&state.member_filter.all_export_rows(listing));
+                ui.close();
+            }
+        });
+        directory
+    }).inner;
     let order = state.member_filter.order;
+    let member_actions_idle =
+        state.run.is_none() && state.check.is_none() && state.extract.is_none();
+    let zip = listing.kind == crate::archive::ArchiveKind::Zip;
     let folder_mode = state.member_filter.folder.is_some();
-    let narrowed_view = state.member_filter.narrowed.is_some();
-    let kind_filtered = state.member_filter.kinds != Default::default();
-    let path_excluded = state.member_filter.exclude_matches;
+    let recursive_folder = state.member_filter.recursive;
+    let has_filters = state.member_filter.has_filters(&state.filter);
     let MemberFilter {
+        folder,
         visible,
         visible_set,
         focused,
@@ -258,6 +510,8 @@ pub(super) fn listing_ui(
         selection_memory,
         selection_mask,
         selection_stats,
+        compression_method,
+        encrypted,
         lower_paths,
         reset_scroll,
         ..
@@ -341,14 +595,20 @@ pub(super) fn listing_ui(
     let show_modified = ui.available_width() >= 560.0;
     let show_crc =
         listing.kind == crate::archive::ArchiveKind::Zip && ui.available_width() >= 500.0;
-    let tail_width =
-        230.0 + if show_crc { 86.0 } else { 0.0 } + if show_modified { 126.0 } else { 0.0 };
+    let (summary_field, summary_width) = match order.field {
+        ArchiveField::Compression | ArchiveField::Encryption => (order.field, 112.0),
+        _ => (ArchiveField::Ratio, 54.0),
+    };
+    let tail_width = 176.0
+        + summary_width
+        + if show_crc { 86.0 } else { 0.0 }
+        + if show_modified { 126.0 } else { 0.0 };
     let name_width = (ui.available_width() - 8.0 - tail_width).max(40.0);
     let mut columns = vec![
         (ArchiveField::Name, name_width),
         (ArchiveField::Size, 72.0),
         (ArchiveField::Packed, 72.0),
-        (ArchiveField::Ratio, 54.0),
+        (summary_field, summary_width),
     ];
     if show_crc {
         columns.push((ArchiveField::Crc32, 80.0));
@@ -388,12 +648,39 @@ pub(super) fn listing_ui(
                     header.rect,
                 )
             });
-            if header
-                .on_hover_text("Click to sort; click again to reverse")
-                .clicked()
-            {
+            let header =
+                header.on_hover_text("Click to sort; right-click to save the visible list.");
+            if header.clicked() {
                 actions.sort_requested = Some(field);
             }
+            header.context_menu(|ui| {
+                let format = crate::archive_export::Format::Paths;
+                let output = other_panel_path.join(format.listing_filename());
+                if ui
+                    .add_enabled(
+                        export_idle && !visible_set.is_empty(),
+                        egui::Button::new("Save visible paths as TXT"),
+                    )
+                    .on_hover_text(format!("Save to {}", output.display()))
+                    .on_disabled_hover_text(if visible_set.is_empty() {
+                        "No archive members match the current view."
+                    } else {
+                        "An archive report is being saved."
+                    })
+                    .clicked()
+                {
+                    let rows: Vec<_> = visible
+                        .iter()
+                        .copied()
+                        .filter(|&row| row < listing.members.len())
+                        .collect();
+                    actions.save_members = Some(
+                        crate::archive_export::format(&state.path, listing, &rows, format)
+                            .map(|text| (output, text)),
+                    );
+                    ui.close();
+                }
+            });
         }
     });
     ui.separator();
@@ -456,7 +743,7 @@ pub(super) fn listing_ui(
                     .inner_margin(Margin::symmetric(4, 3))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let path = if folder_mode {
+                            let path = if folder_mode && !recursive_folder {
                                 member
                                     .path
                                     .file_name()
@@ -501,7 +788,19 @@ pub(super) fn listing_ui(
                                 )
                             };
                             let modified = crate::search::modified_label(member.modified);
-                            let mut values = vec![(size, 72.0), (packed, 72.0), (ratio, 54.0)];
+                            let summary = match summary_field {
+                                ArchiveField::Compression => member
+                                    .zip_info
+                                    .as_ref()
+                                    .map_or_else(|| "—".into(), |info| info.compression.clone()),
+                                ArchiveField::Encryption => member
+                                    .zip_info
+                                    .as_ref()
+                                    .map_or_else(|| "—".into(), |info| info.encryption.clone()),
+                                _ => ratio,
+                            };
+                            let mut values =
+                                vec![(size, 72.0), (packed, 72.0), (summary, summary_width)];
                             if show_crc {
                                 values.push((
                                     member
@@ -553,6 +852,103 @@ pub(super) fn listing_ui(
                         member.path.display().to_string(),
                     )
                 });
+                if !synthetic && !member.is_dir {
+                    let menu_id = ui.make_persistent_id((
+                        "archive-entry-actions",
+                        &state.path,
+                        member.index,
+                        &member.path,
+                    ));
+                    egui::Popup::context_menu(&response).id(menu_id).show(|ui| {
+                        if let Some(parent) = member.path.parent()
+                            && listing.tree.is_ok()
+                            && (recursive_folder || folder.as_deref() != Some(parent))
+                            && ui.button("Show in folder").clicked()
+                        {
+                            actions.reveal_member = Some(index);
+                            ui.close();
+                        }
+
+                        let path = member.path.to_str();
+                        if ui
+                            .add_enabled(path.is_some(), egui::Button::new("Copy internal path"))
+                            .on_disabled_hover_text("This path cannot be represented as UTF-8.")
+                            .clicked()
+                            && let Some(path) = path
+                        {
+                            actions.copy_member_path = Some(path.to_owned());
+                            ui.close();
+                        }
+
+                        let format = state.copy_format;
+                        let entry_listing = || {
+                            crate::archive_export::format(&state.path, listing, &[index], format)
+                        };
+                        if ui
+                            .button("Copy entry listing")
+                            .on_hover_text(format!("Copy this entry as {}", format.label()))
+                            .clicked()
+                        {
+                            actions.copy_members = Some(entry_listing().map(|text| (text, 1)));
+                            ui.close();
+                        }
+                        let save = ui.add_enabled(
+                            export_idle && listing_directory.is_some(),
+                            egui::Button::new("Save entry listing"),
+                        );
+                        if let Some(directory) = listing_directory {
+                            let output = directory.join(format.listing_filename());
+                            if save
+                                .on_hover_text(format!("Save to {}", output.display()))
+                                .on_disabled_hover_text("An archive report is being saved.")
+                                .clicked()
+                            {
+                                actions.save_members =
+                                    Some(entry_listing().map(|text| (output, text)));
+                                ui.close();
+                            }
+                        } else {
+                            save.on_disabled_hover_text(
+                                "Choose an extraction folder and wait for any active extraction.",
+                            );
+                        }
+
+                        let destination = state.extract_destination.resolve(
+                            &state.path,
+                            other_panel_path,
+                            &state.custom_extract_folder,
+                        );
+                        let extract = ui.add_enabled(
+                            member_actions_idle && destination.is_some(),
+                            egui::Button::new("Extract this entry"),
+                        );
+                        if let Some(destination) = destination {
+                            if extract
+                                .on_hover_text(format!("Extract into {}", destination.display()))
+                                .on_disabled_hover_text("An archive operation is running.")
+                                .clicked()
+                            {
+                                actions.extract = Some(ExtractScope::Rows(vec![index]));
+                                ui.close();
+                            }
+                        } else {
+                            extract.on_disabled_hover_text("Choose a valid extraction folder.");
+                        }
+
+                        if zip
+                            && ui
+                                .add_enabled(
+                                    member_actions_idle,
+                                    egui::Button::new("Test this entry"),
+                                )
+                                .on_hover_text("Verify this ZIP entry without extracting it.")
+                                .clicked()
+                        {
+                            actions.test_member = Some(index);
+                            ui.close();
+                        }
+                    });
+                }
                 if response.clicked() {
                     let previous = *focused;
                     *focused = Some(index);
@@ -629,6 +1025,37 @@ pub(super) fn listing_ui(
                         ui.end_row();
                     }
                 });
+                if let Some(info) = &member.zip_info {
+                    ui.horizontal_wrapped(|ui| {
+                        let same_method = compression_method.as_deref() == Some(info.compression.as_str());
+                        if ui.selectable_label(same_method, "Same compression")
+                            .on_hover_text(format!("Toggle the compression filter for {}", info.compression))
+                            .clicked()
+                        {
+                            *compression_method = (!same_method).then(|| info.compression.clone());
+                            ui.ctx().request_repaint();
+                        }
+                        let same_encryption = *encrypted == Some(info.encrypted);
+                        if ui.selectable_label(same_encryption, "Same encryption status")
+                            .on_hover_text(if info.encrypted {
+                                "Toggle the filter for encrypted ZIP entries"
+                            } else {
+                                "Toggle the filter for unencrypted ZIP entries"
+                            })
+                            .clicked()
+                        {
+                            *encrypted = (!same_encryption).then_some(info.encrypted);
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                    if !info.comment.is_empty() {
+                        ui.label("File comment");
+                        egui::ScrollArea::vertical().id_salt(("zip-member-comment", member.index))
+                            .max_height(100.0).show(ui, |ui| {
+                                ui.add(egui::Label::new(&info.comment).wrap().selectable(true));
+                            });
+                    }
+                }
                 #[cfg(feature = "visual-qa")]
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("archive-rendered-details"), (member.path.clone(), observed)));
                 ui.small("Declared archive metadata; not verified file contents or extraction permissions.");
@@ -703,13 +1130,40 @@ pub(super) fn listing_ui(
                     }
                 }
         });
-        for mode in [SimilarMember::Name, SimilarMember::Folder] {
+        for mode in [SimilarMember::Name, SimilarMember::Initial, SimilarMember::Folder, SimilarMember::Size, SimilarMember::ModifiedDay] {
             if similar_selection_menu(ui, listing, lower_paths.as_deref().unwrap_or(&[]), visible, *focused, &mut state.selected, mode) {
                 *range_anchor = None;
             }
         }
+        if listing.kind == crate::archive::ArchiveKind::Zip
+            && similar_selection_menu(ui, listing, &[], visible, *focused, &mut state.selected, SimilarMember::Crc32)
+        {
+            *range_anchor = None;
+        }
     });
     ui.add_space(4.0);
+    ui.collapsing("Select by comparison", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for mode in [
+                SimilarMember::Smaller,
+                SimilarMember::Larger,
+                SimilarMember::Older,
+                SimilarMember::Newer,
+            ] {
+                if similar_selection_menu(
+                    ui,
+                    listing,
+                    &[],
+                    visible,
+                    *focused,
+                    &mut state.selected,
+                    mode,
+                ) {
+                    *range_anchor = None;
+                }
+            }
+        });
+    });
     ui.collapsing("Select by mask", |ui| {
         if selection_mask.ui(
             ui,
@@ -735,14 +1189,291 @@ pub(super) fn listing_ui(
             let _ = archive_password_input(ui, &mut state.password);
         });
     }
-    let dest_hint = format!("Extract into {}", dest.display());
+    let idle = state.extract.is_none() && state.check.is_none();
+    if idle && state.run.is_none() {
+        let destination = ui.input_mut(|input| {
+            let (event, path) =
+                input
+                    .events
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(event, input)| {
+                        let egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } = input
+                        else {
+                            return None;
+                        };
+                        if !modifiers.ctrl || modifiers.alt || modifiers.shift || modifiers.mac_cmd
+                        {
+                            return None;
+                        }
+                        let path = match key {
+                            egui::Key::Num0 => recent_outputs.front(),
+                            key => [
+                                egui::Key::Num1,
+                                egui::Key::Num2,
+                                egui::Key::Num3,
+                                egui::Key::Num4,
+                                egui::Key::Num5,
+                                egui::Key::Num6,
+                                egui::Key::Num7,
+                                egui::Key::Num8,
+                            ]
+                            .iter()
+                            .position(|digit| digit == key)
+                            .and_then(|index| favorites.get(index))
+                            .map(|favorite| &favorite.path),
+                        }?;
+                        path.is_absolute().then_some((event, path))
+                    })?;
+            input.events.remove(event);
+            Some(path)
+        });
+        if let Some(path) = destination {
+            state.extract_destination = ExtractDestination::SavedFolder(path.clone());
+        }
+    }
+    ui.add_enabled_ui(idle, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Extract to");
+            ui.selectable_value(
+                &mut state.extract_destination,
+                ExtractDestination::OtherPanel,
+                "Other panel",
+            );
+            ui.selectable_value(
+                &mut state.extract_destination,
+                ExtractDestination::ArchiveFolder,
+                "Beside archive",
+            );
+            ui.selectable_value(
+                &mut state.extract_destination,
+                ExtractDestination::NewFolder,
+                "New folder",
+            )
+            .on_hover_text("Create a folder named after the archive beside it");
+            ui.selectable_value(
+                &mut state.extract_destination,
+                ExtractDestination::Custom,
+                "Custom folder",
+            );
+            ui.menu_button("Places", |ui| {
+                let mut available = false;
+                for (label, path) in [
+                    ("Desktop", dirs::desktop_dir()),
+                    ("Documents", dirs::document_dir()),
+                    ("Downloads", dirs::download_dir()),
+                ] {
+                    let Some(path) = path.filter(|path| path.is_absolute()) else {
+                        continue;
+                    };
+                    available = true;
+                    let selected = matches!(
+                        &state.extract_destination,
+                        ExtractDestination::SavedFolder(current) if current == &path
+                    );
+                    if ui
+                        .add(egui::Button::new(label).selected(selected))
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        state.extract_destination = ExtractDestination::SavedFolder(path);
+                        ui.close();
+                    }
+                }
+                if !available {
+                    ui.weak("No standard folders are configured.");
+                }
+            });
+            if !favorites.is_empty() {
+                ui.menu_button("Favorites", |ui| {
+                    ui.set_width(250.0);
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        for (index, favorite) in favorites.iter().enumerate() {
+                            let selected = matches!(
+                                &state.extract_destination,
+                                ExtractDestination::SavedFolder(path) if path == &favorite.path
+                            );
+                            let button = egui::Button::new(&favorite.name).selected(selected).truncate();
+                            let button = if index < 8 {
+                                button.shortcut_text(format!("Ctrl+{}", index + 1))
+                            } else {
+                                button
+                            };
+                            if ui.add_enabled(
+                                favorite.path.is_absolute(),
+                                button,
+                            )
+                            .on_hover_text(favorite.path.display().to_string())
+                            .clicked() {
+                                state.extract_destination = ExtractDestination::SavedFolder(favorite.path.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
+            if !recent_outputs.is_empty() {
+                ui.menu_button("Recent outputs", |ui| {
+                    ui.set_width(290.0);
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        for (index, path) in recent_outputs.iter().enumerate() {
+                            let selected = matches!(
+                                &state.extract_destination,
+                                ExtractDestination::SavedFolder(current) if current == path
+                            );
+                            let label = path.display().to_string();
+                            let button = egui::Button::new(&label).selected(selected).truncate();
+                            let button = if index == 0 { button.shortcut_text("Ctrl+0") } else { button };
+                            if ui.add(button)
+                                .on_hover_text(label)
+                                .clicked()
+                            {
+                                state.extract_destination = ExtractDestination::SavedFolder(path.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        if state.extract_destination == ExtractDestination::Custom {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.custom_extract_folder)
+                    .hint_text("Absolute folder path")
+                    .desired_width(f32::INFINITY),
+            );
+        }
+        if listing.kind == crate::archive::ArchiveKind::Zip {
+            ui.checkbox(&mut state.zip_extract_options.rename_existing, "Rename incoming files on conflict")
+                .on_hover_text("Keep existing entries and save incoming ZIP files with a numbered suffix. Conflicting symbolic links are skipped.");
+            ui.checkbox(&mut state.zip_extract_options.flatten, "Extract without folders")
+                .on_hover_text("Save files directly in the output folder. Directory entries and symbolic links are skipped.");
+        }
+        ui.checkbox(
+            &mut state.open_output_after_extract,
+            "Open output folder after extraction",
+        );
+    });
+    let resolved_dest = state.extract_destination.resolve(
+        &state.path,
+        other_panel_path,
+        &state.custom_extract_folder,
+    );
+    let dest = resolved_dest.as_deref();
+    ui.add_enabled_ui(idle, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(path) = dest.filter(|path| {
+                state.extract_destination != ExtractDestination::NewFolder
+                    && crate::session::valid_default_archive_output(path)
+                    && default_output.as_deref() != Some(*path)
+            }) && ui
+                .small_button("Save as default")
+                .on_hover_text("Use this folder when opening another archive")
+                .clicked()
+            {
+                *default_output = Some(path.to_owned());
+            }
+            if let Some(path) = default_output.as_ref()
+                && ui
+                    .small_button("Clear default")
+                    .on_hover_text(format!("Default: {}", path.display()))
+                    .clicked()
+            {
+                *default_output = None;
+            }
+        });
+    });
+    if state.extract_destination != ExtractDestination::Custom
+        && let Some(dest) = dest
+    {
+        let path = dest.display().to_string();
+        ui.add(egui::Label::new(&path).truncate())
+            .on_hover_text(path);
+    }
+    if let Some(path) = dest {
+        let check = state.archive_space_check.as_ref();
+        let pending = check.is_some_and(|check| check.receiver.is_some());
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    idle && !pending,
+                    egui::Button::new("Check free space").small(),
+                )
+                .clicked()
+            {
+                actions.check_output_space = Some(path.to_owned());
+            }
+            if let Some(check) = check.filter(|check| check.path == path) {
+                use crate::ports::{SpacePrecision, SpaceProbeOutcome};
+                match &check.result {
+                    Some((volume_path, SpaceProbeOutcome::Known { bytes, precision })) => {
+                        let qualifier = if *precision == SpacePrecision::Exact {
+                            ""
+                        } else {
+                            "at least "
+                        };
+                        ui.label(format!("Free space: {qualifier}{}", format_size(*bytes)))
+                            .on_hover_text(format!(
+                                "Measured at {}. Available space can change before extraction.",
+                                volume_path.display()
+                            ));
+                    }
+                    Some((_, SpaceProbeOutcome::Unknown(failure))) => {
+                        ui.label("Free space unavailable")
+                            .on_hover_text(&failure.message);
+                    }
+                    None if pending => {
+                        ui.label("Checking free space…");
+                    }
+                    None => {
+                        ui.label("Free space unavailable");
+                    }
+                }
+            }
+        });
+    }
+    let can_extract = idle && dest.is_some();
+    let destination_error = if state.extract_destination == ExtractDestination::Custom {
+        "Enter a valid absolute folder path"
+    } else {
+        "Could not derive a destination from the archive name"
+    };
+    let dest_hint = dest.map_or_else(
+        || destination_error.to_owned(),
+        |path| format!("Extract into {}", path.display()),
+    );
+    let measured_space = state
+        .archive_space_check
+        .as_ref()
+        .filter(|check| Some(check.path.as_path()) == dest)
+        .and_then(|check| check.result.as_ref())
+        .map(|(_, outcome)| outcome);
+    let estimate = |ui: &mut egui::Ui, scope: ExtractScope| {
+        use crate::ports::{SpacePrecision, SpaceProbeOutcome};
+
+        let bytes = scope.estimated_bytes(listing, &state.selected, visible);
+        let size = u64::try_from(bytes).map_or_else(|_| format!("{bytes} B"), format_size);
+        ui.label(format!("Declared unpacked file size: {size}"));
+        if let Some(SpaceProbeOutcome::Known {
+            bytes: free,
+            precision: SpacePrecision::Exact,
+        }) = measured_space
+            && bytes > u128::from(*free)
+        {
+            ui.colored_label(t.accent_red, "Declared size exceeds measured free space");
+        }
+        ui.small("Estimate from archive metadata before skipping conflicts. Filesystem overhead and temporary data are excluded.");
+    };
     ui.horizontal_wrapped(|ui| {
         let n = state.selected.len();
-        let hidden = if state.filter.trim().is_empty()
-            && !folder_mode
-            && !narrowed_view
-            && !kind_filtered
-            && !path_excluded
+        let hidden = if !folder_mode && !has_filters
         {
             0
         } else {
@@ -754,15 +1485,18 @@ pub(super) fn listing_ui(
         };
         if ui
             .add_enabled(
-                n > 0 && state.extract.is_none() && state.check.is_none(),
+                n > 0 && can_extract,
                 super::dialog_button(
                     t,
                     super::ButtonRole::Primary,
-                    egui::RichText::new(extract_selected_label(n, hidden)).size(13.0),
+                    egui::RichText::new(extract_selected_label(n, hidden, &state.extract_destination)).size(13.0),
                 ),
             )
             .on_hover_text(&dest_hint)
-            .on_disabled_hover_text(if n == 0 {
+            .on_hover_ui(|ui| estimate(ui, ExtractScope::Selected))
+            .on_disabled_hover_text(if dest.is_none() {
+                destination_error
+            } else if n == 0 {
                 "Click members, or move with Up/Down and press Enter, to \
                  select them"
             } else {
@@ -770,7 +1504,56 @@ pub(super) fn listing_ui(
             })
             .clicked()
         {
-            actions.extract_selected = true;
+            actions.extract = Some(ExtractScope::Selected);
+        }
+        let visible_count = visible_set.len();
+        if visible_count < listing.members.len()
+            && ui
+                .add_enabled(
+                    visible_count > 0 && can_extract,
+                    super::dialog_button(
+                        t,
+                        super::ButtonRole::Secondary,
+                        egui::RichText::new(format!("Extract visible ({visible_count})")).size(13.0),
+                    ),
+                )
+                .on_hover_text(format!(
+                    "{dest_hint}. Use all displayed archive entries, including rows outside the viewport. Navigation folders do not expand into their contents."
+                ))
+                .on_hover_ui(|ui| estimate(ui, ExtractScope::Visible))
+                .on_disabled_hover_text(if dest.is_none() {
+                    destination_error
+                } else if visible_count == 0 {
+                    "No archive entries match this view"
+                } else {
+                    "An archive operation is running"
+                })
+                .clicked()
+        {
+            actions.extract = Some(ExtractScope::Visible);
+        }
+        let match_count = state.search_match_rows.len();
+        if match_count > 0
+            && ui
+                .add_enabled(
+                    can_extract && state.run.is_none(),
+                    super::dialog_button(
+                        t,
+                        super::ButtonRole::Secondary,
+                        egui::RichText::new(format!("Extract search matches ({match_count})")).size(13.0),
+                    ),
+                )
+                .on_hover_text(format!(
+                    "{dest_hint}. Use the original search matches, including those hidden by the current view."
+                ))
+                .on_disabled_hover_text(if dest.is_none() {
+                    destination_error
+                } else {
+                    "An archive operation is running"
+                })
+                .clicked()
+        {
+            actions.extract = Some(ExtractScope::Rows(state.search_match_rows.clone()));
         }
         let all_hint = if listing.truncated {
             format!(
@@ -783,20 +1566,28 @@ pub(super) fn listing_ui(
         };
         let all_button = ui
             .add_enabled(
-                !listing.members.is_empty() && state.extract.is_none() && state.check.is_none(),
+                !listing.members.is_empty() && can_extract,
                 super::dialog_button(
                     t,
                     super::ButtonRole::Secondary,
                     egui::RichText::new(extract_all_label(listing)).size(13.0),
                 ),
             )
-            .on_hover_text(all_hint);
+            .on_hover_text(all_hint)
+            .on_hover_ui(|ui| estimate(ui, ExtractScope::All))
+            .on_disabled_hover_text(if dest.is_none() {
+                destination_error
+            } else if listing.members.is_empty() {
+                "This archive has no listed entries"
+            } else {
+                "An archive operation is running"
+            });
         #[cfg(feature = "visual-qa")]
         ui.ctx().data_mut(|data| {
             data.insert_temp(egui::Id::new("archive-extract-all"), all_button.rect)
         });
         if all_button.clicked() {
-            actions.extract_all = true;
+            actions.extract = Some(ExtractScope::All);
         }
     });
     actions

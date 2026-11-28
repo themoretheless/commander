@@ -7,6 +7,10 @@ pub struct PanelRenderOutcome {
     /// A row asked for its context menu: the request, or why it has none.
     pub context_menu_request: Option<Result<ui_state::ContextMenuCandidate, String>>,
     pub copy_preview_text: Option<std::sync::Arc<str>>,
+    pub(crate) apply_column_preset_to_both: Option<usize>,
+    pub(crate) apply_column_preset_to_pane_tabs: Option<usize>,
+    pub(crate) copy_column_preset: Option<Result<String, String>>,
+    pub(crate) folder_location: Option<super::miller_browser::FolderLocationAction>,
     pub(crate) folder_tab: Option<super::miller_browser::FolderTabRequest>,
 }
 
@@ -243,6 +247,22 @@ fn render_book_preview(
     );
 }
 
+pub(super) fn queue_search_match_preview(
+    ctx: &egui::Context,
+    side: ActivePanel,
+    path: PathBuf,
+    line: usize,
+) {
+    let side = match side {
+        ActivePanel::Left => "left",
+        ActivePanel::Right => "right",
+    };
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new(("document_source", side)), true);
+        data.insert_temp(text_preview_scroll_id(side).with("search-match"), (path, line));
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_text_preview(
     ui: &mut egui::Ui,
@@ -401,6 +421,22 @@ fn render_text_preview(
                 } else {
                     0.0
                 };
+                let mut jump_to_match = false;
+                if let Some(lines) = &mut lines {
+                    let request = ui.ctx().data_mut(|data| {
+                        data.remove_temp::<(PathBuf, usize)>(
+                            text_preview_scroll_id(panel_side).with("search-match"),
+                        )
+                    });
+                    if let Some((target, line)) = request
+                        && target == path
+                    {
+                        jump_to_match = lines.go_to_line(line);
+                        if !jump_to_match {
+                            ui.colored_label(t.accent_warning, "The matched line is unavailable in this preview");
+                        }
+                    }
+                }
                 if let Some(lines) = &mut lines {
                     lines.toolbar(ui, lines_id);
                 }
@@ -408,7 +444,11 @@ fn render_text_preview(
                     ui,
                     text_preview_scroll_id(panel_side),
                     TextPreviewLayoutKey {
-                        content: content.clone(),
+                        content: lines
+                            .as_ref()
+                            .and_then(crate::preview_lines::PreviewLines::display_content)
+                            .unwrap_or(content)
+                            .clone(),
                         wrap_width: if wrap || (!source && kind.is_some()) {
                             (ui.available_width() - gutter).max(24.0)
                         } else {
@@ -441,10 +481,20 @@ fn render_text_preview(
                 if copy.clicked() {
                     *copy_preview_text = Some(std::sync::Arc::from(galley.text()));
                 }
+                if let Some(lines) = &mut lines
+                    && let Some(text) = lines.copy_range_control(ui)
+                {
+                    *copy_preview_text = Some(text);
+                }
+                if let Some(crate::preview_find::SearchTextAction::Copy(text)) = find.search_text_controls(ui, find_id, None, plain_source.then_some(path)) {
+                    *copy_preview_text = Some(text);
+                }
                 // The preview follows the cursor, and each newly shown file
                 // opens at its top.
                 let scroll_id = text_preview_scroll_id(panel_side);
-                let mut scroll = egui::ScrollArea::both().id_salt(scroll_id);
+                let mut scroll = egui::ScrollArea::both()
+                    .id_salt(scroll_id)
+                    .animated(!jump_to_match);
                 if text_preview_path_changed(ui.ctx(), scroll_id, path) {
                     ui.ctx().data_mut(|data| {
                         data.remove_temp::<ScrollCommand>(scroll_id.with("keyboard_scroll"));
@@ -563,12 +613,43 @@ fn facet_chip(ui: &mut egui::Ui, label: &str, active: bool, t: &ThemeColors) -> 
 }
 
 /// The kind chips, one exclusive group.
-const KIND_CHIPS: [(&str, KindFacet); 5] = [
+const KIND_CHIPS: &[(&str, KindFacet)] = &[
     ("Folders", KindFacet::Folders),
     ("Images", KindFacet::Images),
     ("Docs", KindFacet::Docs),
     ("Archives", KindFacet::Archives),
     ("Code", KindFacet::Code),
+];
+
+const EXTRA_KIND_FILTERS: &[(&str, KindFacet)] = &[
+    ("Regular files", KindFacet::RegularFiles),
+    ("Empty files", KindFacet::EmptyFiles),
+    ("Symlinks", KindFacet::Symlinks),
+    ("Broken links", KindFacet::BrokenSymlinks),
+    #[cfg(unix)]
+    ("Executable files", KindFacet::ExecutableFiles),
+    #[cfg(unix)]
+    ("Multiple hard links", KindFacet::MultipleHardLinks),
+    #[cfg(unix)]
+    (
+        "FIFO",
+        KindFacet::Special(crate::query::SpecialFileType::Fifo),
+    ),
+    #[cfg(unix)]
+    (
+        "Sockets",
+        KindFacet::Special(crate::query::SpecialFileType::Socket),
+    ),
+    #[cfg(unix)]
+    (
+        "Block devices",
+        KindFacet::Special(crate::query::SpecialFileType::BlockDevice),
+    ),
+    #[cfg(unix)]
+    (
+        "Character devices",
+        KindFacet::Special(crate::query::SpecialFileType::CharDevice),
+    ),
 ];
 
 /// The minimum-size chips, one exclusive group.
@@ -806,21 +887,148 @@ pub fn pane_filter_id(panel_side: &str) -> egui::Id {
 
 /// The pane's filter box. Both panes share the hint text, so the field is
 /// named after its pane for screen readers.
+fn filter_range_menu<T: Copy + Ord + std::hash::Hash + std::fmt::Debug + ToString>(
+    ui: &mut egui::Ui,
+    label: &str,
+    hint: &str,
+    bounds: (Option<T>, Option<T>),
+    error_color: egui::Color32,
+    parse_value: impl Fn(&str) -> Result<T, &'static str>,
+    display: (bool, impl Fn(T) -> String),
+) -> Option<(Option<T>, Option<T>)> {
+    let (inclusive, format_bound) = display;
+    let mut applied = None;
+    let caption = match bounds {
+        (Some(min), Some(max)) if inclusive && min == max => {
+            format!("{label} = {}", format_bound(min))
+        }
+        (Some(min), Some(max)) => format!("{label} {}–{}", format_bound(min), format_bound(max)),
+        (Some(min), None) => format!(
+            "{label} {}{}",
+            if inclusive { "≥" } else { ">" },
+            format_bound(min)
+        ),
+        (None, Some(max)) => format!(
+            "{label} {}{}",
+            if inclusive { "≤" } else { "<" },
+            format_bound(max)
+        ),
+        (None, None) => format!("{label}…"),
+    };
+    ui.menu_button(caption, |ui| {
+        let id = ui.id().with(("range", bounds));
+        let mut draft = ui
+            .ctx()
+            .data(|data| data.get_temp::<(String, String)>(id))
+            .unwrap_or_else(|| {
+                (
+                    bounds.0.map_or_else(String::new, |bytes| bytes.to_string()),
+                    bounds.1.map_or_else(String::new, |bytes| bytes.to_string()),
+                )
+            });
+        ui.horizontal(|ui| {
+            ui.label("Minimum");
+            ui.text_edit_singleline(&mut draft.0);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Maximum");
+            ui.text_edit_singleline(&mut draft.1);
+        });
+        ui.label(hint);
+        let parse = |value: &str| {
+            let value = value.trim();
+            if value.is_empty() {
+                Ok(None)
+            } else {
+                parse_value(value).map(Some)
+            }
+        };
+        let range = parse(&draft.0).and_then(|min| {
+            let max = parse(&draft.1)?;
+            if matches!((min, max), (Some(min), Some(max)) if min > max || (!inclusive && min == max)) {
+                return Err(if inclusive { "Minimum exceeds maximum" } else { "Start must be before end" });
+            }
+            Ok((min, max))
+        });
+        if let Err(message) = range {
+            ui.colored_label(error_color, message);
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(range.is_ok(), egui::Button::new("Apply"))
+                .clicked()
+                && let Ok(bounds) = range
+            {
+                applied = Some(bounds);
+            }
+            if ui
+                .add_enabled(bounds != (None, None), egui::Button::new("Clear range"))
+                .clicked()
+            {
+                applied = Some((None, None));
+            }
+        });
+        if applied.is_some() {
+            ui.ctx()
+                .data_mut(|data| data.remove::<(String, String)>(id));
+            ui.close();
+        } else {
+            ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+        }
+    });
+    applied
+}
+
 fn pane_filter_field(
     ui: &mut egui::Ui,
     query: &mut String,
     width: f32,
     panel_side: &str,
+    mode: &str,
 ) -> egui::Response {
+    use crate::name_filter::{
+        EXCLUDE_EXTENDED_GLOB_PREFIX, EXCLUDE_GLOB_PREFIX, EXTENDED_GLOB_PREFIX, GLOB_PREFIX,
+        REGEX_PREFIX,
+    };
+    let (hint, syntax) = match mode {
+        "'" => (
+            "Literal: [draft]",
+            "Match the exact sequence anywhere in the name, including spaces and punctuation.",
+        ),
+        GLOB_PREFIX => (
+            "Glob: *.rs",
+            "Match the whole name. * matches any sequence and ? matches one character.",
+        ),
+        EXTENDED_GLOB_PREFIX => (
+            "Extended glob: report[1-3].txt",
+            "Match ranges with brackets and alternatives with braces.",
+        ),
+        EXCLUDE_GLOB_PREFIX => (
+            "Exclude glob: *.tmp",
+            "Hide names that match the whole-name wildcard pattern.",
+        ),
+        EXCLUDE_EXTENDED_GLOB_PREFIX => (
+            "Exclude: {*.tmp,*.bak}",
+            "Hide names that match any alternative in braces.",
+        ),
+        REGEX_PREFIX => (
+            r"Regex: ^report[0-9]+\.txt$",
+            "Match a regular expression anywhere in the name unless you anchor it.",
+        ),
+        _ => (
+            "Filter names…",
+            "Fuzzy name filter. Use ^text for a prefix, text$ for a suffix, ^text$ for a whole name, or !text to exclude a literal match. Use spaced && or | to combine conditions. Quote a literal term containing spaces or operators.",
+        ),
+    };
     let response = ui.add_sized(
         Vec2::new(width, 26.0),
         egui::TextEdit::singleline(query)
             .id(pane_filter_id(panel_side))
-            .hint_text("\u{1f50d} Filter\u{2026}")
+            .hint_text(hint)
             .desired_width(f32::INFINITY)
             .margin(egui::vec2(8.0, 4.0)),
     );
-    let response = response.on_hover_text("Fuzzy name filter. Use ^text for a prefix, text$ for a suffix, ^text$ for a whole name, or !text to exclude a literal match. Combine conditions with && or alternatives with |, surrounded by spaces; double-quote a literal alternative containing spaces or |. Start with an apostrophe (') for literal text; spaces after it are significant. Matching is case-insensitive.");
+    let response = response.on_hover_text(format!("{syntax}\nUse Up and Down to move between filtered results. Press Enter to return to the file list."));
     let label = format!("Filter {panel_side} pane");
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_label(label);
@@ -868,27 +1076,213 @@ const ROW_LEAD_WIDTH: f32 = {
 /// Whether the column header shows Size/Modified: only when the rows below
 /// show those columns too.
 fn header_shows_metadata(header_width: f32) -> bool {
-    crate::accessibility::file_row_layout(header_width - ROW_LEAD_WIDTH).show_metadata
+    crate::accessibility::file_row_layout(header_width - ROW_LEAD_WIDTH, false).show_metadata
 }
 
 /// The sortable column headers; returns the clicked column. Size and
 /// Modified sit right-aligned but are laid out left to right, so Tab
 /// visits Name, Size, Modified in the order they appear.
+const METADATA_COLUMNS: [(&str, SortColumn); 12] = [
+    ("Modified", SortColumn::Modified),
+    ("Created", SortColumn::Created),
+    ("Accessed", SortColumn::Accessed),
+    ("Changed", SortColumn::Changed),
+    ("Extension", SortColumn::Extension),
+    ("Name bytes", SortColumn::NameLength),
+    ("Kind", SortColumn::Kind),
+    ("Mode", SortColumn::Permissions),
+    ("Owner ID", SortColumn::Owner),
+    ("Group ID", SortColumn::Group),
+    ("Links", SortColumn::HardLinks),
+    ("Inode", SortColumn::Inode),
+];
+
+fn metadata_column_label(column: SortColumn) -> &'static str {
+    METADATA_COLUMNS
+        .iter()
+        .find_map(|&(label, candidate)| (column == candidate).then_some(label))
+        .unwrap_or("Modified")
+}
+
+fn size_column_label(column: SortColumn) -> &'static str {
+    if column == SortColumn::Allocated { "Allocated" } else { "Size" }
+}
+
+fn column_preset_summary(view: crate::panel::ViewConfig) -> String {
+    let name = if view.hide_name_extensions() { "Name without extension" } else { "Full filename" };
+    if view.names_only() {
+        return format!("Names only · {name}");
+    }
+    let size_format = if view.exact_sizes() { "exact bytes" } else { "automatic units" };
+    let date_format = if view.absolute_dates() { "calendar dates" } else { "relative dates" };
+    format!(
+        "{name} · {} · {} · {size_format} · {date_format}",
+        size_column_label(view.size_column()),
+        metadata_column_label(view.metadata_column()),
+    )
+}
+
+enum ColumnHeaderAction {
+    Sort(SortColumn),
+    ShuffleListing,
+    PinSize(Option<SortColumn>),
+    PinMetadata(Option<SortColumn>),
+    ToggleExactSizes,
+    ToggleNameExtensions,
+    ToggleNamesOnly,
+    SplitNameAndExtension,
+    ResetListingColumns,
+    SaveListingColumns(usize),
+    ApplyListingColumns(usize),
+    ApplyListingColumnsToBoth(usize),
+    ApplyListingColumnsToPaneTabs(usize),
+    ClearListingColumns(usize),
+    CopyListingColumns(usize),
+    ToggleAbsoluteDates,
+}
+
 fn column_headers(
     ui: &mut egui::Ui,
     order_for: impl Fn(SortColumn) -> Option<SortOrder>,
     color: Color32,
     show_metadata: bool,
-) -> Option<SortColumn> {
+    view: crate::panel::ViewConfig,
+    presets: &mut [Option<crate::panel::ListingColumnPreset>; 3],
+) -> Option<ColumnHeaderAction> {
+    let show_metadata = show_metadata && !view.names_only();
     let mut clicked = None;
-    let (name_label, name_column) = if order_for(SortColumn::Stem).is_some() {
-        ("Name (no extension)", SortColumn::Stem)
+    let name_column = if view.sort_column() == SortColumn::Stem {
+        SortColumn::Stem
     } else {
-        ("Name", SortColumn::Name)
+        SortColumn::Name
     };
-    if crate::app::glyphs::sort_header(ui, name_label, order_for(name_column), color).clicked() {
-        clicked = Some(name_column);
+    let split_names = view.hide_name_extensions()
+        && view.pinned_metadata() == Some(SortColumn::Extension);
+    let name_label = if view.hide_name_extensions() && (!split_names || show_metadata) {
+        "Name (no extension)"
+    } else {
+        "Name"
+    };
+    let name_header = crate::app::glyphs::sort_header(ui, name_label, order_for(name_column), color);
+    if name_header.clicked() {
+        clicked = Some(ColumnHeaderAction::Sort(name_column));
     }
+    name_header.context_menu(|ui| {
+        for (label, column) in [
+            ("Sort by name", SortColumn::Name),
+            ("Sort by name without extension", SortColumn::Stem),
+            ("Sort by filename byte length", SortColumn::NameLength),
+        ] {
+            if ui.button(label).clicked() {
+                clicked = Some(ColumnHeaderAction::Sort(column));
+                ui.close();
+            }
+        }
+        if ui.button("Shuffle file list").clicked() {
+            clicked = Some(ColumnHeaderAction::ShuffleListing);
+            ui.close();
+        }
+        ui.separator();
+        for (label, hidden) in [("Full filename", false), ("Name without extension", true)] {
+            let selected = !split_names && view.hide_name_extensions() == hidden;
+            if ui.selectable_label(selected, label).clicked() {
+                if view.hide_name_extensions() != hidden || split_names {
+                    clicked = Some(if split_names && hidden {
+                        ColumnHeaderAction::PinMetadata(None)
+                    } else {
+                        ColumnHeaderAction::ToggleNameExtensions
+                    });
+                }
+                ui.close();
+            }
+        }
+        if ui.selectable_label(split_names, "Separate name and extension").clicked() {
+            if !split_names {
+                clicked = Some(ColumnHeaderAction::SplitNameAndExtension);
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui.selectable_label(view.names_only(), "Names only").clicked() {
+            clicked = Some(ColumnHeaderAction::ToggleNamesOnly);
+            ui.close();
+        }
+        ui.collapsing("Column presets", |ui| {
+            for (slot, preset) in presets.iter_mut().enumerate() {
+                ui.push_id(slot, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Preset {}", slot + 1));
+                        if ui.add_enabled(preset.is_some(), egui::Button::new("Apply")).clicked() {
+                            clicked = Some(ColumnHeaderAction::ApplyListingColumns(slot));
+                            ui.close();
+                        }
+                        let label = if preset.is_some() { "Replace" } else { "Save" };
+                        if ui.button(label).clicked() {
+                            clicked = Some(ColumnHeaderAction::SaveListingColumns(slot));
+                            ui.close();
+                        }
+                        if ui.add_enabled(preset.is_some(), egui::Button::new("Clear")).clicked() {
+                            clicked = Some(ColumnHeaderAction::ClearListingColumns(slot));
+                            ui.close();
+                        }
+                    });
+                    if ui.add_enabled(preset.is_some(), egui::Button::new("Apply to both panes")).clicked() {
+                        clicked = Some(ColumnHeaderAction::ApplyListingColumnsToBoth(slot));
+                        ui.close();
+                    }
+                    if ui.add_enabled(preset.is_some(), egui::Button::new("Apply to all tabs in this pane")).clicked() {
+                        clicked = Some(ColumnHeaderAction::ApplyListingColumnsToPaneTabs(slot));
+                        ui.close();
+                    }
+                    if ui.add_enabled(preset.is_some(), egui::Button::new("Copy preset JSON")).clicked() {
+                        clicked = Some(ColumnHeaderAction::CopyListingColumns(slot));
+                        ui.close();
+                    }
+                    if let Some(preset) = preset {
+                        let input = ui.add(
+                            egui::TextEdit::singleline(&mut preset.name)
+                                .hint_text("Preset name")
+                                .desired_width(180.0)
+                                .char_limit(48),
+                        );
+                        input.widget_info(|| egui::WidgetInfo::labeled(
+                            egui::WidgetType::TextEdit, true, format!("Name for preset {}", slot + 1),
+                        ));
+                        let summary = column_preset_summary(preset.view);
+                        ui.add(egui::Label::new(&summary).wrap()).on_hover_text(&summary);
+                    }
+                });
+            }
+            ui.collapsing("Import preset JSON", |ui| {
+                let id = ui.id().with("column-preset-import");
+                let mut text = ui.ctx().data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
+                ui.add(egui::TextEdit::multiline(&mut text)
+                    .hint_text("Paste preset JSON")
+                    .desired_width(240.0)
+                    .desired_rows(3)
+                    .char_limit(4096));
+                if let Some(slot) = presets.iter().position(Option::is_none) {
+                    let result = crate::panel::ListingColumnPreset::import(&text);
+                    if ui.add_enabled(result.is_ok(), egui::Button::new(format!("Import into preset {}", slot + 1))).clicked()
+                        && let Ok(preset) = result
+                    {
+                        presets[slot] = Some(preset);
+                        text.clear();
+                    } else if let Err(error) = result && !text.trim().is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                } else {
+                    ui.small("Clear a slot to import a preset.");
+                }
+                ui.ctx().data_mut(|data| data.insert_temp(id, text));
+            });
+        });
+        ui.separator();
+        if ui.button("Reset file list columns").clicked() {
+            clicked = Some(ColumnHeaderAction::ResetListingColumns);
+            ui.close();
+        }
+    });
     if !show_metadata {
         return clicked;
     }
@@ -905,25 +1299,11 @@ fn column_headers(
     };
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.add_space(8.0);
-        let (size_label, size_column) = if order_for(SortColumn::Allocated).is_some() {
-            ("Allocated", SortColumn::Allocated)
-        } else {
-            ("Size", SortColumn::Size)
-        };
+        let size_column = view.size_column();
+        let size_label = size_column_label(size_column);
         let size_order = order_for(size_column);
-        let (time_label, time_column) = if order_for(SortColumn::HardLinks).is_some() {
-            ("Links", SortColumn::HardLinks)
-        } else if order_for(SortColumn::Inode).is_some() {
-            ("Inode", SortColumn::Inode)
-        } else if order_for(SortColumn::Accessed).is_some() {
-            ("Accessed", SortColumn::Accessed)
-        } else if order_for(SortColumn::Changed).is_some() {
-            ("Changed", SortColumn::Changed)
-        } else if order_for(SortColumn::Created).is_some() {
-            ("Created", SortColumn::Created)
-        } else {
-            ("Modified", SortColumn::Modified)
-        };
+        let time_column = view.metadata_column();
+        let time_label = metadata_column_label(time_column);
         let modified_order = order_for(time_column);
         let width = header_width(ui, size_label, size_order)
             + GAP
@@ -932,14 +1312,65 @@ fn column_headers(
             Vec2::new(width, ui.available_height()),
             Layout::left_to_right(Align::Center),
             |ui| {
-                if crate::app::glyphs::sort_header(ui, size_label, size_order, color).clicked() {
-                    clicked = Some(size_column);
+                let size_header = crate::app::glyphs::sort_header(ui, size_label, size_order, color);
+                if size_header.clicked() {
+                    clicked = Some(ColumnHeaderAction::Sort(size_column));
                 }
+                size_header.context_menu(|ui| {
+                    let pinned = view.pinned_size().is_some();
+                    let pin_label = if pinned { "Follow sorting" } else { "Keep this column visible" };
+                    if ui.button(pin_label).clicked() {
+                        clicked = Some(ColumnHeaderAction::PinSize((!pinned).then_some(size_column)));
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.label("Display column");
+                    for (label, column) in [("Size", SortColumn::Size), ("Allocated", SortColumn::Allocated)] {
+                        if ui.selectable_label(size_column == column, label).clicked() {
+                            clicked = Some(ColumnHeaderAction::PinSize(Some(column)));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    for (label, exact) in [("Automatic units", false), ("Exact bytes", true)] {
+                        if ui.selectable_label(view.exact_sizes() == exact, label).clicked() {
+                            if view.exact_sizes() != exact {
+                                clicked = Some(ColumnHeaderAction::ToggleExactSizes);
+                            }
+                            ui.close();
+                        }
+                    }
+                });
                 ui.add_space(GAP);
-                if crate::app::glyphs::sort_header(ui, time_label, modified_order, color).clicked()
-                {
-                    clicked = Some(time_column);
+                let time_header = crate::app::glyphs::sort_header(ui, time_label, modified_order, color);
+                if time_header.clicked() {
+                    clicked = Some(ColumnHeaderAction::Sort(time_column));
                 }
+                time_header.context_menu(|ui| {
+                    let pinned = view.pinned_metadata().is_some();
+                    let pin_label = if pinned { "Follow sorting" } else { "Keep this column visible" };
+                    if ui.button(pin_label).clicked() {
+                        clicked = Some(ColumnHeaderAction::PinMetadata((!pinned).then_some(time_column)));
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.label("Display column");
+                    for (label, column) in METADATA_COLUMNS {
+                        if ui.selectable_label(time_column == column, label).clicked() {
+                            clicked = Some(ColumnHeaderAction::PinMetadata(Some(column)));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    for (label, absolute) in [("Relative dates", false), ("Calendar dates", true)] {
+                        if ui.selectable_label(view.absolute_dates() == absolute, label).clicked() {
+                            if view.absolute_dates() != absolute {
+                                clicked = Some(ColumnHeaderAction::ToggleAbsoluteDates);
+                            }
+                            ui.close();
+                        }
+                    }
+                });
             },
         );
     });
@@ -950,7 +1381,9 @@ impl App {
     /// A row of toggleable quick-filter chips under the filter box.
     fn facet_chips(ui: &mut egui::Ui, panel: &mut PanelState, t: &ThemeColors) -> bool {
         let before = panel.facets();
-        let mut facets = before;
+        let mut facets = before.clone();
+        let has_text = !crate::name_filter::normalized_query(panel.search_query()).is_empty();
+        let mut clear_all = false;
         Frame::NONE
             .fill(Color32::TRANSPARENT)
             .inner_margin(Margin {
@@ -970,11 +1403,283 @@ impl App {
                     let f = &mut facets;
                     // Kind and size chips are each one exclusive group:
                     // clicking the active one clears it.
-                    for (label, kind) in KIND_CHIPS {
-                        if chip(ui, label, f.kind == Some(kind)) {
-                            toggle_choice(&mut f.kind, kind);
+                    for &(label, kind) in KIND_CHIPS {
+                        let category = kind.file_kind();
+                        let active = f.kind == Some(kind)
+                            || f.selected_kinds()
+                                .any(|selected| Some(selected) == category);
+                        if facet_chip(ui, label, active, t)
+                            .on_hover_text(
+                                "Shift-click to add or remove this category from a combination",
+                            )
+                            .clicked()
+                        {
+                            if ui.input(|input| input.modifiers.shift)
+                                && let Some(category) = category
+                            {
+                                f.toggle_category(category);
+                            } else {
+                                toggle_choice(&mut f.kind, kind);
+                                f.kinds.fill(false);
+                            }
                         }
                     }
+                    let extra_kind = EXTRA_KIND_FILTERS
+                        .iter()
+                        .find(|(_, kind)| f.kind == Some(*kind));
+                    let label = extra_kind.map_or("More file types…", |(label, _)| *label);
+                    ui.menu_button(label, |ui| {
+                        for &(label, kind) in EXTRA_KIND_FILTERS {
+                            if ui.selectable_label(f.kind == Some(kind), label).clicked() {
+                                toggle_choice(&mut f.kind, kind);
+                                f.kinds.fill(false);
+                                ui.close();
+                            }
+                        }
+                    });
+                    let selected_kinds = f.selected_kinds().count();
+                    let label = if selected_kinds > 0 {
+                        format!("File categories ({selected_kinds})")
+                    } else {
+                        "Combine file categories…".to_string()
+                    };
+                    ui.menu_button(label, |ui| {
+                        for (kind, selected) in FacetSet::KINDS.into_iter().zip(&mut f.kinds) {
+                            if ui.checkbox(selected, kind.label()).changed() {
+                                f.kind = None;
+                            }
+                        }
+                    });
+                    let extension_count = f.extensions.len() + f.excluded_extensions.len();
+                    let label = if extension_count == 0 {
+                        "Extensions…".to_string()
+                    } else {
+                        format!("Extensions ({extension_count})")
+                    };
+                    ui.menu_button(label, |ui| {
+                        let id = ui.id().with("extension-filter");
+                        for (label, extensions) in [
+                            ("Remove included extension", &mut f.extensions),
+                            ("Remove excluded extension", &mut f.excluded_extensions),
+                        ] {
+                            if extensions.is_empty() {
+                                continue;
+                            }
+                            let mut remove = None;
+                            ui.menu_button(label, |ui| {
+                                for extension in extensions.iter() {
+                                    if ui.button(extension.as_str()).clicked() {
+                                        remove = Some(extension.clone());
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            if let Some(remove) = remove {
+                                *extensions = extensions.iter()
+                                    .filter(|extension| **extension != remove)
+                                    .cloned()
+                                    .collect();
+                                ui.ctx().data_mut(|data| data.remove::<(String, String)>(id));
+                                return;
+                            }
+                        }
+                        let mut draft = ui
+                            .ctx()
+                            .data(|data| data.get_temp::<(String, String)>(id))
+                            .unwrap_or_else(|| {
+                                (f.extensions.join(", "), f.excluded_extensions.join(", "))
+                            });
+                        ui.label("Include extensions");
+                        ui.text_edit_singleline(&mut draft.0);
+                        ui.label("Exclude extensions");
+                        ui.text_edit_singleline(&mut draft.1);
+                        ui.label("Separate extensions with commas, e.g. png, tar.gz. Use no extension for files without a suffix.");
+                        let parse = |draft: &str| -> Vec<String> {
+                            if draft.trim().is_empty() {
+                                return Vec::new();
+                            }
+                            draft
+                                .split(',')
+                                .map(|part| {
+                                    let part = part.trim();
+                                    part.strip_prefix('.').unwrap_or(part).to_lowercase()
+                                })
+                                .collect()
+                        };
+                        let include = parse(&draft.0);
+                        let exclude = parse(&draft.1);
+                        let valid = include.len() <= 32
+                            && exclude.len() <= 32
+                            && include.iter().chain(&exclude).all(|extension| {
+                                extension == crate::query::NO_EXTENSION
+                                    || crate::query::valid_panel_extension(extension)
+                            });
+                        if !valid {
+                            ui.colored_label(
+                                t.accent_red,
+                                "Enter up to 32 valid extensions in each list",
+                            );
+                        }
+                        if ui.add_enabled(valid, egui::Button::new("Apply")).clicked() {
+                            f.extensions = include.into();
+                            f.excluded_extensions = exclude.into();
+                            ui.ctx()
+                                .data_mut(|data| data.remove::<(String, String)>(id));
+                            ui.close();
+                        } else {
+                            ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                        }
+                    });
+                    let exclusion_count = f.excluded_names.len() + f.excluded_directories.len();
+                    let label = if exclusion_count == 0 {
+                        "Exclude names…".to_string()
+                    } else {
+                        format!("Exclude names ({exclusion_count})")
+                    };
+                    ui.menu_button(label, |ui| {
+                        let id = ui.id().with("excluded-name-patterns");
+                        let mut draft = ui
+                            .ctx()
+                            .data(|data| data.get_temp::<(String, String)>(id))
+                            .unwrap_or_else(|| {
+                                (
+                                    f.excluded_names.join(", "),
+                                    f.excluded_directories.join(", "),
+                                )
+                            });
+                        ui.label("File masks");
+                        ui.text_edit_singleline(&mut draft.0);
+                        ui.label("Folder masks");
+                        ui.text_edit_singleline(&mut draft.1);
+                        ui.label("Separate masks with commas, e.g. *.tmp, *.bak");
+                        let parse = |text: &str| -> Vec<String> {
+                            if text.trim().is_empty() {
+                                Vec::new()
+                            } else {
+                                text.split(',').map(str::trim).map(str::to_owned).collect()
+                            }
+                        };
+                        let files = parse(&draft.0);
+                        let folders = parse(&draft.1);
+                        let valid = files.len() <= 32
+                            && folders.len() <= 32
+                            && files.iter().chain(&folders).all(|pattern| {
+                                !pattern.is_empty()
+                                    && !pattern.contains('/')
+                                    && crate::query::compile_name_glob(pattern, false).is_ok()
+                            });
+                        if !valid {
+                            ui.colored_label(
+                                t.accent_red,
+                                "Enter up to 32 name masks in each list",
+                            );
+                        }
+                        let preview_id = id.with("preview");
+                        let visible = panel.filtered_indices();
+                        if ui
+                            .add_enabled(valid, egui::Button::new("Preview matches"))
+                            .clicked()
+                        {
+                            let compile = |patterns: &[String]| {
+                                patterns
+                                    .iter()
+                                    .map(|pattern| crate::query::compile_name_glob(pattern, false))
+                                    .collect::<Result<Vec<_>, _>>()
+                            };
+                            if let (Ok(file_masks), Ok(folder_masks)) =
+                                (compile(&files), compile(&folders))
+                            {
+                                let mut counts = (0usize, 0usize);
+                                let mut samples = Vec::new();
+                                for &index in visible.iter() {
+                                    let entry = &panel.entries()[index];
+                                    let masks = if entry.is_dir {
+                                        if entry.is_symlink() {
+                                            continue;
+                                        }
+                                        &folder_masks
+                                    } else {
+                                        &file_masks
+                                    };
+                                    if !masks.iter().any(|mask| mask.is_match(&entry.name)) {
+                                        continue;
+                                    }
+                                    if entry.is_dir {
+                                        counts.1 += 1;
+                                    } else {
+                                        counts.0 += 1;
+                                    }
+                                    if samples.len() < 8 {
+                                        samples.push((entry.name.clone(), entry.is_dir));
+                                    }
+                                }
+                                ui.ctx().data_mut(|data| {
+                                    data.insert_temp(
+                                        preview_id,
+                                        (
+                                            draft.clone(),
+                                            panel.current_path.clone(),
+                                            visible.clone(),
+                                            counts,
+                                            samples,
+                                        ),
+                                    )
+                                });
+                            }
+                        }
+                        type ExclusionPreview = (
+                            (String, String),
+                            std::path::PathBuf,
+                            std::sync::Arc<[usize]>,
+                            (usize, usize),
+                            Vec<(String, bool)>,
+                        );
+                        if let Some((_, _, _, (files, folders), samples)) = ui
+                            .ctx()
+                            .data(|data| data.get_temp::<ExclusionPreview>(preview_id))
+                            .filter(|(preview_draft, path, snapshot, _, _)| {
+                                preview_draft == &draft
+                                    && path == &panel.current_path
+                                    && std::sync::Arc::ptr_eq(snapshot, &visible)
+                            })
+                        {
+                            ui.label(format!(
+                                "Visible matches to hide: {files} files, {folders} folders"
+                            ));
+                            for (name, directory) in &samples {
+                                let name = crate::display_name::visible_controls(name);
+                                let kind = if *directory { "Folder" } else { "File" };
+                                ui.add(egui::Label::new(format!("{kind}: {name}")).truncate());
+                            }
+                            let remaining = files + folders - samples.len();
+                            if remaining > 0 {
+                                ui.label(format!("{remaining} more matches"));
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                exclusion_count > 0,
+                                egui::Button::new("Clear name exclusions"),
+                            )
+                            .clicked()
+                        {
+                            f.excluded_names = Default::default();
+                            f.excluded_directories = Default::default();
+                            ui.ctx()
+                                .data_mut(|data| data.remove::<(String, String)>(id));
+                            ui.close();
+                            return;
+                        }
+                        if ui.add_enabled(valid, egui::Button::new("Apply")).clicked() {
+                            f.excluded_names = files.into();
+                            f.excluded_directories = folders.into();
+                            ui.ctx()
+                                .data_mut(|data| data.remove::<(String, String)>(id));
+                            ui.close();
+                        } else {
+                            ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                        }
+                    });
                     ui.add_space(6.0);
                     for (label, bytes) in SIZE_CHIPS {
                         if chip(ui, label, f.min_size == Some(bytes)) {
@@ -982,6 +1687,219 @@ impl App {
                         }
                     }
                     ui.add_space(6.0);
+                    for (label, bytes) in [("≤1 MiB", 1 << 20), ("≤100 MiB", 100 << 20)] {
+                        if chip(ui, label, f.max_size == Some(bytes)) {
+                            toggle_choice(&mut f.max_size, bytes);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    if let Some((min, max)) = filter_range_menu(
+                        ui,
+                        "Size range",
+                        "Use bytes, KiB, MiB or GiB. Leave a bound empty to omit it.",
+                        (f.min_size, f.max_size),
+                        t.accent_red,
+                        crate::query::parse_bytes,
+                        (true, crate::query::format_bytes),
+                    ) {
+                        f.min_size = min;
+                        f.max_size = max;
+                    }
+                    if let Some((min, max)) = filter_range_menu(
+                        ui,
+                        "Allocated size",
+                        "Space on disk in bytes, KiB, MiB or GiB. Unknown sizes are excluded.",
+                        (f.min_allocated, f.max_allocated),
+                        t.accent_red,
+                        crate::query::parse_bytes,
+                        (true, crate::query::format_bytes),
+                    ) {
+                        f.min_allocated = min;
+                        f.max_allocated = max;
+                    }
+                    #[cfg(unix)]
+                    if let Some((min, max)) = filter_range_menu(
+                        ui,
+                        "Hard-link count",
+                        "Enter inclusive bounds. Unknown counts are excluded.",
+                        (f.min_links, f.max_links),
+                        t.accent_red,
+                        |value| {
+                            value
+                                .parse::<u64>()
+                                .map_err(|_| "Enter a non-negative whole number")
+                        },
+                        (true, |count: u64| count.to_string()),
+                    ) {
+                        f.min_links = min;
+                        f.max_links = max;
+                    }
+                    if let Some((min, max)) = filter_range_menu(
+                        ui,
+                        "Modified age",
+                        "Days since modification. Leave a bound empty to omit it.",
+                        (f.min_age_days, f.max_age_days),
+                        t.accent_red,
+                        |value| {
+                            value
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|days| days.checked_mul(86_400).is_some())
+                                .ok_or("Enter a non-negative number of whole days")
+                        },
+                        (true, |days| format!("{days}d")),
+                    ) {
+                        f.min_age_days = min;
+                        f.max_age_days = max;
+                    }
+                    #[cfg(unix)]
+                    ui.menu_button(
+                        if f.permissions.is_some() {
+                            "Permissions ✓"
+                        } else {
+                            "Permissions…"
+                        },
+                        |ui| {
+                            let id = ui.id().with("permission-filter");
+                            let mut draft = ui
+                                .ctx()
+                                .data(|data| data.get_temp::<String>(id))
+                                .unwrap_or_else(|| {
+                                    f.permissions.as_ref().map_or_else(String::new, |filter| {
+                                        filter.expression.clone()
+                                    })
+                                });
+                            ui.label("Unix mode pattern, e.g. ux+ or 022-");
+                            ui.text_edit_singleline(&mut draft);
+                            let parsed = if draft.trim().is_empty() {
+                                Ok(None)
+                            } else {
+                                crate::panel::PermissionFacet::parse(draft.trim())
+                                    .map(|filter| Some(std::sync::Arc::new(filter)))
+                            };
+                            if let Err(error) = &parsed {
+                                ui.colored_label(t.accent_red, &error.message);
+                            }
+                            if ui
+                                .add_enabled(parsed.is_ok(), egui::Button::new("Apply"))
+                                .clicked()
+                                && let Ok(filter) = parsed
+                            {
+                                f.permissions = filter;
+                                ui.ctx().data_mut(|data| data.remove::<String>(id));
+                                ui.close();
+                            } else {
+                                ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                            }
+                        },
+                    );
+                    #[cfg(unix)]
+                    ui.menu_button(
+                        if f.owner_uid.is_some() || f.group_gid.is_some() {
+                            "Ownership ✓"
+                        } else {
+                            "Ownership…"
+                        },
+                        |ui| {
+                            let id = ui.id().with(("ownership-filter", f.owner_uid, f.group_gid));
+                            let format_id =
+                                |(id, exclude)| format!("{}{id}", if exclude { "!" } else { "" });
+                            let mut draft = ui
+                                .ctx()
+                                .data(|data| data.get_temp::<(String, String)>(id))
+                                .unwrap_or_else(|| {
+                                    (
+                                        f.owner_uid.map_or_else(String::new, format_id),
+                                        f.group_gid.map_or_else(String::new, format_id),
+                                    )
+                                });
+                            ui.label("Owner UID");
+                            ui.text_edit_singleline(&mut draft.0);
+                            ui.label("Group GID");
+                            ui.text_edit_singleline(&mut draft.1);
+                            ui.label("Use ! before an ID to exclude it");
+                            let parse = |value: &str, field| {
+                                let value = value.trim();
+                                if value.is_empty() {
+                                    Ok(None)
+                                } else {
+                                    crate::query::parse_numeric_id(value, field).map(Some)
+                                }
+                            };
+                            let values = parse(&draft.0, "uid")
+                                .and_then(|uid| parse(&draft.1, "gid").map(|gid| (uid, gid)));
+                            if values.is_err() {
+                                ui.colored_label(
+                                    t.accent_red,
+                                    "Enter a numeric ID or !ID to exclude it",
+                                );
+                            }
+                            if ui
+                                .add_enabled(values.is_ok(), egui::Button::new("Apply"))
+                                .clicked()
+                                && let Ok((uid, gid)) = values
+                            {
+                                f.owner_uid = uid;
+                                f.group_gid = gid;
+                                ui.ctx()
+                                    .data_mut(|data| data.remove::<(String, String)>(id));
+                                ui.close();
+                            } else {
+                                ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                            }
+                        },
+                    );
+                    let date_count = [
+                        (f.accessed_after, f.accessed_before),
+                        (f.modified_after, f.modified_before),
+                        (f.created_after, f.created_before),
+                        (f.changed_after, f.changed_before),
+                    ]
+                    .into_iter()
+                    .filter(|(after, before)| after.is_some() || before.is_some())
+                    .count();
+                    let dates = if date_count == 0 {
+                        "Dates…".to_string()
+                    } else {
+                        format!("Dates ({date_count})")
+                    };
+                    ui.menu_button(dates, |ui| {
+                        for (label, after, before) in [
+                            (
+                                "Last accessed",
+                                &mut f.accessed_after,
+                                &mut f.accessed_before,
+                            ),
+                            (
+                                "Modified date",
+                                &mut f.modified_after,
+                                &mut f.modified_before,
+                            ),
+                            ("Created", &mut f.created_after, &mut f.created_before),
+                            (
+                                "Metadata changed",
+                                &mut f.changed_after,
+                                &mut f.changed_before,
+                            ),
+                        ] {
+                            if let Some(bounds) = filter_range_menu(
+                                ui,
+                                label,
+                                "Use YYYY-MM-DD. Bounds are exclusive at midnight UTC.",
+                                (*after, *before),
+                                t.accent_red,
+                                |value| {
+                                    crate::query::parse_absolute_time(value)
+                                        .map_err(|_| "Enter a date as YYYY-MM-DD")?;
+                                    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                                        .map_err(|_| "Enter a date as YYYY-MM-DD")
+                                },
+                                (false, |date: chrono::NaiveDate| date.to_string()),
+                            ) {
+                                (*after, *before) = bounds;
+                            }
+                        }
+                    });
                     for (label, hover, age) in AGE_CHIPS {
                         if facet_chip(ui, label, age_chip_active(f, age), t)
                             .on_hover_text(hover)
@@ -1002,8 +1920,30 @@ impl App {
                     if !f.is_empty() && chip(ui, "\u{00d7} Clear", false) {
                         *f = FacetSet::default();
                     }
+                    if has_text || !before.is_empty() {
+                        let label = if panel.filters_paused() {
+                            "Resume filters"
+                        } else {
+                            "Pause filters"
+                        };
+                        if ui.small_button(label).clicked() {
+                            panel.toggle_filter_pause();
+                        }
+                    }
+                    if has_text && !before.is_empty() {
+                        clear_all = ui
+                            .small_button("Clear all filters")
+                            .on_hover_text(
+                                "Clear the name filter and all filter chips in this pane",
+                            )
+                            .clicked();
+                    }
                 });
             });
+        if clear_all {
+            panel.clear_filters();
+            return true;
+        }
         if facets != before {
             panel.set_facets(facets);
             true
@@ -1031,6 +1971,7 @@ impl App {
         tree_open: bool,
         size_bars: bool,
         compare: Option<&crate::compare::CompareMap>,
+        staged_files: Option<&crate::workspace::StagedFiles>,
         opener: &dyn Fn(crate::ports::OpenRequest),
         dragging: bool,
         dragged: &[std::path::PathBuf],
@@ -1039,13 +1980,18 @@ impl App {
         nav_locked: bool,
         high_contrast: bool,
         tab_revision: u64,
+        column_presets: &mut [Option<crate::panel::ListingColumnPreset>; 3],
     ) -> PanelRenderOutcome {
         let panel_bg = t.bg_panel;
         let mut tree_toggle = false;
         let mut context_menu_request = None;
         let mut folder_tab = None;
+        let mut folder_location = None;
         let mut listed_folder_tab = None;
         let mut copy_preview_text = None;
+        let mut copy_column_preset = None;
+        let mut apply_column_preset_to_both = None;
+        let mut apply_column_preset_to_pane_tabs = None;
 
         // The mouse's side buttons step through this pane's history while
         // the pointer is over it, like the Back/Forward buttons.
@@ -1091,7 +2037,7 @@ impl App {
                             );
                             #[cfg(any(test,feature="visual-qa"))]
                             ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("history-button",panel_side,true)),back_rect));
-                            super::navigation_history::history_menu(&back_resp,panel,tab_revision,panel_side,true);
+                            super::navigation_history::history_menu(&back_resp,panel,tab_revision,panel_side,true,&mut folder_tab,&mut folder_location);
                             if back_resp.clicked() && can_back {
                                 panel.go_back();
                             }
@@ -1107,7 +2053,7 @@ impl App {
                             crate::app::glyphs::navigation_triangle(ui, fwd_rect, true, fwd_color);
                             #[cfg(any(test,feature="visual-qa"))]
                             ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("history-button",panel_side,false)),fwd_rect));
-                            super::navigation_history::history_menu(&fwd_resp,panel,tab_revision,panel_side,false);
+                            super::navigation_history::history_menu(&fwd_resp,panel,tab_revision,panel_side,false,&mut folder_tab,&mut folder_location);
                             if fwd_resp.clicked() && can_fwd {
                                 panel.go_forward();
                             }
@@ -1223,8 +2169,25 @@ impl App {
 
                             let crumb_owner=panel.current_path.clone();
                             let crumb_generation=panel.entries_gen();
+                            let mut crumb_drop = None;
+                            let mut crumb_can_enter = false;
                             let mut crumb_actions=|response:&egui::Response,path:&std::path::Path,collapsed:bool| {
-                                super::miller_browser::folder_tab_actions(response,&crumb_owner,crumb_generation,path,if collapsed {super::miller_browser::FolderOrigin::CollapsedBreadcrumb(tab_revision)}else{super::miller_browser::FolderOrigin::Breadcrumb(tab_revision)},&mut folder_tab);
+                                super::miller_browser::folder_tab_actions_with_location(response,&crumb_owner,crumb_generation,path,if collapsed {super::miller_browser::FolderOrigin::CollapsedBreadcrumb(tab_revision)}else{super::miller_browser::FolderOrigin::Breadcrumb(tab_revision)},&mut folder_tab,Some(&mut folder_location));
+                                if dragging && !dragged.is_empty()
+                                    && response.contains_pointer()
+                                    && (collapsed || !egui::Popup::is_any_open(&response.ctx))
+                                {
+                                    crumb_drop = Some(path.to_path_buf());
+                                    if super::file_list::accepts_row_drop(path, dragged) {
+                                        crumb_can_enter = !collapsed && path != crumb_owner;
+                                        response.ctx.layer_painter(response.layer_id).rect_stroke(
+                                            response.rect,
+                                            CornerRadius::same(4),
+                                            Stroke::new(1.0, t.accent),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                }
                                 #[cfg(any(test,feature="visual-qa"))]
                                 response.ctx.data_mut(|d|d.insert_temp(egui::Id::new(("breadcrumb-tab-target",panel_side,path)),response.rect));
                             };
@@ -1253,7 +2216,7 @@ impl App {
 
                                 // Collapsed ancestors behind a "..." menu.
                                 if layout.is_elided() {
-                                    let menu = super::miller_browser::path_components_menu(ui, |ui| {
+                                    let menu = super::miller_browser::path_components_menu(ui, dragging && !dragged.is_empty(), |ui| {
                                         for c in &layout.collapsed {
                                             let row=ui.button(&c.label);
                                             crumb_actions(&row,&c.full_path,true);
@@ -1296,6 +2259,36 @@ impl App {
                                     }
                                 }
                             });
+                            let hover_id = egui::Id::new(("breadcrumb-drag-hover", panel_side));
+                            let hovered = crumb_drop.as_ref().filter(|_| {
+                                crumb_can_enter && ui.input(|input| input.pointer.primary_down())
+                            });
+                            if let Some(path) = hovered {
+                                const OPEN_DELAY: f64 = 0.65;
+                                let now = ui.input(|input| input.time);
+                                let start = ui.ctx().data_mut(|data| {
+                                    let start = data.get_temp::<(std::path::PathBuf, f64)>(hover_id)
+                                        .filter(|(previous, _)| previous == path)
+                                        .map_or(now, |(_, start)| start);
+                                    data.insert_temp(hover_id, (path.clone(), start));
+                                    start
+                                });
+                                let remaining = OPEN_DELAY - (now - start);
+                                if remaining > 0.0 {
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+                                } else if path.is_dir() {
+                                    let entries = panel.drag.take_entries();
+                                    panel.navigate_to(path.clone());
+                                    panel.drag.set(entries);
+                                    ui.ctx().data_mut(|data| data.remove::<(std::path::PathBuf, f64)>(hover_id));
+                                    ui.ctx().request_repaint();
+                                }
+                            } else {
+                                ui.ctx().data_mut(|data| data.remove::<(std::path::PathBuf, f64)>(hover_id));
+                            }
+                            if let Some(path) = crumb_drop {
+                                panel.drag.set_drop_target(path);
+                            }
                             if let Some(path) = nav_to_crumb {
                                 panel.navigate_to(path);
                             }
@@ -1315,19 +2308,104 @@ impl App {
                                 ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("browser-mode",panel_side,label)),choice.rect));
                                 if choice.clicked() { panel.set_browser_mode(mode); }
                             }
-                            let mut query = panel.search_query().to_string();
-                            let text_filter_active = !query.trim().is_empty();
+                            let stored_query = panel.search_query();
+                            let case_prefix = crate::name_filter::CASE_PREFIX;
+                            let case_query = stored_query.trim_start().strip_prefix(case_prefix);
+                            let mut case_sensitive = case_query.is_some();
+                            let stored_query = case_query.unwrap_or(stored_query);
+                            let exclude_extended = crate::name_filter::EXCLUDE_EXTENDED_GLOB_PREFIX;
+                            let exclude_glob = crate::name_filter::EXCLUDE_GLOB_PREFIX;
+                            let extended_glob = crate::name_filter::EXTENDED_GLOB_PREFIX;
+                            let glob_prefix = crate::name_filter::GLOB_PREFIX;
+                            let regex_prefix = crate::name_filter::REGEX_PREFIX;
+                            let mut mode = "";
+                            let mut query = stored_query.to_string();
+                            for prefix in ["'", glob_prefix, extended_glob, exclude_glob, exclude_extended, regex_prefix] {
+                                if let Some(pattern) = stored_query.trim_start().strip_prefix(prefix) {
+                                    mode = prefix;
+                                    query = pattern.to_string();
+                                    break;
+                                }
+                            }
+                            let previous_mode = mode;
+                            egui::ComboBox::from_id_salt(("pane-filter-mode", panel_side))
+                                .selected_text(match mode { "'" => "Literal", "regex:" => "Regex", "glob:" => "Glob", "xglob:" => "Extended glob", "notglob:" => "Exclude glob", "notxglob:" => "Exclude extended glob", _ => "Fuzzy" })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut mode, "", "Fuzzy");
+                                    ui.selectable_value(&mut mode, "'", "Literal");
+                                    ui.selectable_value(&mut mode, glob_prefix, "Glob");
+                                    ui.selectable_value(&mut mode, extended_glob, "Extended glob");
+                                    ui.selectable_value(&mut mode, exclude_glob, "Exclude glob");
+                                    ui.selectable_value(&mut mode, exclude_extended, "Exclude extended glob").on_hover_text("Use braces for multiple patterns, such as {*.tmp,*.bak}");
+                                    ui.selectable_value(&mut mode, regex_prefix, "Regex");
+                                });
+                            filter_changed |= mode != previous_mode;
+                            let case = ui.toggle_value(&mut case_sensitive, "Aa")
+                                .on_hover_text("Match case");
+                            ui.ctx().accesskit_node_builder(case.id, |node| node.set_label("Match case"));
+                            filter_changed |= case.changed();
+                            let text_filter_active = if mode.is_empty() { !query.trim().is_empty() } else { !query.is_empty() };
                             let clear_width = if text_filter_active { 30.0 } else { 0.0 };
                             let input_width = (ui.available_width() - clear_width).max(80.0);
-                            filter_changed |=
-                                pane_filter_field(ui, &mut query, input_width, panel_side)
-                                    .changed();
+                            let filter_id = pane_filter_id(panel_side);
+                            let finish_filter = ui.memory(|memory| memory.has_focus(filter_id))
+                                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                            let filter_step = if text_filter_active
+                                && ui.memory(|memory| memory.has_focus(pane_filter_id(panel_side)))
+                            {
+                                ui.input_mut(|input| {
+                                    if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                        Some(true)
+                                    } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                        Some(false)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            } else { None };
+                            let field = pane_filter_field(ui, &mut query, input_width, panel_side, mode);
+                            filter_changed |= field.changed();
                             if text_filter_active && clear_filter_button(ui, t).clicked() {
                                 query.clear();
                                 filter_changed = true;
                             }
+                            if matches!(mode, "regex:" | "glob:" | "xglob:" | "notglob:" | "notxglob:") && !query.is_empty() {
+                                let id = egui::Id::new(("pane-filter-pattern-error", panel_side, mode, case_sensitive));
+                                let cached = ui.ctx().data(|data| data.get_temp::<(String, Option<String>)>(id));
+                                let diagnostic = cached.filter(|(pattern, _)| pattern == &query).map_or_else(|| {
+                                    let diagnostic = if mode == extended_glob || mode == exclude_extended {
+                                        crate::name_filter::compile_extended_glob(&query, case_sensitive).err().map(|error| error.to_string())
+                                    } else if mode == glob_prefix || mode == exclude_glob {
+                                        crate::query::compile_name_glob(&query, case_sensitive)
+                                            .err().map(|error| error.message)
+                                    } else {
+                                        crate::name_filter::compile_regex(&query, case_sensitive)
+                                            .err().map(|error| error.to_string())
+                                    }.map(|message| message.lines().last().unwrap_or(&message).to_string());
+                                    ui.ctx().data_mut(|data| data.insert_temp(id, (query.clone(), diagnostic.clone())));
+                                    diagnostic
+                                }, |(_, diagnostic)| diagnostic);
+                                if let Some(diagnostic) = diagnostic {
+                                    let kind = if mode != regex_prefix { "Invalid glob pattern" } else { "Invalid regular expression" };
+                                    let message = format!("{kind}: {diagnostic}");
+                                    ui.painter().rect_stroke(field.rect, 4.0, Stroke::new(1.0, t.accent_red), egui::StrokeKind::Inside);
+                                    ui.ctx().accesskit_node_builder(field.id, |node| node.set_description(message.clone()));
+                                    field.on_hover_text(message);
+                                }
+                            }
+                            query.insert_str(0, mode);
+                            if case_sensitive { query.insert_str(0, case_prefix); }
                             if query != panel.search_query() {
                                 panel.set_search_query(query);
+                            }
+                            if let Some(forward) = filter_step {
+                                panel.step_filter_match(forward);
+                            }
+                            if finish_filter {
+                                if text_filter_active && panel.cursor_entry().is_none() {
+                                    panel.step_filter_match(true);
+                                }
+                                ui.memory_mut(|memory| memory.surrender_focus(filter_id));
                             }
                         });
                     });
@@ -1370,13 +2448,62 @@ impl App {
                                 );
                                 ui.add_space(4.0);
                             }
-                            if let Some(column) = column_headers(
+                            if let Some(action) = column_headers(
                                 ui,
                                 |column| panel.sort_order_for(column),
                                 header_text,
                                 show_metadata,
+                                panel.view_config(),
+                                column_presets,
                             ) {
-                                panel.set_sort(column);
+                                match action {
+                                    ColumnHeaderAction::ShuffleListing => panel.shuffle_listing(),
+                                    ColumnHeaderAction::Sort(column) => panel.set_sort(column),
+                                    ColumnHeaderAction::PinSize(column) => panel.set_pinned_size(column),
+                                    ColumnHeaderAction::PinMetadata(column) => panel.set_pinned_metadata(column),
+                                    ColumnHeaderAction::ToggleNamesOnly => panel.toggle_names_only(),
+                                    ColumnHeaderAction::ToggleExactSizes => panel.toggle_exact_sizes(),
+                                    ColumnHeaderAction::ToggleNameExtensions => {
+                                        let view = panel.view_config();
+                                        if view.hide_name_extensions()
+                                            && view.pinned_metadata() == Some(SortColumn::Extension)
+                                        {
+                                            panel.set_pinned_metadata(None);
+                                        }
+                                        panel.toggle_name_extensions();
+                                    }
+                                    ColumnHeaderAction::SaveListingColumns(slot) => {
+                                        crate::panel::ListingColumnPreset::save(
+                                            &mut column_presets[slot], panel.view_config(),
+                                        );
+                                    }
+                                    ColumnHeaderAction::ApplyListingColumns(slot) => {
+                                        if let Some(preset) = &column_presets[slot] {
+                                            panel.copy_listing_columns_from(preset.view);
+                                        }
+                                    }
+                                    ColumnHeaderAction::ApplyListingColumnsToBoth(slot) => {
+                                        apply_column_preset_to_both = Some(slot);
+                                    }
+                                    ColumnHeaderAction::ApplyListingColumnsToPaneTabs(slot) => {
+                                        apply_column_preset_to_pane_tabs = Some(slot);
+                                    }
+                                    ColumnHeaderAction::CopyListingColumns(slot) => {
+                                        copy_column_preset = column_presets[slot].as_ref()
+                                            .map(crate::panel::ListingColumnPreset::export);
+                                    }
+                                    ColumnHeaderAction::ClearListingColumns(slot) => {
+                                        column_presets[slot] = None;
+                                    }
+                                    ColumnHeaderAction::ResetListingColumns => panel.reset_listing_columns(),
+                                    ColumnHeaderAction::SplitNameAndExtension => {
+                                        if !panel.view_config().hide_name_extensions() {
+                                            panel.toggle_name_extensions();
+                                        }
+                                        panel.set_pinned_metadata(Some(SortColumn::Extension));
+                                    }
+                                    ColumnHeaderAction::ToggleAbsoluteDates => panel.toggle_absolute_dates(),
+                                }
                             }
                         });
                     });
@@ -1585,7 +2712,13 @@ impl App {
                         {
                             image_cache.cancel_text_preview_if_active(identity);
                         }
+                        ui.ctx().data_mut(|data| {
+                            data.remove_temp::<(PathBuf, usize)>(
+                                text_preview_scroll_id(panel_side).with("search-match"),
+                            );
+                        });
                         panel.preview = None;
+                        panel.preview_pinned = false;
                     }
                     return;
                 }
@@ -1606,12 +2739,14 @@ impl App {
                         panel_side,
                         size_bars,
                         compare,
+                        staged_files,
                         opener,
                         dragging,
                         dragged,
                         metrics,
                         reduced_motion,
                         &mut listed_folder_tab,
+                        &mut folder_location,
                     );
                 });
             });
@@ -1620,6 +2755,10 @@ impl App {
             tree_toggle,
             context_menu_request,
             copy_preview_text,
+            copy_column_preset,
+            apply_column_preset_to_both,
+            apply_column_preset_to_pane_tabs,
+            folder_location,
             // The list renderer resets its own output; it must not discard
             // an action already emitted by the path bar in this frame.
             folder_tab: folder_tab.or(listed_folder_tab),
@@ -1681,6 +2820,7 @@ mod tests {
                                 false,
                                 false,
                                 None,
+                                None,
                                 &|_| {},
                                 false,
                                 &[],
@@ -1689,6 +2829,7 @@ mod tests {
                                 false,
                                 false,
                                 7,
+                                &mut [const { None }; 3],
                             )
                             .folder_tab;
                         },
@@ -2049,6 +3190,42 @@ mod tests {
     }
 
     #[test]
+    fn search_match_preview_opens_formatted_document_at_source_line() {
+        let mut cache = crate::image_cache::ImageCache::new();
+        let path = PathBuf::from("/notes.md");
+        let content: std::sync::Arc<str> = "one\rnext\r\nlast\n".repeat(100).into();
+        let ctx = egui::Context::default();
+        let lines_id = text_preview_scroll_id("right").with("lines");
+        queue_search_match_preview(&ctx, ActivePanel::Right, path.clone(), 190);
+        for body in [None, Some(&content), Some(&content)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 480.0),
+                )),
+                ..Default::default()
+            };
+            let _ = crate::testutil::take_egui_output(ctx.run_ui(input, |ui| {
+                render_text_preview(
+                    ui,
+                    &path,
+                    body,
+                    &mut cache,
+                    &ThemeColors::high_contrast_dark(),
+                    "right",
+                    &mut false,
+                    &mut None,
+                    true,
+                );
+            }));
+        }
+        let lines = ctx
+            .data(|data| data.get_temp::<crate::preview_lines::PreviewLines>(lines_id))
+            .expect("source line state");
+        assert_eq!(lines.navigation_state(), (301, Some(190), false, true));
+    }
+
+    #[test]
     fn source_preview_exposes_line_controls_but_formatted_documents_do_not() {
         let mut cache = crate::image_cache::ImageCache::new();
         let content: std::sync::Arc<str> = "first\nsecond\n".into();
@@ -2371,6 +3548,7 @@ mod tests {
                             false,
                             false,
                             None,
+                            None,
                             &|_| {},
                             false,
                             &[],
@@ -2379,6 +3557,7 @@ mod tests {
                             false,
                             false,
                             0,
+                            &mut [const { None }; 3],
                         );
                     });
                 assert!(
@@ -2395,7 +3574,7 @@ mod tests {
     fn column_headers_tab_in_visual_order() {
         let labels = labels_in_tree_order(|ui| {
             ui.horizontal(|ui| {
-                column_headers(ui, |_| None, Color32::WHITE, true);
+                column_headers(ui, |_| None, Color32::WHITE, true, Default::default(), &mut [const { None }; 3]);
             });
         });
         let position = |name: &str| {
@@ -2409,13 +3588,100 @@ mod tests {
     }
 
     #[test]
+    fn alternate_sorts_expose_the_matching_metadata_header() {
+        for (header, sort) in METADATA_COLUMNS {
+            let labels = labels_in_tree_order(|ui| {
+                ui.horizontal(|ui| {
+                    column_headers(
+                        ui,
+                        |column| (column == sort).then_some(SortOrder::Asc),
+                        Color32::WHITE,
+                        true,
+                        crate::panel::ViewConfig::default().with_sort(sort, SortOrder::Asc),
+                        &mut [const { None }; 3],
+                    );
+                });
+            });
+            assert!(labels.iter().any(|label| label.starts_with(header)));
+            if sort != SortColumn::Modified {
+                assert!(!labels.iter().any(|label| label.starts_with("Modified")));
+            }
+        }
+    }
+
+    #[test]
+    fn column_preset_summary_uses_effective_columns_and_formats() {
+        let view = crate::panel::ViewConfig::default()
+            .with_sort(SortColumn::Owner, SortOrder::Asc)
+            .with_pinned_size(Some(SortColumn::Allocated))
+            .with_hidden_name_extensions(true)
+            .with_exact_sizes(true)
+            .with_absolute_dates(true);
+        assert_eq!(
+            column_preset_summary(view),
+            "Name without extension · Allocated · Owner ID · exact bytes · calendar dates",
+        );
+    }
+
+    #[test]
+    fn pinned_headers_remain_visible_when_sorting_by_name() {
+        let labels = labels_in_tree_order(|ui| {
+            ui.horizontal(|ui| {
+                column_headers(
+                    ui,
+                    |column| (column == SortColumn::Name).then_some(SortOrder::Asc),
+                    Color32::WHITE,
+                    true,
+                    crate::panel::ViewConfig::default()
+                        .with_pinned_metadata(Some(SortColumn::Owner))
+                        .with_pinned_size(Some(SortColumn::Allocated)),
+                    &mut [const { None }; 3],
+                );
+            });
+        });
+        assert!(labels.iter().any(|label| label.starts_with("Owner ID")));
+        assert!(labels.iter().any(|label| label.starts_with("Allocated")));
+        assert!(labels.iter().any(|label| label.starts_with("Name, sorted ascending")));
+    }
+
+    #[test]
+    fn split_names_show_extension_only_when_metadata_fits() {
+        let view = crate::panel::ViewConfig::default()
+            .with_hidden_name_extensions(true)
+            .with_pinned_metadata(Some(SortColumn::Extension));
+        for wide in [false, true] {
+            let labels = labels_in_tree_order(|ui| {
+                ui.horizontal(|ui| {
+                    column_headers(ui, |_| None, Color32::WHITE, wide, view, &mut [const { None }; 3]);
+                });
+            });
+            assert_eq!(labels.iter().any(|label| label.starts_with("Extension")), wide);
+            assert_eq!(labels.iter().any(|label| label.starts_with("Name (no extension)")), wide);
+        }
+    }
+
+    #[test]
+    fn names_only_hides_metadata_even_in_a_wide_listing() {
+        let labels = labels_in_tree_order(|ui| {
+            column_headers(ui, |_| None, Color32::WHITE, true,
+                crate::panel::ViewConfig::default().with_names_only(true),
+                &mut [const { None }; 3]);
+        });
+        assert!(labels.iter().any(|label| label.starts_with("Name")));
+        assert!(!labels.iter().any(|label| label.starts_with("Size") || label.starts_with("Modified")));
+        let row = crate::accessibility::file_row_layout(400.0, true);
+        assert!(!row.show_metadata);
+        assert_eq!(row.name_width, 400.0);
+    }
+
+    #[test]
     fn narrow_headers_drop_the_columns_the_rows_drop() {
         assert!(!header_shows_metadata(150.0));
         assert!(header_shows_metadata(400.0));
         // The rows lose their metadata below 160 px of name space.
         assert!(!header_shows_metadata(160.0 + ROW_LEAD_WIDTH - 1.0));
         let labels = labels_in_tree_order(|ui| {
-            column_headers(ui, |_| None, Color32::WHITE, false);
+            column_headers(ui, |_| None, Color32::WHITE, false, Default::default(), &mut [const { None }; 3]);
         });
         assert!(labels.iter().all(|label| !label.starts_with("Size")));
     }
@@ -2425,7 +3691,7 @@ mod tests {
         let t = ThemeColors::dark();
         let nodes = accesskit_nodes(|ui| {
             let mut query = String::from("abc");
-            pane_filter_field(ui, &mut query, 120.0, "left");
+            pane_filter_field(ui, &mut query, 120.0, "left", "");
             clear_filter_button(ui, &t);
         });
         assert_eq!(

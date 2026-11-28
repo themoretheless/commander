@@ -13,10 +13,16 @@ pub enum LinkTargetState {
 pub struct LinkInfo {
     pub target: Result<PathBuf, String>,
     pub state: LinkTargetState,
+    pub(super) lexical_mode: Option<u32>,
 }
 impl LinkInfo {
-    pub(super) fn observe(path: &Path, followed: &io::Result<fs::Metadata>) -> Self {
+    pub(super) fn observe(
+        path: &Path,
+        followed: &io::Result<fs::Metadata>,
+        lexical_mode: Option<u32>,
+    ) -> Self {
         Self {
+            lexical_mode,
             target: fs::read_link(path).map_err(|error| error.to_string()),
             state: match followed {
                 Ok(_) => LinkTargetState::Available,
@@ -48,12 +54,14 @@ mod tests {
         let dir = crate::testutil::TempDir::new();
         let path = dir.path().join("link");
         std::os::unix::fs::symlink("absent", &path).unwrap();
-        let missing = LinkInfo::observe(&path, &Err(io::Error::from(io::ErrorKind::NotFound)));
+        let missing =
+            LinkInfo::observe(&path, &Err(io::Error::from(io::ErrorKind::NotFound)), None);
         assert_eq!(missing.state, LinkTargetState::Missing);
         assert_eq!(missing.target, Ok(PathBuf::from("absent")));
         let denied = LinkInfo::observe(
             &path,
             &Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            None,
         );
         assert!(matches!(denied.state, LinkTargetState::Unavailable(_)));
         assert!(denied.status().starts_with("Target unavailable:"));
@@ -100,6 +108,7 @@ mod card_tests {
         entry.symlink = Some(std::sync::Arc::new(LinkInfo::observe(
             &path,
             &Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            None,
         )));
         let card = make_info(&entry, None, None);
         assert_eq!(card.kind, "Symlink (target unavailable)");

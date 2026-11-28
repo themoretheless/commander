@@ -190,17 +190,37 @@ impl ListingState {
                 valid_until,
             ),
             None => {
+                let compile_exclusions = |masks: &[String]| {
+                    masks
+                        .iter()
+                        .map(|mask| crate::query::compile_name_glob(mask, false))
+                        .collect::<Result<Vec<_>, _>>()
+                };
+                let excluded_names = compile_exclusions(&facets.excluded_names);
+                let excluded_directories = compile_exclusions(&facets.excluded_directories);
                 let no_facets = facets.is_empty();
                 let indices = self
                     .entries
                     .iter()
                     .enumerate()
                     .filter(|(_, entry)| matcher.is_match(&entry.name))
+                    .filter(|(_, entry)| {
+                        let exclusions = if entry.is_dir && !entry.is_symlink() {
+                            &excluded_directories
+                        } else if !entry.is_dir {
+                            &excluded_names
+                        } else {
+                            return true;
+                        };
+                        exclusions.as_ref().is_ok_and(|patterns| {
+                            !patterns.iter().any(|pattern| pattern.is_match(&entry.name))
+                        })
+                    })
                     .filter(|(_, entry)| no_facets || facet_matches(entry, &facets, now))
                     .map(|(index, _)| index)
                     .collect::<Vec<_>>()
                     .into();
-                (indices, next_age_transition(&self.entries, facets, now))
+                (indices, next_age_transition(&self.entries, &facets, now))
             }
         };
         *self.filter_cache.borrow_mut() = FilterCache {
@@ -547,7 +567,7 @@ mod tests {
         let before = modified + Duration::from_secs(24 * 60 * 60 - 1);
         let at_boundary = modified + Duration::from_secs(24 * 60 * 60);
 
-        let fresh = listing.filtered_snapshot_at("", facets, before);
+        let fresh = listing.filtered_snapshot_at("", facets.clone(), before);
         assert!(fresh.is_empty());
         let old = listing.filtered_snapshot_at("", facets, at_boundary);
         assert_eq!(&*old, &[0]);

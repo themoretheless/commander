@@ -19,6 +19,12 @@ pub enum SyncPolicy {
     /// Each side receives the other's newer or unique files; genuine
     /// same-time-different-size conflicts are left for the user to resolve.
     TwoWay,
+    ExistingLeftToRight,
+    ExistingRightToLeft,
+    MissingLeftToRight,
+    MissingRightToLeft,
+    NewerLeftToRight,
+    NewerRightToLeft,
 }
 
 /// How an entry on one side relates to the same-named entry on the other.
@@ -55,6 +61,41 @@ pub enum SyncDirection {
     Skip,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DirectionTotals {
+    pub known_file_bytes: u128,
+    pub unmeasured_entries: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CopyTotals {
+    pub to_left: DirectionTotals,
+    pub to_right: DirectionTotals,
+}
+
+impl CopyTotals {
+    pub fn record(&mut self, row: &SyncAction) {
+        let totals = match row.direction {
+            SyncDirection::ToLeft => &mut self.to_left,
+            SyncDirection::ToRight => &mut self.to_right,
+            SyncDirection::Skip => return,
+        };
+        if let Some(bytes) = row.planned_file_bytes() {
+            totals.known_file_bytes += u128::from(bytes);
+        } else {
+            totals.unmeasured_entries += 1;
+        }
+    }
+
+    pub fn from_rows<'a>(rows: impl IntoIterator<Item = &'a SyncAction>) -> Self {
+        let mut totals = Self::default();
+        for row in rows {
+            totals.record(row);
+        }
+        totals
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SyncAction {
     pub content: crate::sync_content::Comparison,
@@ -66,6 +107,9 @@ pub struct SyncAction {
     pub direction: SyncDirection,
     left_path: Option<PathBuf>,
     right_path: Option<PathBuf>,
+    file_bytes: [Option<u64>; 2],
+    modified: [Option<std::time::SystemTime>; 2],
+    directories: [bool; 2],
     /// Size and modified text of each side, for a pair of files, so a row
     /// can show what differs before the user picks a direction.
     sides: Option<[SideFacts; 2]>,
@@ -74,6 +118,7 @@ pub struct SyncAction {
 /// One side of a paired file row, as the panels display it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct SideFacts {
+    bytes: u64,
     size: String,
     modified: String,
 }
@@ -81,6 +126,7 @@ struct SideFacts {
 impl SideFacts {
     fn of(entry: &FileEntry) -> Self {
         Self {
+            bytes: entry.size,
             size: entry.size_str.clone(),
             modified: entry.modified_str.clone(),
         }
@@ -101,7 +147,12 @@ impl SyncAction {
         ) {
             SyncDirection::Skip
         } else {
-            default_direction(self.status, policy)
+            let direction = default_direction(self.status, policy);
+            if self.allows_under(direction, policy) {
+                direction
+            } else {
+                SyncDirection::Skip
+            }
         }
     }
     pub fn set_content(&mut self, content: crate::sync_content::Comparison, policy: SyncPolicy) {
@@ -126,6 +177,21 @@ impl SyncAction {
         ))
     }
 
+    pub fn paired_file_paths(&self) -> Option<(&Path, &Path)> {
+        self.sides.as_ref()?;
+        self.left_path.as_deref().zip(self.right_path.as_deref())
+    }
+
+    pub fn metadata_changes(&self) -> (Option<bool>, Option<bool>) {
+        let Some([left, right]) = &self.sides else {
+            return (None, None);
+        };
+        let modified = self.modified[0]
+            .zip(self.modified[1])
+            .map(|(a, b)| !crate::compare::mtimes_match(Some(a), Some(b)));
+        (Some(left.bytes != right.bytes), modified)
+    }
+
     /// Whether this row has a stable source for `direction`.
     pub fn allows(&self, direction: SyncDirection) -> bool {
         if self.content.error().is_some() {
@@ -141,6 +207,68 @@ impl SyncAction {
             SyncDirection::ToLeft => self.right_path.is_some(),
             SyncDirection::ToRight => self.left_path.is_some(),
             SyncDirection::Skip => true,
+        }
+    }
+
+    pub fn allows_under(&self, direction: SyncDirection, policy: SyncPolicy) -> bool {
+        use SyncDirection::{Skip, ToLeft, ToRight};
+        let same_filename = || {
+            self.left_path
+                .as_ref()
+                .zip(self.right_path.as_ref())
+                .is_some_and(|(left, right)| {
+                    left.file_name().is_some() && left.file_name() == right.file_name()
+                })
+        };
+        let allowed = match policy {
+            SyncPolicy::ExistingLeftToRight => direction == ToRight && same_filename(),
+            SyncPolicy::ExistingRightToLeft => direction == ToLeft && same_filename(),
+            SyncPolicy::MissingLeftToRight => {
+                direction == ToRight
+                    && self.status == SyncStatus::LeftOnly
+                    && self.right_path.is_none()
+            }
+            SyncPolicy::MissingRightToLeft => {
+                direction == ToLeft
+                    && self.status == SyncStatus::RightOnly
+                    && self.left_path.is_none()
+            }
+            SyncPolicy::NewerLeftToRight => {
+                direction == ToRight
+                    && (self.status == SyncStatus::LeftOnly
+                        || (self.status == SyncStatus::LeftNewer && same_filename()))
+            }
+            SyncPolicy::NewerRightToLeft => {
+                direction == ToLeft
+                    && (self.status == SyncStatus::RightOnly
+                        || (self.status == SyncStatus::RightNewer && same_filename()))
+            }
+            _ => true,
+        };
+        direction == Skip || (allowed && self.allows(direction))
+    }
+
+    pub fn planned_file_bytes(&self) -> Option<u64> {
+        match self.direction {
+            SyncDirection::ToLeft => self.file_bytes[1],
+            SyncDirection::ToRight => self.file_bytes[0],
+            SyncDirection::Skip => None,
+        }
+    }
+
+    pub fn planned_source_modified(&self) -> Option<std::time::SystemTime> {
+        match self.direction {
+            SyncDirection::ToLeft => self.modified[1],
+            SyncDirection::ToRight => self.modified[0],
+            SyncDirection::Skip => None,
+        }
+    }
+
+    pub fn source_is_directory(&self) -> bool {
+        match self.direction {
+            SyncDirection::ToLeft => self.directories[1],
+            SyncDirection::ToRight => self.directories[0],
+            SyncDirection::Skip => false,
         }
     }
 
@@ -163,6 +291,9 @@ pub fn test_action(name: &str, status: SyncStatus, direction: SyncDirection) -> 
         direction,
         left_path: Some(PathBuf::from(format!("/left/{name}"))),
         right_path: Some(PathBuf::from(format!("/right/{name}"))),
+        file_bytes: [None; 2],
+        modified: [None; 2],
+        directories: [false; 2],
         sides: None,
     }
 }
@@ -208,6 +339,20 @@ pub const fn default_direction(status: SyncStatus, policy: SyncPolicy) -> SyncDi
             RightOnly | RightNewer | LeftNewer | Differing => ToLeft,
             LeftOnly | Identical | DirectoryPair | TypeConflict | CaseConflict => Skip,
         },
+        SyncPolicy::ExistingLeftToRight => match status {
+            LeftNewer | RightNewer | Differing => ToRight,
+            _ => Skip,
+        },
+        SyncPolicy::ExistingRightToLeft => match status {
+            LeftNewer | RightNewer | Differing => ToLeft,
+            _ => Skip,
+        },
+        SyncPolicy::MissingLeftToRight if matches!(status, LeftOnly) => ToRight,
+        SyncPolicy::MissingRightToLeft if matches!(status, RightOnly) => ToLeft,
+        SyncPolicy::MissingLeftToRight | SyncPolicy::MissingRightToLeft => Skip,
+        SyncPolicy::NewerLeftToRight if matches!(status, LeftOnly | LeftNewer) => ToRight,
+        SyncPolicy::NewerRightToLeft if matches!(status, RightOnly | RightNewer) => ToLeft,
+        SyncPolicy::NewerLeftToRight | SyncPolicy::NewerRightToLeft => Skip,
         SyncPolicy::TwoWay => match status {
             LeftOnly | LeftNewer => ToRight,
             RightOnly | RightNewer => ToLeft,
@@ -245,6 +390,15 @@ pub fn sync_diff(left: &[FileEntry], right: &[FileEntry], policy: SyncPolicy) ->
         candidates.and_then(|v| v.iter().copied().find(|&i| !used[i]))
     };
 
+    let is_symlink = |entry: &FileEntry| {
+        entry.symlink.is_some()
+            || matches!(&entry.identity,
+            crate::panel::ListingIdentity::Captured(identity)
+                if identity.kind == Some(crate::path_identity::PathKind::Symlink))
+    };
+    let file_bytes =
+        |entry: &FileEntry| (!entry.is_dir && !is_symlink(entry)).then_some(entry.size);
+    let is_directory = |entry: &FileEntry| entry.is_dir && !is_symlink(entry);
     for l in left {
         let exact = first_unused(right_exact.get(l.name.as_str()), &used_right);
         let unique_fold = left_counts.get(l.name_lower.as_str()) == Some(&1)
@@ -272,15 +426,26 @@ pub fn sync_diff(left: &[FileEntry], right: &[FileEntry], policy: SyncPolicy) ->
             None if ambiguous => (SyncStatus::CaseConflict, None, None),
             None => (SyncStatus::LeftOnly, None, None),
         };
-        actions.push(SyncAction {
+        let mut action = SyncAction {
             content: Default::default(),
             name: l.name.clone(),
             status,
-            direction: default_direction(status, policy),
+            direction: SyncDirection::Skip,
             left_path: Some(l.path.clone()),
             right_path,
+            file_bytes: [
+                file_bytes(l),
+                matched.and_then(|index| file_bytes(&right[index])),
+            ],
+            modified: [l.modified, matched.and_then(|index| right[index].modified)],
+            directories: [
+                is_directory(l),
+                matched.is_some_and(|index| is_directory(&right[index])),
+            ],
             sides,
-        });
+        };
+        action.direction = action.default_direction(policy);
+        actions.push(action);
     }
 
     for (i, r) in right.iter().enumerate() {
@@ -305,6 +470,9 @@ pub fn sync_diff(left: &[FileEntry], right: &[FileEntry], policy: SyncPolicy) ->
             direction: default_direction(status, policy),
             left_path: None,
             right_path: Some(r.path.clone()),
+            file_bytes: [None, file_bytes(r)],
+            modified: [None, r.modified],
+            directories: [false, is_directory(r)],
             sides: None,
         });
     }
@@ -399,11 +567,288 @@ mod tests {
         entry
     }
 
+    #[test]
+    fn existing_only_sync_defaults_and_edits_require_an_exact_pair() {
+        use SyncDirection::{Skip, ToLeft, ToRight};
+        let left = [
+            entry("paired", 1, Some(30)),
+            entry("left-only", 2, None),
+            entry("Case", 3, Some(30)),
+        ];
+        let right = [
+            entry("paired", 4, Some(1)),
+            entry("right-only", 5, None),
+            entry("case", 6, Some(1)),
+        ];
+        for (policy, allowed, reversed) in [
+            (SyncPolicy::ExistingLeftToRight, ToRight, ToLeft),
+            (SyncPolicy::ExistingRightToLeft, ToLeft, ToRight),
+        ] {
+            let actions = sync_diff(&left, &right, policy);
+            let paired = status_of(&actions, "paired");
+            assert_eq!(paired.direction, allowed);
+            assert!(!paired.allows_under(reversed, policy));
+            for name in ["left-only", "right-only", "Case"] {
+                let action = status_of(&actions, name);
+                assert_eq!(action.direction, Skip);
+                assert!(!action.allows_under(allowed, policy));
+            }
+        }
+    }
+
+    #[test]
+    fn fit_copy_budget_uses_original_plan_order_across_both_directions() {
+        use crate::sync_review::{BudgetOrder, Review, Sort};
+        let left = [
+            entry("large", 9, None),
+            entry("first", 4, Some(100)),
+            directory("unmeasured", None),
+            entry("fits", 3, Some(200)),
+        ];
+        let right = [entry("reverse", 2, Some(50))];
+        let mut actions = sync_diff(&left, &right, SyncPolicy::TwoWay);
+        let original = actions.clone();
+        let mut review = Review::default();
+        review.sort = Sort::SourceSize;
+        review.query = "reverse".into();
+        review.refresh(&actions);
+        assert_eq!(
+            review.fit_copy_budget(&mut actions, 7, BudgetOrder::Plan),
+            3
+        );
+        assert_eq!(
+            actions.iter().map(|row| row.direction).collect::<Vec<_>>(),
+            [
+                SyncDirection::Skip,
+                SyncDirection::ToRight,
+                SyncDirection::Skip,
+                SyncDirection::ToRight,
+                SyncDirection::Skip
+            ],
+        );
+        assert_eq!(CopyTotals::from_rows(&actions).to_right.known_file_bytes, 7);
+        assert_eq!(review.undo_filter(&mut actions, SyncPolicy::TwoWay), 3);
+        assert_eq!(actions, original);
+        assert_eq!(
+            review.fit_copy_budget(&mut actions, 7, BudgetOrder::Smallest),
+            3
+        );
+        assert_eq!(
+            status_of(&actions, "reverse").direction,
+            SyncDirection::ToLeft
+        );
+        assert_eq!(status_of(&actions, "first").direction, SyncDirection::Skip);
+        assert_eq!(
+            status_of(&actions, "fits").direction,
+            SyncDirection::ToRight
+        );
+        assert_eq!(review.undo_filter(&mut actions, SyncPolicy::TwoWay), 3);
+        assert_eq!(actions, original);
+
+        assert_eq!(
+            review.fit_copy_budget(&mut actions, 7, BudgetOrder::Oldest),
+            3
+        );
+        assert_eq!(
+            status_of(&actions, "reverse").direction,
+            SyncDirection::ToLeft
+        );
+        assert_eq!(
+            status_of(&actions, "first").direction,
+            SyncDirection::ToRight
+        );
+        assert_eq!(status_of(&actions, "fits").direction, SyncDirection::Skip);
+        assert_eq!(review.undo_filter(&mut actions, SyncPolicy::TwoWay), 3);
+        assert_eq!(actions, original);
+
+        assert_eq!(
+            review.fit_copy_budget(&mut actions, 9, BudgetOrder::Oldest),
+            2
+        );
+        assert_eq!(status_of(&actions, "large").direction, SyncDirection::Skip);
+        let totals = CopyTotals::from_rows(&actions);
+        assert_eq!(
+            totals.to_left.known_file_bytes + totals.to_right.known_file_bytes,
+            9
+        );
+        assert_eq!(review.undo_filter(&mut actions, SyncPolicy::TwoWay), 2);
+        assert_eq!(actions, original);
+
+        assert_eq!(
+            review.fit_copy_budget(&mut actions, 9, BudgetOrder::Largest),
+            4
+        );
+        assert_eq!(
+            status_of(&actions, "large").direction,
+            SyncDirection::ToRight
+        );
+        assert_eq!(CopyTotals::from_rows(&actions).to_right.known_file_bytes, 9);
+        assert_eq!(review.undo_filter(&mut actions, SyncPolicy::TwoWay), 4);
+        assert_eq!(actions, original);
+
+        assert_eq!(
+            review.fit_copy_budget(&mut actions, 7, BudgetOrder::Newest),
+            3
+        );
+        assert_eq!(
+            status_of(&actions, "fits").direction,
+            SyncDirection::ToRight
+        );
+        assert_eq!(
+            status_of(&actions, "first").direction,
+            SyncDirection::ToRight
+        );
+        assert_eq!(
+            status_of(&actions, "reverse").direction,
+            SyncDirection::Skip
+        );
+        assert_eq!(review.undo_filter(&mut actions, SyncPolicy::TwoWay), 3);
+        assert_eq!(actions, original);
+    }
+
+    #[test]
+    fn fit_copy_budget_prioritizes_first_matching_filename_pattern() {
+        use crate::sync_review::{BudgetOrder, Review, compile_budget_patterns};
+
+        assert!(matches!(
+            compile_budget_patterns("*.pdf\n["),
+            Err(error) if error.contains("line 2")
+        ));
+        let patterns = compile_budget_patterns("*.pdf\n\nreport.*").unwrap();
+        let left = [
+            entry("notes.txt", 2, None),
+            entry("report.jpg", 2, None),
+            entry("report.png", 2, None),
+            entry("draft.PDF", 2, None),
+        ];
+        let right = [entry("report.pdf", 2, None)];
+        let mut actions = sync_diff(&left, &right, SyncPolicy::TwoWay);
+        let original = actions.clone();
+        let mut review = Review::default();
+        review.query = "notes".into();
+        review.refresh(&actions);
+
+        assert_eq!(
+            review.fit_copy_budget(&mut actions, 6, BudgetOrder::Patterns(&patterns)),
+            2
+        );
+        assert_eq!(
+            actions.iter().map(|row| row.direction).collect::<Vec<_>>(),
+            [
+                SyncDirection::Skip,
+                SyncDirection::ToRight,
+                SyncDirection::Skip,
+                SyncDirection::ToRight,
+                SyncDirection::ToLeft,
+            ]
+        );
+        assert_eq!(review.undo_filter(&mut actions, SyncPolicy::TwoWay), 2);
+        assert_eq!(actions, original);
+    }
+
+    #[test]
+    fn planned_file_size_follows_the_selected_source_and_omits_directories() {
+        let left = [
+            entry("shared", 40, Some(100)),
+            directory("folder", None),
+            entry("tiny", 1, None),
+        ];
+        let right = [
+            entry("shared", 120, Some(10)),
+            entry("right only", 50, None),
+        ];
+        let mut actions = sync_diff(&left, &right, SyncPolicy::TwoWay);
+        assert_eq!(status_of(&actions, "shared").planned_file_bytes(), Some(40));
+        assert_eq!(status_of(&actions, "folder").planned_file_bytes(), None);
+        assert_eq!(
+            status_of(&actions, "right only").planned_file_bytes(),
+            Some(50)
+        );
+        actions[0].direction = SyncDirection::ToLeft;
+        assert_eq!(actions[0].planned_file_bytes(), Some(120));
+        let mut review = crate::sync_review::Review::default();
+        review.sort = crate::sync_review::Sort::SourceSize;
+        review.refresh(&actions);
+        assert_eq!(review.indices, [2, 3, 0, 1]);
+        review.descending = true;
+        review.refresh(&actions);
+        assert_eq!(review.indices, [0, 3, 2, 1]);
+        actions[0].direction = SyncDirection::ToRight;
+        review.refresh(&actions);
+        assert_eq!(review.indices, [3, 0, 2, 1]);
+        actions[0].direction = SyncDirection::ToLeft;
+        review.query = "right only".into();
+        review.refresh(&actions);
+        assert_eq!(review.hidden_planned, 3);
+        let totals = CopyTotals::from_rows(&actions);
+        assert_eq!(totals.to_left.known_file_bytes, 170);
+        assert_eq!(totals.to_right.known_file_bytes, 1);
+        assert_eq!(totals.to_right.unmeasured_entries, 1);
+        assert_eq!(review.copy_size_range(), Ok(None));
+        review.min_copy_size = "50 B".into();
+        review.max_copy_size = "49 B".into();
+        assert!(review.copy_size_range().is_err());
+        review.max_copy_size = "50 B".into();
+        let range = review.copy_size_range().unwrap().unwrap();
+        assert_eq!(review.skip_copies_outside_size(&mut actions, range), 2);
+        assert_eq!(review.hidden_planned, 1);
+        let totals = CopyTotals::from_rows(&actions);
+        assert_eq!(totals.to_left.known_file_bytes, 50);
+        assert_eq!(totals.to_right.known_file_bytes, 0);
+        assert_eq!(totals.to_right.unmeasured_entries, 1);
+        assert_eq!(actions[0].planned_file_bytes(), None);
+        assert_eq!(
+            status_of(&actions, "right only").direction,
+            SyncDirection::ToLeft
+        );
+        assert_eq!(
+            status_of(&actions, "folder").direction,
+            SyncDirection::ToRight
+        );
+    }
+
     fn status_of<'a>(actions: &'a [SyncAction], name: &str) -> &'a SyncAction {
         actions
             .iter()
             .find(|a| a.name == name)
             .expect("row present")
+    }
+
+    #[test]
+    fn sync_review_filters_metadata_changes_without_editing_the_plan() {
+        use crate::sync_review::{Review, Scope};
+        let left = [
+            entry("size", 10, Some(100)),
+            entry("time", 10, Some(100)),
+            entry("both", 10, Some(100)),
+            entry("unknown", 10, None),
+            entry("unpaired", 10, None),
+            directory("folder", None),
+        ];
+        let right = [
+            entry("size", 20, Some(100)),
+            entry("time", 10, Some(200)),
+            entry("both", 20, Some(200)),
+            entry("unknown", 10, Some(100)),
+            directory("folder", None),
+        ];
+        let actions = sync_diff(&left, &right, SyncPolicy::MirrorLeftToRight);
+        let before = actions.clone();
+        let mut review = Review::default();
+        for (scope, indices) in [
+            (Scope::SizeChanged, &[0, 2][..]),
+            (Scope::ModifiedTimeChanged, &[1, 2][..]),
+            (Scope::ModifiedTimeUnavailable, &[3][..]),
+        ] {
+            review.scope = scope;
+            review.refresh(&actions);
+            assert_eq!(review.indices, indices);
+        }
+        review.query = "size".into();
+        review.scope = Scope::SizeChanged;
+        review.refresh(&actions);
+        assert_eq!(review.indices, [0]);
+        assert_eq!(actions, before);
     }
 
     #[test]
@@ -419,6 +864,33 @@ mod tests {
         );
         let differs = status_of(&actions, "report.txt");
         assert_eq!(differs.status, SyncStatus::Differing);
+        assert_eq!(differs.metadata_changes(), (Some(true), Some(false)));
+        assert_eq!(
+            differs.paired_file_paths(),
+            Some((Path::new("/x/report.txt"), Path::new("/x/report.txt")))
+        );
+        assert!(
+            status_of(&actions, "only.txt")
+                .paired_file_paths()
+                .is_none()
+        );
+        assert!(status_of(&actions, "dir").paired_file_paths().is_none());
+        assert_eq!(
+            status_of(&actions, "only.txt").metadata_changes(),
+            (None, None)
+        );
+        let changed = sync_diff(
+            &[entry("x", 1, Some(10))],
+            &[entry("x", 1, Some(100))],
+            SyncPolicy::TwoWay,
+        );
+        assert_eq!(changed[0].metadata_changes(), (Some(false), Some(true)));
+        let unknown = sync_diff(
+            &[entry("x", 1, None)],
+            &[entry("x", 1, Some(100))],
+            SyncPolicy::TwoWay,
+        );
+        assert_eq!(unknown[0].metadata_changes(), (Some(false), None));
         assert_eq!(
             differs.comparison_text().as_deref(),
             Some("Left: 12.0 KB, 1 Jan 70  00:01 \u{b7} Right: 15.0 KB, 1 Jan 70  00:01")

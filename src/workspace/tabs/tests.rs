@@ -1,6 +1,200 @@
 use super::*;
 use crate::testutil::TempDir;
 #[test]
+fn folder_return_points_follow_their_tabs() {
+    use crate::command::Command;
+    let temp = TempDir::new();
+    let first = temp.dir("first");
+    let second = temp.dir("second");
+    let elsewhere = temp.dir("elsewhere");
+    let mut ws = Workspace::new(temp.path().into(), temp.path().into());
+    ws.active = ActivePanel::Left;
+    ws.left.navigate_to(first.clone());
+    ws.execute(Command::SetReturnPoint);
+    assert!(ws.new_tab(ActivePanel::Left, Some(second.clone())));
+    ws.left.navigate_to(elsewhere.clone());
+    ws.execute(Command::GoToReturnPoint);
+    assert_eq!(ws.left.current_path, second);
+
+    ws.left.navigate_to(elsewhere.clone());
+    ws.execute(Command::SetReturnPoint);
+    ws.left.navigate_to(second);
+    ws.execute(Command::GoToReturnPoint);
+    assert_eq!(ws.left.current_path, elsewhere);
+
+    assert!(ws.select_tab(ActivePanel::Left, 0));
+    ws.left.navigate_to(elsewhere);
+    ws.execute(Command::GoToReturnPoint);
+    assert_eq!(ws.left.current_path, first);
+
+    ws.active = ActivePanel::Right;
+    let right_point = ws.right.return_point.clone();
+    assert!(!ws.set_folder_return_point(ActivePanel::Left, PathBuf::from("relative")));
+    assert_eq!(ws.left.return_point, first);
+    assert!(ws.set_folder_return_point(ActivePanel::Left, temp.path().into()));
+    assert_eq!(ws.left.current_path, first);
+    assert_eq!(ws.right.return_point, right_point);
+    assert!(ws.go_to_folder_return_point(ActivePanel::Left));
+    assert_eq!(ws.active, ActivePanel::Right);
+    assert_eq!(ws.left.current_path, temp.path());
+}
+
+#[test]
+fn return_points_survive_saved_open_and_closed_tabs() {
+    use crate::command::Command;
+
+    let temp = TempDir::new();
+    let point = temp.dir("return");
+    let current = temp.dir("current");
+    let side = ActivePanel::Left;
+    let mut ws = Workspace::new(current.clone(), temp.path().into());
+    assert!(ws.set_folder_return_point(side, point.clone()));
+    assert!(ws.new_tab(side, Some(current.clone())));
+    assert!(ws.set_folder_return_point(side, point.clone()));
+    assert!(ws.close_tab(side));
+    let saved: SavedTabs =
+        serde_json::from_str(&serde_json::to_string(&ws.tab_snapshot(side)).unwrap()).unwrap();
+
+    let mut restored = Workspace::new(current.clone(), temp.path().into());
+    restored.restore_tabs(&saved, &SavedTabs::default());
+    restored.active = side;
+    restored.execute(Command::GoToReturnPoint);
+    assert_eq!(restored.left.current_path, point);
+    assert!(restored.reopen_closed_tab(side));
+    assert_eq!(restored.left.current_path, current);
+    restored.execute(Command::GoToReturnPoint);
+    assert_eq!(restored.left.current_path, point);
+
+    let launch = temp.dir("launch override");
+    let mut overridden = Workspace::new(launch.clone(), temp.path().into());
+    overridden.restore_tabs_with_launch_overrides(&saved, &SavedTabs::default(), [true, false]);
+    assert_eq!(overridden.left.return_point, launch);
+
+    let mut malformed = serde_json::to_value(&saved).unwrap();
+    malformed["entries"][0]["return_point"] = serde_json::json!({"platform": "foreign", "path": []});
+    let malformed: SavedTabs = serde_json::from_value(malformed).unwrap();
+    let mut recovered = Workspace::new(current.clone(), temp.path().into());
+    recovered.restore_tabs(&malformed, &SavedTabs::default());
+    assert_eq!(recovered.left.current_path, current);
+    assert_eq!(recovered.left.return_point, current);
+}
+
+#[test]
+fn resetting_an_inactive_tabs_return_point_keeps_the_visible_tab() {
+    let temp = TempDir::new();
+    let point = temp.dir("return");
+    let folder = temp.dir("folder");
+    let side = ActivePanel::Left;
+    let mut ws = Workspace::new(temp.path().into(), temp.path().into());
+    assert!(ws.new_tab(side, Some(folder.clone())));
+    assert!(ws.set_folder_return_point(side, point.clone()));
+    assert!(ws.select_tab(side, 0));
+    let revision = ws.tab_revision();
+
+    assert!(!ws.reset_tab_return_point(side, 1, revision.wrapping_sub(1), &folder));
+    assert_eq!(ws.tab_snapshot(side).entries[1].return_point, Some(point));
+    assert!(ws.reset_tab_return_point(side, 1, revision, &folder));
+    assert_eq!(ws.active_tab_index(side), 0);
+    assert_eq!(ws.left.current_path, temp.path());
+    assert!(ws.tab_snapshot(side).entries[1].return_point.is_none());
+}
+
+#[test]
+fn copied_tabs_inherit_the_return_point_independently() {
+    let temp = TempDir::new();
+    let folder = temp.dir("folder");
+    let point = temp.dir("return");
+    let side = ActivePanel::Left;
+    let mut ws = Workspace::new(folder.clone(), temp.path().into());
+    assert!(ws.set_folder_return_point(side, point.clone()));
+    assert!(ws.duplicate_tab_at(side, 0));
+    assert!(ws.copy_tab_to_other_at(side, 0));
+    for destination in [side, side.other()] {
+        assert_eq!(
+            ws.tab_snapshot(destination).entries[1].return_point.as_ref(),
+            Some(&point)
+        );
+        assert_eq!(ws.active_tab_index(destination), 0);
+    }
+
+    assert!(ws.reset_tab_return_point(side.other(), 1, ws.tab_revision(), &folder));
+    assert!(ws.tab_snapshot(side.other()).entries[1].return_point.is_none());
+    assert_eq!(ws.tab_snapshot(side).entries[1].return_point, Some(point));
+}
+
+#[test]
+fn opening_a_return_point_in_background_preserves_the_source_tab() {
+    let temp = TempDir::new();
+    let folder = temp.dir("folder");
+    let point = temp.dir("return");
+    let side = ActivePanel::Left;
+    let mut ws = Workspace::new(folder.clone(), temp.path().into());
+    assert!(ws.set_folder_return_point(side, point.clone()));
+    let revision = ws.tab_revision();
+    let replacement = temp.dir("replacement");
+    assert!(ws.set_folder_return_point(side, replacement.clone()));
+    assert_eq!(ws.tab_revision(), revision);
+    assert!(!ws.tab_return_point_capture_matches(side, 0, revision, &folder, &point));
+    assert!(ws.tab_return_point_capture_matches(side, 0, revision, &folder, &replacement));
+    assert!(ws.set_folder_return_point(side, point.clone()));
+    assert!(!ws.open_tab_return_point_in_background(
+        side, 0, revision, &folder, temp.path().into(),
+    ));
+    assert!(ws.open_tab_return_point_in_background(side, 0, revision, &folder, point.clone()));
+    let snapshot = ws.tab_snapshot(side);
+    assert_eq!(snapshot.active, 0);
+    assert_eq!(snapshot.entries[0].path, folder);
+    assert_eq!(snapshot.entries[0].return_point.as_ref(), Some(&point));
+    assert_eq!(snapshot.entries[1].path, point);
+}
+
+#[test]
+fn activating_a_drop_tab_keeps_the_original_drag_in_either_pane() {
+    let source = TempDir::new();
+    let destination = TempDir::new();
+    let folder = destination.dir("tab");
+    let file = source.file("file.txt", "keep");
+    let mut ws = Workspace::new(source.path().into(), destination.path().into());
+    for side in [ActivePanel::Right, ActivePanel::Left] {
+        assert!(ws.new_background_tab(side, folder.clone()));
+        ws.left.drag.set(vec![file.clone()]);
+        ws.left.drag.set_drop_target(folder.clone());
+        assert!(ws.activate_tab_during_file_drag(side, 1));
+        let drag = ws.drag_session().unwrap();
+        assert_eq!(drag.source, ActivePanel::Left);
+        assert_eq!(drag.entries, std::slice::from_ref(&file));
+        assert!(drag.target.is_none());
+        assert_eq!(ws.active_tab_index(side), 1);
+    }
+    assert!(file.is_file());
+}
+
+#[test]
+fn dropping_folders_on_new_tab_consumes_the_drag_without_moving_files() {
+    let source = TempDir::new();
+    let destination = TempDir::new();
+    let first = source.dir("first");
+    let second = source.dir("second");
+    let file = source.file("file.txt", "keep");
+    let mut ws = Workspace::new(source.path().into(), destination.path().into());
+
+    ws.left.drag.set(vec![first.clone(), file]);
+    assert!(ws.open_dragged_folders_in_tabs(ActivePanel::Right).is_err());
+    assert!(ws.drag_session().is_none());
+    assert_eq!(ws.tab_count(ActivePanel::Right), 1);
+
+    ws.left.drag.set(vec![second.clone(), first.clone()]);
+    ws.left.drag.set_drop_target(destination.path().to_owned());
+    assert_eq!(ws.open_dragged_folders_in_tabs(ActivePanel::Right), Ok(()));
+    assert!(ws.drag_session().is_none());
+    assert_eq!(ws.active_tab_index(ActivePanel::Right), 0);
+    let snapshot = ws.tab_snapshot(ActivePanel::Right);
+    assert_eq!(snapshot.entries[1].path, second);
+    assert_eq!(snapshot.entries[2].path, first);
+    assert!(first.is_dir() && second.is_dir());
+}
+
+#[test]
 fn selected_folder_tabs_open_visible_directories_atomically_in_display_order() {
     use crate::command::{Command, availability};
     for mode in [
@@ -141,6 +335,10 @@ fn open_tab_choices_cover_both_groups_without_loading_and_revalidate_before_acti
     assert_eq!(choice.pin.as_ref(), Some(&b));
     assert!(ws.tabs[1].slots[1].as_ref().unwrap().entries().is_empty());
     assert!(!ws.tabs[1].slots[1].as_ref().unwrap().has_notify());
+    assert!(ws.tab_capture_matches(choice.side, choice.index, choice.revision, &choice.path));
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert_eq!(ws.active_tab_index(ActivePanel::Right), 0);
+    assert_eq!(ws.tab_revision(), revision);
     assert!(ws.activate_tab_captured(choice.side, choice.index, choice.revision, &choice.path));
     assert_eq!(ws.active, ActivePanel::Right);
     assert_eq!(ws.right.current_path, b);
@@ -152,6 +350,7 @@ fn open_tab_choices_cover_both_groups_without_loading_and_revalidate_before_acti
     assert!(!ws.activate_tab_captured(choice.side, choice.index, choice.revision, &choice.path));
     let current = ws.tab_choices()[0].clone();
     ws.left.navigate_to(b.clone());
+    assert!(!ws.tab_capture_matches(current.side, current.index, current.revision, &current.path));
     assert!(!ws.activate_tab_captured(
         current.side,
         current.index,
@@ -175,6 +374,195 @@ fn open_tab_choices_cover_both_groups_without_loading_and_revalidate_before_acti
         &current.path
     ));
 }
+#[test]
+fn closing_a_captured_tab_keeps_focus_and_uses_closed_history() {
+    let temp = TempDir::new();
+    let a = temp.dir("A");
+    let b = temp.dir("B");
+    let mut ws = Workspace::new(a.clone(), a.clone());
+    let side = ActivePanel::Right;
+    let last = ws
+        .tab_choices()
+        .into_iter()
+        .find(|tab| tab.side == side)
+        .unwrap();
+    assert!(!ws.close_tab_captured(&last));
+    assert!(ws.new_background_tab(side, b.clone()));
+    let choice = |ws: &Workspace| {
+        ws.tab_choices()
+            .into_iter()
+            .find(|tab| tab.side == side && tab.index == 1)
+            .unwrap()
+    };
+    let stale = choice(&ws);
+    assert!(ws.toggle_captured_tab_protection(&stale));
+    assert!(!ws.toggle_captured_tab_protection(&stale));
+    assert!(!ws.close_tab_captured(&stale));
+    let protected = choice(&ws);
+    assert!(protected.protected);
+    assert!(!ws.close_tab_captured(&protected));
+    assert!(ws.toggle_captured_tab_protection(&protected));
+    let tab = choice(&ws);
+    assert!(!tab.protected);
+    ws.emit_ui_request(crate::ui_request::UiRequest::Rename(b.clone()));
+    assert!(!ws.toggle_captured_tab_protection(&tab));
+    assert!(!ws.close_tab_captured(&tab));
+    ws.drain_ui_requests();
+
+    assert!(ws.close_tab_captured(&tab));
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert_eq!(ws.right.current_path, a);
+    assert_eq!(ws.closed_tab_paths(side), [b.clone()]);
+    assert!(!ws.close_tab_captured(&tab));
+    let closed_revision = ws.tab_revision();
+    assert!(!ws.undo_captured_tab_close(&tab, tab.revision));
+    assert!(ws.undo_captured_tab_close(&tab, closed_revision));
+    assert_eq!(choice(&ws).path, b);
+    assert_eq!(ws.active_tab_index(side), 0);
+    assert_eq!(ws.closed_tab_count(side), 0);
+    assert!(!ws.undo_captured_tab_close(&tab, closed_revision));
+
+    assert!(ws.select_tab(side, 1));
+    let current = choice(&ws);
+    assert!(current.current);
+    assert!(ws.close_tab_captured(&current));
+    assert!(ws.undo_captured_tab_close(&current, ws.tab_revision()));
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert_eq!(ws.active_tab_index(side), 1);
+    assert_eq!(ws.right.current_path, b);
+}
+
+#[test]
+fn copying_a_captured_tab_uses_the_pointed_slot_and_destination_capacity() {
+    let temp = TempDir::new();
+    let root = temp.dir("Root");
+    let folder = temp.dir("Folder");
+    let mut ws = Workspace::new(root.clone(), root.clone());
+    let side = ActivePanel::Right;
+    assert!(ws.new_background_tab(side, folder.clone()));
+    let choice = |ws: &Workspace| {
+        ws.tab_choices()
+            .into_iter()
+            .find(|tab| tab.side == side && tab.index == 1)
+            .unwrap()
+    };
+    let untitled = choice(&ws);
+    assert!(!untitled.custom_title);
+    assert!(!ws.set_captured_tab_title(&untitled, "bad\nname"));
+    assert!(ws.set_captured_tab_title(&untitled, "Project"));
+    assert!(!ws.set_captured_tab_title(&untitled, "Stale"));
+    let original = choice(&ws);
+    assert!(original.custom_title);
+    assert!(ws.copy_tab_captured(&original, false));
+    assert!(!ws.copy_tab_captured(&original, true));
+    let duplicate = &ws.tab_snapshot(side).entries[2];
+    assert_eq!(duplicate.path, folder);
+    assert!(ws.copy_tab_captured(&choice(&ws), true));
+    let copy = ws
+        .tab_choices()
+        .into_iter()
+        .find(|tab| tab.side == side.other() && tab.index == 1)
+        .unwrap();
+    assert_eq!(copy.path, folder);
+    assert_eq!(copy.name, "Project");
+    assert!(ws.set_captured_tab_title(&choice(&ws), ""));
+    let reset = choice(&ws);
+    assert!(!reset.custom_title);
+    assert_eq!(reset.name, "Folder");
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert_eq!(ws.left.current_path, root);
+    assert_eq!(ws.right.current_path, root);
+    while ws.tab_count(side.other()) < MAX_TABS {
+        assert!(ws.new_background_tab(side.other(), root.clone()));
+    }
+    assert!(!ws.copy_tab_captured(&choice(&ws), true));
+    assert_eq!(ws.tab_count(side), 3);
+}
+
+#[test]
+fn closing_shown_tabs_preserves_protected_tabs_and_a_survivor_per_pane() {
+    let temp = TempDir::new();
+    let root = temp.dir("Root");
+    let a = temp.dir("A");
+    let b = temp.dir("B");
+    let left = ActivePanel::Left;
+    let right = ActivePanel::Right;
+    let mut ws = Workspace::new(root.clone(), root.clone());
+    assert!(ws.new_background_tab(left, a.clone()));
+    assert!(ws.new_background_tab(right, b.clone()));
+    let stale = ws.tab_choices();
+    assert!(ws.set_tab_close_protection(right, 1, true));
+    let before = ws.tab_choices();
+    let mut mixed = before.clone();
+    mixed[3] = stale[3].clone();
+    assert_eq!(ws.close_captured_tabs(&mixed), None);
+    assert_eq!(ws.tab_choices(), before);
+
+    assert_eq!(ws.close_captured_tabs(&before), Some(([1, 1], [false, true])));
+    assert_eq!(ws.active, left);
+    assert_eq!(ws.left.current_path, root);
+    assert_eq!(ws.right.current_path, b);
+    assert_eq!(ws.closed_tab_paths(left), [a]);
+    assert_eq!(ws.closed_tab_paths(right), [root]);
+    assert_eq!(ws.tab_count(left), 1);
+    assert_eq!(ws.tab_count(right), 1);
+    assert!(ws.tab_choices()[1].protected);
+    let revision = ws.tab_revision();
+    assert!(!ws.reopen_last_closed_tab_group([1, 1], before[0].revision));
+    assert!(!ws.reopen_last_closed_tab_group([1, 2], revision));
+    assert_eq!(ws.tab_count(left), 1);
+    assert!(ws.reopen_last_closed_tab_group([1, 1], revision));
+    let restored = ws.tab_choices();
+    assert!(restored.iter().zip(before).all(|(actual, original)| {
+        actual.side == original.side && actual.index == original.index && actual.path == original.path
+    }));
+    assert_eq!(restored.len(), 4);
+    assert_eq!(ws.right.current_path, b);
+    assert!(!ws.reopen_last_closed_tab_group([1, 1], revision));
+}
+
+#[test]
+fn copying_shown_tabs_is_ordered_and_atomic_across_both_panes() {
+    let temp = TempDir::new();
+    let root = temp.dir("Root");
+    let a = temp.dir("A");
+    let b = temp.dir("B");
+    let c = temp.dir("C");
+    let mut ws = Workspace::new(root.clone(), root.clone());
+    let left = ActivePanel::Left;
+    let right = ActivePanel::Right;
+    assert!(ws.new_background_tab(left, b.clone()));
+    assert!(ws.new_background_tab(left, a.clone()));
+    assert!(ws.new_background_tab(right, c.clone()));
+    assert!(ws.set_tab_title(left, 2, "Project"));
+    let shown = |ws: &Workspace| {
+        let choices = ws.tab_choices();
+        [2, 4, 1].map(|index| choices[index].clone())
+    };
+    assert!(ws.copy_captured_tabs_to_other(&shown(&ws)));
+    let left_after = ws.tab_snapshot(left);
+    let right_after = ws.tab_snapshot(right);
+    assert_eq!(left_after.entries[1].path, c);
+    assert_eq!(right_after.entries[1].path, b);
+    assert_eq!(right_after.entries[1].title.as_deref(), Some("Project"));
+    assert_eq!(right_after.entries[2].path, a);
+    assert_eq!(ws.left.current_path, root);
+    assert_eq!(ws.right.current_path, root);
+    assert_eq!(ws.active, left);
+
+    let stale = ws.tab_choices();
+    while ws.tab_count(right) < MAX_TABS {
+        assert!(ws.new_background_tab(right, root.clone()));
+    }
+    assert!(!ws.copy_captured_tabs_to_other(&stale));
+    let choices = ws.tab_choices();
+    let one_each = [choices[ws.tab_count(left)].clone(), choices[0].clone()];
+    let right_before = ws.tab_snapshot(right);
+    assert!(!ws.copy_captured_tabs_to_other(&one_each));
+    assert_eq!(ws.tab_snapshot(left), left_after);
+    assert_eq!(ws.tab_snapshot(right), right_before);
+}
+
 #[test]
 fn open_tab_activation_distinguishes_same_path_slots_and_preserves_native_paths() {
     let temp = TempDir::new();
@@ -630,6 +1018,10 @@ fn miller_background_tabs_validate_displayed_owner_and_preserve_live_state() {
     assert_eq!(ws.left.selected_entries()[0].path, file);
     assert_eq!(ws.right.current_path, temp.path());
     assert_eq!(ws.left.miller.columns.len(), 1);
+    assert!(ws.open_miller_background_tab(ActivePanel::Left, &a, generation, a.clone()));
+    assert_eq!(ws.tab_snapshot(ActivePanel::Left).entries[1].path, a);
+    assert_eq!(ws.left.entries_gen(), generation);
+    assert_eq!(ws.left.cursor_entry().unwrap().path, cursor);
     assert!(ws.open_miller_background_tab(ActivePanel::Left, &a, generation, temp.path().into()));
     while ws.tab_count(ActivePanel::Left) < MAX_TABS {
         assert!(ws.new_background_tab(ActivePanel::Left, b.clone()));
@@ -668,6 +1060,39 @@ fn favorite_picker_binding_uses_its_opening_panel_and_revalidates_removed_paths(
         ],
         before
     );
+}
+
+#[test]
+fn typed_folder_link_opens_in_the_other_pane_even_when_its_tabs_are_full() {
+    use crate::workspace::FavoriteTarget;
+
+    let temp = TempDir::new();
+    let folder = temp.dir("My Project #1");
+    let url = crate::clipboard::format(
+        std::slice::from_ref(&folder),
+        crate::clipboard::PathStyle::FileUrl,
+        None,
+    );
+    let target = crate::pathname::parse_dir_input(&url, temp.path()).unwrap();
+    assert_eq!(target, folder);
+
+    for source in [ActivePanel::Left, ActivePanel::Right] {
+        let destination = source.other();
+        let mut ws = Workspace::new(temp.path().into(), temp.path().into());
+        ws.active = source;
+        ws.active_panel().set_search_query("keep-filter");
+        for _ in 1..MAX_TABS {
+            assert!(ws.new_background_tab(destination, folder.clone()));
+        }
+        let source_tabs = ws.tab_snapshot(source);
+        assert!(ws.open_folder_at(source, &target, FavoriteTarget::OtherPanel));
+        assert_eq!(ws.tab_snapshot(source), source_tabs);
+        assert_eq!(ws.active, source);
+        assert_eq!(ws.active_panel_ref().search_query(), "keep-filter");
+        assert_eq!(ws.inactive_panel().current_path, folder);
+        assert_eq!(ws.tab_count(destination), MAX_TABS);
+        assert_eq!(ws.active_tab_index(destination), 0);
+    }
 }
 
 #[test]
@@ -772,7 +1197,18 @@ fn full_path_labels_preserve_inactive_tab_state_and_custom_titles() {
         let other = ws.tab_snapshot(side.other());
         let revision = ws.tab_revision();
         let generation = ws.active_panel_ref().entries_gen();
-        assert!(ws.set_tab_full_path_label(side, 0, true));
+        let choice = |ws: &Workspace| {
+            ws.tab_choices()
+                .into_iter()
+                .find(|tab| tab.side == side && tab.index == 0)
+                .unwrap()
+        };
+        let short_label = choice(&ws);
+        assert!(ws.toggle_captured_tab_path_label(&short_label));
+        assert!(!ws.toggle_captured_tab_path_label(&short_label));
+        let full_label = choice(&ws);
+        assert!(full_label.full_path_label);
+        assert_eq!(full_label.name, "Project");
         let after = ws.tab_snapshot(side);
         assert_eq!(after.active, before.active);
         assert_eq!(
@@ -790,7 +1226,7 @@ fn full_path_labels_preserve_inactive_tab_state_and_custom_titles() {
         assert!(!ws.set_tab_full_path_label(side, 0, true));
         assert!(!ws.set_tab_full_path_label(side, usize::MAX, true));
         assert_eq!(ws.tab_revision(), revision);
-        assert!(ws.set_tab_full_path_label(side, 0, false));
+        assert!(ws.toggle_captured_tab_path_label(&full_label));
         assert_eq!(ws.tab_snapshot(side), before);
         assert_eq!(ws.tab_snapshot(side).entries[0].display_title(), "Project");
         ws.emit_ui_request(crate::ui_request::UiRequest::Rename(
@@ -1150,6 +1586,7 @@ fn copy_tab_groups_preserves_order_views_active_slots_and_capacity_atomically() 
                         .map(|(index, path)| SavedTab {
                             path: path.clone(),
                             pinned_path: None,
+                            return_point: None,
                             title: None,
                             close_protected: false,
                             full_path_label: false,
@@ -1171,6 +1608,7 @@ fn copy_tab_groups_preserves_order_views_active_slots_and_capacity_atomically() 
                         .map(|path| SavedTab {
                             path: path.clone(),
                             pinned_path: None,
+                            return_point: None,
                             title: None,
                             close_protected: false,
                             full_path_label: false,
@@ -1303,6 +1741,40 @@ fn background_open_keeps_visible_state_and_lazily_loads_only_on_activation() {
 }
 
 #[test]
+fn grouped_reveal_selects_items_in_one_tab_and_keeps_first_requested_focus() {
+    let temp = TempDir::new();
+    let first = temp.file("shared/z.txt", "z");
+    let hidden = temp.file("shared/.a.txt", "a");
+    let elsewhere = temp.file("elsewhere/b.txt", "b");
+    let mut ws = Workspace::new(temp.path().into(), temp.path().into());
+    let side = ActivePanel::Right;
+    assert!(ws.reveal_grouped_in_background_tabs(
+        side,
+        vec![
+            first.clone(),
+            elsewhere.clone(),
+            hidden.clone(),
+            first.clone()
+        ]
+    ));
+    assert_eq!(ws.tab_count(side), 3);
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert_eq!(ws.right.current_path, temp.path());
+    let snapshot = ws.tab_snapshot(side);
+    assert_eq!(snapshot.entries[1].path, first.parent().unwrap());
+    assert_eq!(snapshot.entries[2].path, elsewhere.parent().unwrap());
+    assert!(ws.select_tab(side, 1));
+    ws.right.refresh();
+    assert_eq!(
+        ws.right.cursor_entry().map(|entry| &entry.path),
+        Some(&first)
+    );
+    assert!(ws.right.is_selected(&first));
+    assert!(ws.right.is_selected(&hidden));
+    assert_eq!(ws.right.selected_paths().len(), 2);
+}
+
+#[test]
 fn background_result_group_preserves_order_lazy_focus_and_rejects_partial_opening() {
     for side in [ActivePanel::Left, ActivePanel::Right] {
         let temp = TempDir::new();
@@ -1371,6 +1843,38 @@ fn background_result_group_preserves_order_lazy_focus_and_rejects_partial_openin
         assert!(ws.reveal_in_background_tabs(side, vec![first]));
         assert_eq!(ws.tab_count(side), MAX_TABS);
     }
+}
+
+#[test]
+fn typed_file_reveal_validates_and_focuses_in_foreground_or_background() {
+    let temp = TempDir::new();
+    let keep = temp.file("keep.txt", "keep");
+    let target = temp.file("found/.target.txt", "target");
+    let side = ActivePanel::Left;
+    let mut ws = Workspace::new(temp.path().into(), temp.path().into());
+    ws.left.refresh();
+    ws.left.select_path(keep.clone());
+
+    assert!(!ws.reveal_typed_path_in_tab(side, temp.path().join("missing"), true));
+    assert_eq!(ws.tab_count(side), 1);
+    assert!(ws.reveal_typed_path_in_tab(side, target.clone(), false));
+    assert_eq!(ws.active_tab_index(side), 0);
+    assert_eq!(ws.left.current_path, temp.path());
+    assert!(ws.left.is_selected(&keep));
+
+    assert!(ws.reveal_typed_path_in_tab(side, target.clone(), true));
+    assert_eq!(ws.active_tab_index(side), 1);
+    ws.left.refresh();
+    assert_eq!(ws.left.cursor_entry().map(|entry| &entry.path), Some(&target));
+    assert!(ws.select_tab(side, 2));
+    ws.left.refresh();
+    assert_eq!(ws.left.cursor_entry().map(|entry| &entry.path), Some(&target));
+
+    while ws.tab_count(side) < MAX_TABS {
+        assert!(ws.new_background_tab(side, temp.path().into()));
+    }
+    assert!(!ws.reveal_typed_path_in_tab(side, target, true));
+    assert_eq!(ws.active_tab_index(side), 2);
 }
 
 #[test]
@@ -1771,6 +2275,70 @@ fn pinned_tab_paths_are_native_bounded_and_optional_for_legacy_records() {
         assert_eq!(parsed.entries.len(), 1);
         assert!(parsed.entries[0].pinned_path.is_none());
     }
+}
+
+#[test]
+fn unpinning_captured_tabs_is_atomic_and_preserves_close_protection() {
+    let temp = TempDir::new();
+    let folder = temp.dir("folder");
+    let left = ActivePanel::Left;
+    let right = ActivePanel::Right;
+    let mut ws = Workspace::new(temp.path().into(), temp.path().into());
+    assert!(ws.new_background_tab(left, folder));
+    assert!(ws.set_tab_pinned(left, 1, true));
+    assert!(ws.set_tab_pinned(right, 0, true));
+    let stale = ws.tab_choices();
+    assert!(ws.set_tab_close_protection(left, 1, true));
+    let current = ws.tab_choices();
+    assert!(!ws.edit_captured_tabs(&[current[1].clone(), stale[2].clone()], TabBatchEdit::Unpin));
+    assert_eq!(ws.tab_choices(), current);
+    assert!(ws.edit_captured_tabs(&current[1..], TabBatchEdit::Unpin));
+    let result = ws.tab_choices();
+    assert!(result.iter().all(|tab| tab.pin.is_none()));
+    assert!(result[1].protected);
+    assert!(ws.edit_captured_tabs(&result[1..], TabBatchEdit::PinCurrentFolder));
+    let result = ws.tab_choices();
+    assert!(result[0].pin.is_none());
+    assert_eq!(result[1].pin.as_ref(), Some(&result[1].path));
+    assert_eq!(result[2].pin.as_ref(), Some(&result[2].path));
+    assert!(!ws.edit_captured_tabs(&result[1..], TabBatchEdit::PinCurrentFolder));
+    assert_eq!(ws.active, left);
+    assert_eq!(ws.active_tab_index(left), 0);
+    assert_eq!(ws.active_tab_index(right), 0);
+    assert!(ws.edit_captured_tabs(&result[1..], TabBatchEdit::SetCloseProtection(true)));
+    let protected = ws.tab_choices();
+    assert!(!protected[0].protected);
+    assert!(protected[1].protected && protected[2].protected);
+    assert!(!ws.edit_captured_tabs(&result[1..], TabBatchEdit::SetCloseProtection(false)));
+    assert!(ws.edit_captured_tabs(&protected[1..], TabBatchEdit::SetCloseProtection(false)));
+    assert!(ws.tab_choices().iter().all(|tab| !tab.protected));
+}
+
+#[test]
+fn pinning_a_captured_background_tab_preserves_focus_and_listing() {
+    let temp = TempDir::new();
+    let root = temp.dir("Root");
+    let home = temp.dir("Home");
+    let mut ws = Workspace::new(root.clone(), root.clone());
+    let side = ActivePanel::Right;
+    assert!(ws.new_background_tab(side, home.clone()));
+    let choice = |ws: &Workspace| {
+        ws.tab_choices()
+            .into_iter()
+            .find(|tab| tab.side == side && tab.index == 1)
+            .unwrap()
+    };
+    let unpinned = choice(&ws);
+    assert!(ws.toggle_captured_tab_pin(&unpinned));
+    assert!(!ws.toggle_captured_tab_pin(&unpinned));
+    let pinned = choice(&ws);
+    assert_eq!(pinned.pin.as_ref(), Some(&home));
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert_eq!(ws.right.current_path, root);
+    let panel = ws.tabs[1].slots[1].as_ref().unwrap();
+    assert!(panel.entries().is_empty() && !panel.has_notify());
+    assert!(ws.toggle_captured_tab_pin(&pinned));
+    assert!(choice(&ws).pin.is_none());
 }
 
 #[test]
@@ -2419,6 +2987,7 @@ fn restore_is_lazy_bounded_and_retains_resolved_visible_path() {
             .map(|n| SavedTab {
                 path: PathBuf::from(format!("/missing-{n}")),
                 pinned_path: None,
+                return_point: None,
                 title: None,
                 close_protected: false,
                 full_path_label: false,
@@ -2475,6 +3044,29 @@ fn switching_clears_cross_pane_preview_and_revalidates_background_changes() {
             .any(|entry| entry.name == "old.txt")
     );
 }
+#[test]
+fn swapping_visible_tabs_keeps_background_tabs_on_their_original_side() {
+    let temp = TempDir::new();
+    let left = temp.dir("left");
+    let right = temp.dir("right");
+    let left_active = temp.dir("left-active");
+    let right_active = temp.dir("right-active");
+    let mut ws = Workspace::new(left.clone(), right.clone());
+    assert!(ws.new_tab(ActivePanel::Left, Some(left_active.clone())));
+    assert!(ws.new_tab(ActivePanel::Right, Some(right_active.clone())));
+    ws.active = ActivePanel::Left;
+    assert!(ws.set_tab_title(ActivePanel::Left, 1, "Left active"));
+
+    ws.execute(crate::command::Command::SwapVisibleTabs);
+    assert_eq!(ws.active, ActivePanel::Right);
+    assert_eq!(ws.left.current_path, right_active);
+    assert_eq!(ws.right.current_path, left_active);
+    assert_eq!(ws.tab_snapshot(ActivePanel::Left).entries[0].path, left);
+    let right_tabs = ws.tab_snapshot(ActivePanel::Right);
+    assert_eq!(right_tabs.entries[0].path, right);
+    assert_eq!(right_tabs.entries[1].title.as_deref(), Some("Left active"));
+}
+
 #[test]
 fn swap_panels_moves_tab_groups_and_active_slots_together() {
     let temp = TempDir::new();
@@ -3000,4 +3592,290 @@ fn restored_tabs_round_trip_preserves_views_and_original_active_index() {
         restored.left.browser_mode(),
         crate::panel::BrowserMode::Icons
     );
+}
+
+#[test]
+fn showing_a_folder_in_the_other_pane_reuses_tabs_without_replacing_the_previous_folder() {
+    use crate::command::{Command, availability};
+
+    let temp = TempDir::new();
+    let source = temp.dir("source");
+    let destination = temp.dir("destination");
+    let mut ws = Workspace::new(source.clone(), destination.clone());
+    let left = ActivePanel::Left;
+    let right = ActivePanel::Right;
+
+    assert!(ws.show_folder_tab_in_other_pane(left, 0));
+    assert_eq!(ws.right.current_path, source);
+    assert_eq!(ws.tab_snapshot(right).entries[0].path, destination);
+    assert_eq!(ws.active, left);
+    assert_eq!(ws.left.current_path, source);
+    assert!(ws.select_tab(right, 0));
+
+    for _ in ws.tab_count(right)..MAX_TABS {
+        assert!(ws.new_background_tab(right, destination.clone()));
+    }
+    let command = Command::ShowActiveFolderInOtherPane;
+    assert!(availability(command, &ws.command_context()).enabled);
+    ws.execute(command);
+    assert_eq!(ws.right.current_path, source);
+    assert_eq!(ws.tab_count(right), MAX_TABS);
+    assert_eq!(ws.active, left);
+}
+
+#[test]
+fn restoring_a_closed_tab_in_the_other_pane_checks_capacity_before_consuming_history() {
+    let temp = TempDir::new();
+    let folder = temp.dir("restore");
+    let mut ws = Workspace::new(temp.path().into(), temp.path().into());
+    let (left, right) = (ActivePanel::Left, ActivePanel::Right);
+    assert!(ws.new_tab(left, Some(folder.clone())));
+    assert!(ws.set_tab_title(left, 1, "Saved folder"));
+    assert!(ws.close_tab(left));
+
+    for _ in 1..MAX_TABS {
+        assert!(ws.new_background_tab(right, temp.path().into()));
+    }
+    assert!(!ws.reopen_closed_tab_in_other_pane(left, 0));
+    assert_eq!(ws.closed_tab_count(left), 1);
+    assert!(ws.close_tab_at(right, MAX_TABS - 1));
+
+    assert!(ws.reopen_closed_tab_in_other_pane(left, 0));
+    assert_eq!(ws.closed_tab_count(left), 0);
+    assert_eq!(ws.tab_count(left), 1);
+    let snapshot = ws.tab_snapshot(right);
+    assert_eq!(snapshot.active, 0);
+    assert_eq!(snapshot.entries[1].path, folder);
+    assert_eq!(snapshot.entries[1].title.as_deref(), Some("Saved folder"));
+    assert_eq!(ws.active, left);
+    assert_eq!(ws.right.current_path, temp.path());
+}
+
+#[test]
+fn reopening_matching_closed_tabs_is_all_or_nothing_and_keeps_the_active_folder() {
+    let temp = TempDir::new();
+    let (a, b, c) = (temp.dir("a"), temp.dir("b"), temp.dir("c"));
+    let mut ws = Workspace::new(temp.path().into(), temp.path().into());
+    let side = ActivePanel::Left;
+    for path in [&a, &b, &c] {
+        assert!(ws.new_tab(side, Some(path.clone())));
+        assert!(ws.close_tab(side));
+    }
+    for _ in 1..MAX_TABS - 1 {
+        assert!(ws.new_background_tab(side, temp.path().into()));
+    }
+    assert!(!ws.reopen_closed_tabs_in_background(side, side, vec![2, 0]));
+    assert_eq!(ws.closed_tab_count(side), 3);
+    assert!(ws.close_tab_at(side, MAX_TABS - 2));
+
+    assert!(ws.reopen_closed_tabs_in_background(side, side, vec![0, 2]));
+    let snapshot = ws.tab_snapshot(side);
+    assert_eq!(snapshot.entries[1].path, a);
+    assert_eq!(snapshot.entries[2].path, c);
+    assert_eq!(snapshot.closed[0].tab.path, b);
+    assert_eq!(snapshot.active, 0);
+    assert_eq!(ws.left.current_path, temp.path());
+}
+
+#[test]
+fn restoring_closed_matches_in_other_pane_preserves_both_active_tabs() {
+    let temp = TempDir::new();
+    let first = temp.dir("first");
+    let second = temp.dir("second");
+    let mut ws = Workspace::new(temp.path().into(), temp.path().into());
+    let (left, right) = (ActivePanel::Left, ActivePanel::Right);
+    for path in [&first, &second] {
+        assert!(ws.new_tab(left, Some(path.clone())));
+        assert!(ws.close_tab(left));
+    }
+    for _ in 1..MAX_TABS - 1 {
+        assert!(ws.new_background_tab(right, temp.path().into()));
+    }
+    assert!(!ws.reopen_closed_tabs_in_background(left, right, vec![1, 0]));
+    assert_eq!(ws.closed_tab_count(left), 2);
+    assert!(ws.close_tab_at(right, MAX_TABS - 2));
+
+    assert!(ws.reopen_closed_tabs_in_background(left, right, vec![1, 0]));
+    assert_eq!(ws.closed_tab_count(left), 0);
+    let snapshot = ws.tab_snapshot(right);
+    assert_eq!(snapshot.active, 0);
+    assert_eq!(snapshot.entries[1].path, second);
+    assert_eq!(snapshot.entries[2].path, first);
+    assert_eq!(ws.active, left);
+    assert_eq!(ws.left.current_path, temp.path());
+    assert_eq!(ws.right.current_path, temp.path());
+}
+
+#[test]
+fn closing_duplicates_in_both_panes_keeps_a_tab_for_each_pane_and_preserves_history() {
+    use crate::command::{Command, availability};
+
+    let temp = TempDir::new();
+    let path = temp.path().to_path_buf();
+    let mut ws = Workspace::new(path.clone(), path.clone());
+    let command = Command::CloseDuplicateTabsBothPanes;
+    assert!(!availability(command, &ws.command_context()).enabled);
+    ws.active = ActivePanel::Right;
+    assert!(ws.new_background_tab(ActivePanel::Left, path.clone()));
+    assert!(availability(command, &ws.command_context()).enabled);
+    assert!(ws.new_background_tab(ActivePanel::Right, path.clone()));
+    assert!(ws.set_tab_close_protection(ActivePanel::Right, 1, true));
+
+    ws.execute(command);
+
+    for side in [ActivePanel::Left, ActivePanel::Right] {
+        assert_eq!(ws.tab_count(side), 1);
+        assert_eq!(ws.closed_tab_count(side), 1);
+    }
+    assert_eq!(ws.left.current_path, path);
+    assert_eq!(ws.right.current_path, path);
+    assert!(ws.right.tab_close_protected);
+    assert_eq!(ws.active, ActivePanel::Right);
+    assert!(!availability(command, &ws.command_context()).enabled);
+}
+
+#[test]
+fn sorting_tabs_by_path_keeps_equal_paths_stable_and_preserves_the_active_tab() {
+    use crate::command::{Command, availability};
+
+    let temp = TempDir::new();
+    let first = temp.dir("a/shared");
+    let second = temp.dir("z/shared");
+    let mut ws = Workspace::new(second.clone(), temp.path().into());
+    let side = ActivePanel::Left;
+    assert!(!availability(Command::SortTabsByPath, &ws.command_context()).enabled);
+    assert!(ws.set_tab_title(side, 0, "Original"));
+    assert!(ws.new_background_tab(side, second.clone()));
+    assert!(ws.new_background_tab(side, first.clone()));
+    assert!(ws.set_tab_title(side, 1, "Zulu"));
+
+    assert!(availability(Command::SortTabsByPath, &ws.command_context()).enabled);
+    ws.execute(Command::SortTabsByPath);
+    let tabs = ws.tab_snapshot(side);
+    assert_eq!(tabs.entries[0].path, first);
+    assert_eq!(tabs.entries[1].path, second);
+    assert_eq!(tabs.entries[2].path, second);
+    assert_eq!(tabs.entries[1].title.as_deref(), Some("Original"));
+    assert_eq!(tabs.active, 1);
+    assert_eq!(ws.left.current_path, second);
+    assert!(!ws.sort_tabs(side, TabSort::Path));
+
+    ws.execute(Command::SortTabsByTitle);
+    let tabs = ws.tab_snapshot(side);
+    assert_eq!(tabs.active, 0);
+    assert_eq!(tabs.entries[0].title.as_deref(), Some("Original"));
+    assert_eq!(tabs.entries[2].path, first);
+    assert_eq!(ws.right.current_path, temp.path());
+}
+
+#[test]
+fn grouping_protected_tabs_keeps_the_order_within_each_group() {
+    let temp = TempDir::new();
+    let first = temp.dir("first");
+    let second = temp.dir("second");
+    let third = temp.dir("third");
+    let fourth = temp.dir("fourth");
+    let mut ws = Workspace::new(first.clone(), temp.path().into());
+    let side = ActivePanel::Left;
+    for path in [&fourth, &third, &second] {
+        assert!(ws.new_background_tab(side, path.clone()));
+    }
+    assert!(ws.set_tab_close_protection(side, 1, true));
+    assert!(ws.set_tab_close_protection(side, 3, true));
+
+    ws.execute(crate::command::Command::GroupProtectedTabs);
+
+    let tabs = ws.tab_snapshot(side);
+    let paths: Vec<_> = tabs.entries.iter().map(|tab| tab.path.clone()).collect();
+    assert_eq!(paths, [second, fourth, first.clone(), third]);
+    assert_eq!(tabs.active, 2);
+    assert_eq!(ws.left.current_path, first);
+    assert!(!ws.sort_tabs(side, TabSort::ProtectedFirst));
+}
+
+#[test]
+fn copying_open_tab_paths_uses_display_order_and_the_focused_pane() {
+    let temp = TempDir::new();
+    let other = temp.dir("other");
+    let active = temp.dir("active");
+    let second = temp.dir("second");
+    let mut ws = Workspace::new(other, active.clone());
+    let side = ActivePanel::Right;
+    ws.active = side;
+    assert!(ws.new_background_tab(side, second.clone()));
+    assert!(ws.new_background_tab(side, active.clone()));
+    let before = ws.tab_snapshot(side);
+
+    ws.execute(crate::command::Command::CopyOpenTabPaths);
+
+    assert_eq!(
+        ws.drain_ui_requests(),
+        [crate::ui_request::UiRequest::CopyText {
+            text: format!(
+                "{}\n{}\n{}",
+                active.display(),
+                active.display(),
+                second.display()
+            ),
+            label: "folder tab paths".into(),
+        }]
+    );
+    assert_eq!(ws.tab_snapshot(side), before);
+    assert_eq!(ws.active, side);
+}
+
+
+#[test]
+fn clicking_other_pane_tabs_can_preserve_the_active_pane_and_selection() {
+    let left = crate::testutil::TempDir::new();
+    let right = crate::testutil::TempDir::new();
+    let selected = left.file("selected.txt", "data");
+    let destination = right.dir("destination");
+    let mut ws = Workspace::new(left.path().into(), right.path().into());
+    ws.left.refresh();
+    ws.left.select_path(selected.clone());
+    assert!(ws.new_background_tab(ActivePanel::Right, destination.clone()));
+
+    assert!(ws.select_tab_from_strip(ActivePanel::Right, 1, false));
+    assert_eq!(ws.right.current_path, destination);
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert!(ws.left.is_selected(&selected));
+    assert!(!ws.select_tab_from_strip(ActivePanel::Right, 1, false));
+
+    ws.request_copy();
+    assert!(ws.pending_op.is_some());
+    assert!(!ws.select_tab_from_strip(ActivePanel::Right, 0, true));
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert_eq!(ws.right.current_path, destination);
+    ws.dismiss_pending_op();
+
+    assert!(ws.select_tab_from_strip(ActivePanel::Right, 1, true));
+    assert_eq!(ws.active, ActivePanel::Right);
+    assert!(ws.select_tab_from_strip(ActivePanel::Left, 0, true));
+    assert_eq!(ws.active, ActivePanel::Left);
+    assert!(ws.left.is_selected(&selected));
+}
+
+
+#[test]
+fn new_tabs_at_end_append_foreground_background_and_grouped_results() {
+    let root = crate::testutil::TempDir::new();
+    let side = ActivePanel::Left;
+    let first = root.dir("first");
+    let foreground = root.dir("foreground");
+    let grouped = root.dir("grouped");
+    let target = root.file("reveal/item.txt", "data");
+    let mut ws = Workspace::new(root.path().into(), root.path().into());
+    assert!(ws.new_background_tab(side, first.clone()));
+    ws.new_tabs_at_end = true;
+    assert!(ws.new_tab(side, Some(foreground.clone())));
+    assert_eq!(ws.active_tab_index(side), 2);
+    assert!(ws.select_tab(side, 0));
+    assert!(ws.open_background_folders(side, vec![grouped.clone()]));
+    assert_eq!(ws.active_tab_index(side), 0);
+    assert!(ws.reveal_typed_path_in_tab(side, target.clone(), true));
+    assert_eq!(ws.active_tab_index(side), 4);
+    assert_eq!(ws.left.current_path, target.parent().unwrap());
+    let paths: Vec<_> = ws.tab_snapshot(side).entries.into_iter().map(|tab| tab.path).collect();
+    assert_eq!(paths, [root.path().to_path_buf(), first, foreground, grouped, target.parent().unwrap().to_path_buf()]);
 }

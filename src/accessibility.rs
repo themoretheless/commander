@@ -203,6 +203,7 @@ modal_registry!(
     SavedSearch,
     Find,
     BatchRename,
+    BatchCreate,
     Rename,
     Confirmation,
     History,
@@ -607,9 +608,9 @@ pub struct FileRowLayout {
     pub show_metadata: bool,
 }
 
-pub fn file_row_layout(available_width: f32) -> FileRowLayout {
+pub fn file_row_layout(available_width: f32, names_only: bool) -> FileRowLayout {
     let width = available_width.max(24.0);
-    if width < 160.0 {
+    if names_only || width < 160.0 {
         return FileRowLayout {
             name_width: width,
             metadata_width: 0.0,
@@ -868,7 +869,7 @@ mod tests {
         let scale = sanitize_text_scale(2.0);
         assert_eq!(MIN_CONTROL_POINTS * scale, 48.0);
         let logical_pane_width = 900.0 / scale / 2.0;
-        let row = file_row_layout(logical_pane_width);
+        let row = file_row_layout(logical_pane_width, false);
         assert_eq!(
             operations_placement(900.0 / scale),
             OperationsPlacement::Bottom
@@ -878,7 +879,7 @@ mod tests {
         assert!(row.name_width >= 24.0);
         assert!(row.metadata_width >= 96.0);
         assert!(row.name_width + row.metadata_width + row.gap <= logical_pane_width + 0.01);
-        let narrow_row = file_row_layout(96.0);
+        let narrow_row = file_row_layout(96.0, false);
         assert!(!narrow_row.show_metadata);
         assert_eq!(narrow_row.name_width, 96.0);
         assert_eq!(narrow_row.metadata_width, 0.0);

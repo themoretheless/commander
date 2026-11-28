@@ -26,6 +26,19 @@ pub enum InputMode {
     Mixed,
 }
 impl InputMode {
+    pub const ALL: [Self; 10] = [
+        Self::Hex,
+        Self::Utf8,
+        Self::Utf16Le,
+        Self::Utf16Be,
+        Self::Windows1251,
+        Self::Windows1252,
+        Self::Koi8R,
+        Self::Koi8U,
+        Self::Ibm866,
+        Self::Mixed,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Hex => "Hex bytes",

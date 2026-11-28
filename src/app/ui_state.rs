@@ -125,6 +125,9 @@ define_modal_store!(
     Rename => Rename {
         renaming: Option<RenameState>, option
     },
+    BatchCreate => BatchCreate {
+        batch_create: Option<super::batch_create_dialog::State>, option
+    },
     BatchRename => BatchRename {
         batch_rename: Option<BatchRenameState>, option
     },
@@ -157,6 +160,7 @@ pub struct PaneTools {
     pub(crate) side: Option<crate::workspace::ActivePanel>,
     pub(crate) treemap: Option<DiskUsageState>,
     pub(crate) diff: Option<DiffState>,
+    pub(crate) sync_compare_row: Option<usize>,
     pub(crate) sync: Option<SyncState>,
     pub(crate) duplicates: Option<DupState>,
     pub(crate) archive: Option<ArchiveState>,
@@ -189,6 +193,7 @@ pub struct UiState {
     pub(crate) type_ahead_jumped: bool,
     /// The last type-ahead jump found no matching name.
     pub(crate) type_ahead_miss: bool,
+    pub(crate) type_ahead_match: Option<String>,
     /// Pending vim-style chord leader and the input time it was pressed.
     pub(crate) chord: Option<(char, f64)>,
     /// Input time a modifier key started being held (key bar reveal).
@@ -216,6 +221,7 @@ impl Default for UiState {
             type_ahead: None,
             type_ahead_jumped: false,
             type_ahead_miss: false,
+            type_ahead_match: None,
             chord: None,
             modifier_held_since: None,
             focus_mode: false,
@@ -324,7 +330,7 @@ mod tests {
 
     #[test]
     fn registry_covers_all_ui_modals_with_unique_surfaces() {
-        assert_eq!(UI_MODAL_REGISTRY.len(), 13);
+        assert_eq!(UI_MODAL_REGISTRY.len(), 14);
         for (index, (modal, surface)) in UI_MODAL_REGISTRY.iter().enumerate() {
             assert_eq!(modal.surface(), *surface);
             assert_eq!(UiModal::from_surface(*surface), Some(*modal));
@@ -411,7 +417,10 @@ mod tests {
         tools.diff = Some(DiffState {
             intraline: Default::default(),
             source: None,
+            binary: None,
             options: Default::default(),
+            applied_options: Default::default(),
+            manual_compare: false,
             paths: Default::default(),
             jump: Default::default(),
             find: Default::default(),

@@ -7,11 +7,50 @@ use std::path::PathBuf;
 pub const MAX_TABS: usize = 8;
 pub const MAX_CLOSED_TABS: usize = 8;
 
+fn grouped_reveal_parent(target: &std::path::Path) -> Option<&std::path::Path> {
+    target.parent().filter(|_| target.is_absolute() && target.file_name().is_some())
+}
+
+pub(crate) fn grouped_reveal_tab_count<'a>(
+    targets: impl IntoIterator<Item = &'a std::path::Path>,
+) -> Option<usize> {
+    let mut parents = std::collections::HashSet::new();
+    for target in targets {
+        parents.insert(grouped_reveal_parent(target)?);
+    }
+    Some(parents.len())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TabBatchEdit {
+    PinCurrentFolder,
+    Unpin,
+    SetCloseProtection(bool),
+}
+
+impl TabBatchEdit {
+    pub(crate) fn applies_to(self, entry: &crate::tab_search::Entry) -> bool {
+        match self {
+            Self::PinCurrentFolder => entry.pin.is_none(),
+            Self::Unpin => entry.pin.is_some(),
+            Self::SetCloseProtection(protected) => entry.protected != protected,
+        }
+    }
+}
+
+pub(crate) enum TabSort {
+    Title,
+    Path,
+    ProtectedFirst,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedTab {
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "pinned_path")]
     pub pinned_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "pinned_path")]
+    pub return_point: Option<PathBuf>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -41,7 +80,7 @@ pub struct SavedTab {
     pub selection_snapshot: crate::selection_snapshot::Snapshot,
 }
 
-// Optional pinned roots retain native identity and never trigger filesystem IO.
+// Optional tab locations retain native identity and never trigger filesystem IO.
 mod pinned_path {
     use super::*;
     pub(super) fn valid(path: &std::path::Path) -> bool {
@@ -147,6 +186,10 @@ impl SavedTab {
         Self {
             path: panel.current_path.clone(),
             pinned_path: panel.tab_pinned_path.clone(),
+            return_point: ((panel.return_point != panel.current_path
+                || panel.tab_pinned_path.as_ref().is_some_and(|path| path != &panel.current_path))
+                && pinned_path::valid(&panel.return_point))
+            .then(|| panel.return_point.clone()),
             title: panel.tab_title.clone(),
             close_protected: panel.tab_close_protected,
             full_path_label: panel.tab_full_path_label,
@@ -161,6 +204,9 @@ impl SavedTab {
         panel.restore_miller_widths(self.miller_widths.clone());
         panel.tab_selection = self.selection_snapshot.clone();
         panel.tab_pinned_path = self.pinned_path.clone().filter(|p| pinned_path::valid(p));
+        if let Some(path) = self.return_point.as_ref().filter(|p| pinned_path::valid(p)) {
+            panel.return_point.clone_from(path);
+        }
         panel.tab_title = self.title.as_deref().and_then(clean_title);
         panel.tab_close_protected = self.close_protected;
         panel.tab_full_path_label = self.full_path_label;
@@ -385,6 +431,22 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn apply_listing_column_preset_to_tabs(&mut self, side: ActivePanel, slot: usize) {
+        let Some(preset) = self.listing_column_presets.get(slot) else {
+            return;
+        };
+        let Some(view) = preset.as_ref().map(|preset| preset.view) else {
+            self.notice(format!("File list columns preset {} is empty", slot + 1));
+            return;
+        };
+        let (tabs, visible) = self.tabs_and_panel(side);
+        visible.copy_listing_columns_from(view);
+        for panel in tabs.slots.iter_mut().flatten() {
+            panel.copy_listing_columns_from(view);
+        }
+        self.notice(format!("Applied file list columns preset {} to all tabs in the pane", slot + 1));
+    }
+
     pub(crate) fn apply_profile_tab_layout(
         &mut self,
         layout: &crate::workspace_profile::TabLayout,
@@ -446,13 +508,31 @@ impl Workspace {
                             .into_owned()
                     }),
                     current: index == tabs.active,
+                    custom_title: p.tab_title.is_some(),
                     focused: index == tabs.active && self.active == side,
                     protected: p.tab_close_protected,
+                    full_path_label: p.tab_full_path_label,
                     pin: p.tab_pinned_path.clone(),
+                    return_point: (p.return_point != p.current_path).then(|| p.return_point.clone()),
                 });
             }
         }
         entries
+    }
+
+    pub fn tab_capture_matches(
+        &self,
+        side: ActivePanel,
+        index: usize,
+        revision: u64,
+        path: &std::path::Path,
+    ) -> bool {
+        self.tab_revision() == revision
+            && self
+                .tab_snapshot(side)
+                .entries
+                .get(index)
+                .is_some_and(|tab| tab.path == path)
     }
 
     pub fn activate_tab_captured(
@@ -462,14 +542,7 @@ impl Workspace {
         revision: u64,
         path: &std::path::Path,
     ) -> bool {
-        if !self.tabs_can_change()
-            || self.tab_revision() != revision
-            || self
-                .tab_snapshot(side)
-                .entries
-                .get(index)
-                .is_none_or(|tab| tab.path != path)
-        {
+        if !self.tabs_can_change() || !self.tab_capture_matches(side, index, revision, path) {
             return false;
         }
         if self.active_tab_index(side) != index && !self.select_tab(side, index) {
@@ -503,6 +576,15 @@ impl Workspace {
         true
     }
 
+    pub fn set_captured_tab_title(
+        &mut self,
+        entry: &crate::tab_search::Entry,
+        title: &str,
+    ) -> bool {
+        self.tab_capture_matches(entry.side, entry.index, entry.revision, &entry.path)
+            && self.set_tab_title(entry.side, entry.index, title)
+    }
+
     /// Change a pointed tab's label style without activating or rescanning it.
     pub fn set_tab_full_path_label(
         &mut self,
@@ -524,6 +606,51 @@ impl Workspace {
         true
     }
 
+    pub fn toggle_captured_tab_path_label(&mut self, entry: &crate::tab_search::Entry) -> bool {
+        self.tab_capture_matches(entry.side, entry.index, entry.revision, &entry.path)
+            && self.set_tab_full_path_label(entry.side, entry.index, !entry.full_path_label)
+    }
+
+    pub(crate) fn edit_captured_tabs(
+        &mut self,
+        entries: &[crate::tab_search::Entry],
+        edit: TabBatchEdit,
+    ) -> bool {
+        if entries.is_empty()
+            || !self.tabs_can_change()
+            || entries.iter().any(|entry| {
+                !self.tab_capture_matches(entry.side, entry.index, entry.revision, &entry.path)
+                    || (matches!(edit, TabBatchEdit::PinCurrentFolder)
+                        && !pinned_path::valid(&entry.path))
+            })
+        {
+            return false;
+        }
+        let mut changed = false;
+        for entry in entries {
+            let (tabs, visible) = self.tabs_and_panel(entry.side);
+            let panel = tabs.slots[entry.index].as_mut().unwrap_or(visible);
+            match edit {
+                TabBatchEdit::PinCurrentFolder => {
+                    if panel.tab_pinned_path.is_none() {
+                        panel.tab_pinned_path = Some(entry.path.clone());
+                        changed = true;
+                    }
+                }
+                TabBatchEdit::Unpin => changed |= panel.tab_pinned_path.take().is_some(),
+                TabBatchEdit::SetCloseProtection(protected) => {
+                    changed |= panel.tab_close_protected != protected;
+                    panel.tab_close_protected = protected;
+                }
+            }
+        }
+        if changed {
+            self.tab_revision = self.tab_revision.wrapping_add(1);
+            *self.command_capabilities.borrow_mut() = None;
+        }
+        changed
+    }
+
     /// Pin the pointed tab's current native folder; ordinary navigation stays allowed.
     pub fn set_tab_pinned(&mut self, side: ActivePanel, index: usize, pinned: bool) -> bool {
         if !self.tabs_can_change() || index >= self.tab_count(side) {
@@ -540,6 +667,64 @@ impl Workspace {
         self.tab_revision = self.tab_revision.wrapping_add(1);
         *self.command_capabilities.borrow_mut() = None;
         true
+    }
+
+    pub fn toggle_captured_tab_pin(&mut self, entry: &crate::tab_search::Entry) -> bool {
+        self.tab_capture_matches(entry.side, entry.index, entry.revision, &entry.path)
+            && self.set_tab_pinned(entry.side, entry.index, entry.pin.is_none())
+    }
+
+    pub(crate) fn reset_tab_return_point(
+        &mut self,
+        side: ActivePanel,
+        index: usize,
+        revision: u64,
+        path: &std::path::Path,
+    ) -> bool {
+        if !self.tabs_can_change() || !self.tab_capture_matches(side, index, revision, path) {
+            return false;
+        }
+        let (tabs, visible) = self.tabs_and_panel(side);
+        let panel = tabs.slots[index].as_mut().unwrap_or(visible);
+        if panel.return_point == panel.current_path {
+            return false;
+        }
+        panel.return_point.clone_from(&panel.current_path);
+        self.tab_revision = self.tab_revision.wrapping_add(1);
+        *self.command_capabilities.borrow_mut() = None;
+        true
+    }
+
+    pub(crate) fn open_tab_return_point_in_background(
+        &mut self,
+        side: ActivePanel,
+        index: usize,
+        revision: u64,
+        owner: &std::path::Path,
+        point: PathBuf,
+    ) -> bool {
+        if !self.tab_return_point_capture_matches(side, index, revision, owner, &point)
+            || !pinned_path::valid(&point)
+        {
+            return false;
+        }
+        self.new_background_tab(side, point)
+    }
+
+    pub(crate) fn tab_return_point_capture_matches(
+        &mut self,
+        side: ActivePanel,
+        index: usize,
+        revision: u64,
+        owner: &std::path::Path,
+        point: &std::path::Path,
+    ) -> bool {
+        if !self.tab_capture_matches(side, index, revision, owner) {
+            return false;
+        }
+        let (tabs, visible) = self.tabs_and_panel(side);
+        let panel = tabs.slots[index].as_ref().unwrap_or(visible);
+        panel.return_point == point
     }
 
     pub fn set_tab_close_protection(
@@ -560,6 +745,11 @@ impl Workspace {
         self.tab_revision = self.tab_revision.wrapping_add(1);
         *self.command_capabilities.borrow_mut() = None;
         true
+    }
+
+    pub fn toggle_captured_tab_protection(&mut self, entry: &crate::tab_search::Entry) -> bool {
+        self.tab_capture_matches(entry.side, entry.index, entry.revision, &entry.path)
+            && self.set_tab_close_protection(entry.side, entry.index, !entry.protected)
     }
 
     pub fn tab_count(&self, side: ActivePanel) -> usize {
@@ -621,6 +811,9 @@ impl Workspace {
                 panel.restore_miller_widths(tab.miller_widths.clone());
                 panel.tab_selection = tab.selection_snapshot.clone();
                 panel.tab_pinned_path = tab.pinned_path.clone().filter(|p| pinned_path::valid(p));
+                if let Some(path) = tab.return_point.as_ref().filter(|p| pinned_path::valid(p)) {
+                    panel.return_point.clone_from(path);
+                }
             }
             panel.tab_title = saved
                 .entries
@@ -665,10 +858,20 @@ impl Workspace {
         self.tab_revision = self.tab_revision.wrapping_add(1);
         self.left.preview = None;
         self.right.preview = None;
+        self.left.preview_pinned = false;
+        self.right.preview_pinned = false;
         self.preview_declined = None;
         self.left.drag.clear();
         self.right.drag.clear();
         *self.command_capabilities.borrow_mut() = None;
+    }
+
+    pub(super) fn swap_visible_tabs(&mut self) {
+        if self.tabs_can_change() {
+            std::mem::swap(&mut self.left, &mut self.right);
+            self.active = self.active.other();
+            self.reset_tab_presentation();
+        }
     }
 
     pub fn select_tab(&mut self, side: ActivePanel, index: usize) -> bool {
@@ -683,6 +886,45 @@ impl Workspace {
         true
     }
 
+    pub(crate) fn select_tab_from_strip(
+        &mut self,
+        side: ActivePanel,
+        index: usize,
+        take_focus: bool,
+    ) -> bool {
+        if !self.tabs_can_change() || index >= self.tab_count(side) {
+            return false;
+        }
+        let changed_tab = self.select_tab(side, index);
+        if take_focus && self.active != side {
+            self.active = side;
+            *self.command_capabilities.borrow_mut() = None;
+            return true;
+        }
+        changed_tab
+    }
+
+    /// Activate a drop destination while keeping the original drag payload alive.
+    pub(crate) fn activate_tab_during_file_drag(
+        &mut self,
+        side: ActivePanel,
+        index: usize,
+    ) -> bool {
+        let Some(source) = self.drag_session().map(|drag| drag.source) else {
+            return false;
+        };
+        let entries = match source {
+            ActivePanel::Left => self.left.drag.take_entries(),
+            ActivePanel::Right => self.right.drag.take_entries(),
+        };
+        let changed = self.select_tab(side, index);
+        match source {
+            ActivePanel::Left => self.left.drag.set(entries),
+            ActivePanel::Right => self.right.drag.set(entries),
+        }
+        changed
+    }
+
     /// Open an existing favorite without consulting or modifying the cursor selection.
     /// Uses the same pending-operation/modal gate and capacity owner as normal tabs.
     pub fn open_favorite(&mut self, path: &std::path::Path, target: super::FavoriteTarget) -> bool {
@@ -695,7 +937,16 @@ impl Workspace {
         path: &std::path::Path,
         target: super::FavoriteTarget,
     ) -> bool {
-        if !self.tabs_can_change() || !path.is_absolute() || !self.bookmarks.contains(path) {
+        self.bookmarks.contains(path) && self.open_folder_at(source, path, target)
+    }
+
+    pub(crate) fn open_folder_at(
+        &mut self,
+        source: ActivePanel,
+        path: &std::path::Path,
+        target: super::FavoriteTarget,
+    ) -> bool {
+        if !self.tabs_can_change() || !path.is_absolute() {
             return false;
         }
         match target {
@@ -724,14 +975,22 @@ impl Workspace {
         }
     }
 
+    fn new_tab_position(&self, side: ActivePanel) -> usize {
+        if self.new_tabs_at_end {
+            self.tab_count(side)
+        } else {
+            self.active_tab_index(side) + 1
+        }
+    }
+
     pub fn new_tab(&mut self, side: ActivePanel, path: Option<PathBuf>) -> bool {
         if !self.tabs_can_change() || self.tab_count(side) >= MAX_TABS {
             return false;
         }
+        let index = self.new_tab_position(side);
         let (tabs, visible) = self.tabs_and_panel(side);
         let path = path.unwrap_or_else(|| visible.current_path.clone());
         let next = PanelState::new_with_view(path, visible.view_config());
-        let index = tabs.active + 1;
         tabs.slots.insert(index, Some(next));
         tabs.activate(visible, index);
         self.reset_tab_presentation();
@@ -769,6 +1028,7 @@ impl Workspace {
             return Err("Folder selection changed; refresh and select the folders again".into());
         }
         let count = folders.len();
+        let index = self.new_tab_position(source);
         let (tabs, visible) = self.tabs_and_panel(source);
         let config = visible.view_config();
         let prepared = folders
@@ -776,7 +1036,7 @@ impl Workspace {
             .map(|path| Some(PanelState::new_with_view(path, config)))
             .collect::<Vec<_>>();
         tabs.slots
-            .splice(tabs.active + 1..tabs.active + 1, prepared);
+            .splice(index..index, prepared);
         self.tab_revision = self.tab_revision.wrapping_add(1);
         *self.command_capabilities.borrow_mut() = None;
         Ok(count)
@@ -843,6 +1103,42 @@ impl Workspace {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_history_tab(
+        &mut self,
+        side: ActivePanel,
+        owner: &std::path::Path,
+        generation: u64,
+        revision: u64,
+        index: usize,
+        folder: PathBuf,
+        activate: bool,
+    ) -> bool {
+        let panel = match side {
+            ActivePanel::Left => &self.left,
+            ActivePanel::Right => &self.right,
+        };
+        if self.tab_revision() != revision
+            || panel.current_path != owner
+            || panel.entries_gen() != generation
+            || !folder.is_absolute()
+        {
+            return false;
+        }
+        let trail = panel.history.snapshot();
+        if trail.cursor.is_none()
+            || trail.cursor == Some(index)
+            || trail.paths.get(index) != Some(&folder)
+        {
+            return false;
+        }
+        if activate {
+            self.new_tab(side, Some(folder))
+        } else {
+            self.new_background_tab(side, folder)
+        }
+    }
+
     /// Only a currently displayed Miller ancestor directory may request a tab.
     #[cfg(test)]
     fn open_miller_background_tab(
@@ -869,13 +1165,13 @@ impl Workspace {
         if panel.current_path != owner
             || panel.entries_gen() != generation
             || panel.browser_mode() != crate::panel::BrowserMode::Miller
-            || !panel.miller.columns.iter().any(|column| {
+            || (folder != owner && !panel.miller.columns.iter().any(|column| {
                 column.current_path == folder
                     || column
                         .entries()
                         .iter()
                         .any(|entry| entry.is_dir && entry.path == folder)
-            })
+            }))
         {
             return false;
         }
@@ -905,19 +1201,138 @@ impl Workspace {
         self.insert_background_tab(side, parent, Some(name))
     }
 
+    pub(crate) fn reveal_typed_path_in_tab(
+        &mut self,
+        side: ActivePanel,
+        target: PathBuf,
+        activate: bool,
+    ) -> bool {
+        if !self.tabs_can_change()
+            || self.tab_count(side) >= MAX_TABS
+            || !grouped_reveal_parent(&target).is_some_and(std::path::Path::is_dir)
+            || std::fs::symlink_metadata(&target).is_err()
+        {
+            return false;
+        }
+        let index = self.new_tab_position(side);
+        if !self.reveal_in_background_tab(side, target) {
+            return false;
+        }
+        if activate {
+            return self.select_tab(side, index);
+        }
+        true
+    }
+
     /// Open an entire result group, preserving order and rejecting it before mutation
     /// if any target is invalid, an operation blocks tab changes, or capacity is short.
     pub fn reveal_in_background_tabs(&mut self, side: ActivePanel, targets: Vec<PathBuf>) -> bool {
+        self.insert_background_tabs(side, targets, true)
+    }
+
+    pub(crate) fn reveal_grouped_in_background_tabs(
+        &mut self,
+        side: ActivePanel,
+        targets: Vec<PathBuf>,
+    ) -> bool {
+        if targets.is_empty() || !self.tabs_can_change() {
+            return false;
+        }
+        let free = MAX_TABS.saturating_sub(self.tab_count(side));
+        let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+        for target in targets {
+            let Some(parent) = grouped_reveal_parent(&target) else {
+                return false;
+            };
+            if let Some((_, paths)) = groups.iter_mut().find(|(path, _)| path == parent) {
+                paths.push(target);
+            } else {
+                if groups.len() == free {
+                    return false;
+                }
+                groups.push((parent.to_path_buf(), vec![target]));
+            }
+        }
+        let index = self.new_tab_position(side);
+        let (tabs, visible) = self.tabs_and_panel(side);
+        let panels = groups.into_iter().map(|(parent, paths)| {
+            let show_hidden = paths.iter().any(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+            });
+            let mut config = visible.view_config();
+            if show_hidden {
+                config = config.with_show_hidden(true);
+            }
+            let mut panel = PanelState::new_with_view(parent, config);
+            panel.queue_initial_selection(paths);
+            Some(panel)
+        });
+        tabs.slots.splice(index..index, panels);
+        self.tab_revision = self.tab_revision.wrapping_add(1);
+        *self.command_capabilities.borrow_mut() = None;
+        true
+    }
+
+    pub(crate) fn open_dragged_folders_in_tabs(
+        &mut self,
+        side: ActivePanel,
+    ) -> Result<(), &'static str> {
+        let count = self.drag_session().map_or(0, |drag| drag.entries.len());
+        let paths = if count <= MAX_TABS.saturating_sub(self.tab_count(side)) {
+            self.drag_session().map(|drag| drag.entries.to_vec())
+        } else {
+            None
+        };
+        self.cancel_drag();
+        let paths = paths.ok_or("Not enough room for the dragged folders")?;
+        if !self.tabs_can_change() {
+            return Err("Finish the current operation before opening tabs");
+        }
+        if paths.is_empty()
+            || paths
+                .iter()
+                .any(|path| !path.is_absolute() || !path.is_dir())
+        {
+            return Err("Drop existing folders to open tabs");
+        }
+        if self.open_background_folders(side, paths) {
+            Ok(())
+        } else {
+            Err("Could not open the dragged folders")
+        }
+    }
+
+    pub(crate) fn open_background_folders(
+        &mut self,
+        side: ActivePanel,
+        folders: Vec<PathBuf>,
+    ) -> bool {
+        self.insert_background_tabs(side, folders, false)
+    }
+
+    fn insert_background_tabs(
+        &mut self,
+        side: ActivePanel,
+        targets: Vec<PathBuf>,
+        reveal: bool,
+    ) -> bool {
         if targets.is_empty()
             || !self.tabs_can_change()
             || targets.len() > MAX_TABS.saturating_sub(self.tab_count(side))
         {
             return false;
         }
+        let index = self.new_tab_position(side);
         let (tabs, visible) = self.tabs_and_panel(side);
         let prepared: Option<Vec<_>> = targets
             .into_iter()
             .map(|target| {
+                if !reveal {
+                    return target
+                        .is_absolute()
+                        .then(|| Some(PanelState::new_with_view(target, visible.view_config())));
+                }
                 let parent = target.parent()?.to_path_buf();
                 let name = target.file_name()?.to_string_lossy().into_owned();
                 let config = if name.starts_with('.') {
@@ -933,7 +1348,6 @@ impl Workspace {
         let Some(prepared) = prepared else {
             return false;
         };
-        let index = tabs.active + 1;
         tabs.slots.splice(index..index, prepared);
         self.tab_revision = self.tab_revision.wrapping_add(1);
         *self.command_capabilities.borrow_mut() = None;
@@ -949,6 +1363,7 @@ impl Workspace {
         if !self.tabs_can_change() || self.tab_count(side) >= MAX_TABS {
             return false;
         }
+        let index = self.new_tab_position(side);
         let (tabs, visible) = self.tabs_and_panel(side);
         let config = if focus.as_ref().is_some_and(|name| name.starts_with('.')) {
             visible.view_config().with_show_hidden(true)
@@ -959,24 +1374,104 @@ impl Workspace {
         if let Some(name) = focus {
             next.queue_initial_focus_child(name);
         }
-        tabs.slots.insert(tabs.active + 1, Some(next));
+        tabs.slots.insert(index, Some(next));
         self.tab_revision = self.tab_revision.wrapping_add(1);
         *self.command_capabilities.borrow_mut() = None;
         true
     }
 
-    /// Copy a pointed tab's path/view beside it, leaving the visible panel live.
-    pub fn duplicate_tab_at(&mut self, side: ActivePanel, index: usize) -> bool {
-        if !self.tabs_can_change() || self.tab_count(side) >= MAX_TABS {
+    fn matching_folder_tab(&self, side: ActivePanel, path: &std::path::Path) -> Option<usize> {
+        let (tabs, visible) = match side {
+            ActivePanel::Left => (&self.tabs[0], &self.left),
+            ActivePanel::Right => (&self.tabs[1], &self.right),
+        };
+        if visible.current_path == path {
+            return Some(tabs.active);
+        }
+        tabs.slots.iter().enumerate().find_map(|(index, tab)| {
+            let tab = tab.as_ref()?;
+            (tab.tab_pinned_path.as_deref().unwrap_or(&tab.current_path) == path).then_some(index)
+        })
+    }
+
+    pub(crate) fn can_show_folder_tab_in_other_pane(
+        &self,
+        source: ActivePanel,
+        path: &std::path::Path,
+    ) -> bool {
+        let destination = source.other();
+        self.tabs_can_change()
+            && path.is_absolute()
+            && (self.tab_count(destination) < MAX_TABS
+                || self.matching_folder_tab(destination, path).is_some())
+    }
+
+    pub(crate) fn show_folder_tab_in_other_pane(
+        &mut self,
+        source: ActivePanel,
+        index: usize,
+    ) -> bool {
+        let source_tabs = self.tab_snapshot(source);
+        let Some(tab) = source_tabs.entries.get(index) else {
+            return false;
+        };
+        let destination = source.other();
+        if !self.tabs_can_change() || !tab.path.is_absolute() {
             return false;
         }
-        let saved = self.tab_snapshot(side);
+        if let Some(index) = self.matching_folder_tab(destination, &tab.path) {
+            return index == self.active_tab_index(destination)
+                || self.select_tab(destination, index);
+        }
+        self.new_tab(destination, Some(tab.path.clone()))
+    }
+
+    /// Copy a pointed tab's path/view beside it, leaving the visible panel live.
+    pub fn duplicate_tab_at(&mut self, side: ActivePanel, index: usize) -> bool {
+        self.copy_tab_at(side, index, side, index.saturating_add(1))
+    }
+
+    pub(crate) fn copy_active_tab_to_other(&mut self) -> bool {
+        self.copy_tab_to_other_at(self.active, self.active_tab_index(self.active))
+    }
+
+    pub fn copy_tab_captured(&mut self, entry: &crate::tab_search::Entry, other: bool) -> bool {
+        if !self.tab_capture_matches(entry.side, entry.index, entry.revision, &entry.path) {
+            return false;
+        }
+        if other {
+            self.copy_tab_to_other_at(entry.side, entry.index)
+        } else {
+            self.duplicate_tab_at(entry.side, entry.index)
+        }
+    }
+
+    pub(crate) fn copy_tab_to_other_at(&mut self, source: ActivePanel, index: usize) -> bool {
+        let destination = source.other();
+        self.copy_tab_at(
+            source,
+            index,
+            destination,
+            self.active_tab_index(destination) + 1,
+        )
+    }
+
+    fn copy_tab_at(
+        &mut self,
+        source: ActivePanel,
+        index: usize,
+        destination: ActivePanel,
+        position: usize,
+    ) -> bool {
+        if !self.tabs_can_change() || self.tab_count(destination) >= MAX_TABS {
+            return false;
+        }
+        let saved = self.tab_snapshot(source);
         let Some(source) = saved.entries.get(index) else {
             return false;
         };
         let panel = source.panel();
-        let (tabs, _) = self.tabs_and_panel(side);
-        let position = index + 1;
+        let (tabs, _) = self.tabs_and_panel(destination);
         tabs.slots.insert(position, Some(panel));
         if position <= tabs.active {
             tabs.active += 1;
@@ -1073,6 +1568,40 @@ impl Workspace {
         true
     }
 
+    pub fn copy_captured_tabs_to_other(&mut self, entries: &[crate::tab_search::Entry]) -> bool {
+        if entries.is_empty() || !self.tabs_can_change() {
+            return false;
+        }
+        let revision = self.tab_revision();
+        let sides = [ActivePanel::Left, ActivePanel::Right];
+        let snapshots = sides.map(|side| self.tab_snapshot(side));
+        let mut copies = [Vec::new(), Vec::new()];
+        for entry in entries {
+            let source = usize::from(entry.side == ActivePanel::Right);
+            let destination = 1 - source;
+            let Some(tab) = snapshots[source].entries.get(entry.index) else {
+                return false;
+            };
+            if entry.revision != revision
+                || tab.path != entry.path
+                || snapshots[destination].entries.len() + copies[destination].len() >= MAX_TABS
+            {
+                return false;
+            }
+            copies[destination].push(Some(tab.panel()));
+        }
+        for (side, panels) in sides.into_iter().zip(copies) {
+            if !panels.is_empty() {
+                let (tabs, _) = self.tabs_and_panel(side);
+                let position = tabs.active + 1;
+                tabs.slots.splice(position..position, panels);
+            }
+        }
+        self.tab_revision = self.tab_revision.wrapping_add(1);
+        *self.command_capabilities.borrow_mut() = None;
+        true
+    }
+
     pub fn close_tab(&mut self, side: ActivePanel) -> bool {
         if !self.tabs_can_change()
             || self.tab_count(side) <= 1
@@ -1116,6 +1645,108 @@ impl Workspace {
         self.tab_revision = self.tab_revision.wrapping_add(1);
         *self.command_capabilities.borrow_mut() = None;
         true
+    }
+
+    pub fn close_tab_captured(&mut self, entry: &crate::tab_search::Entry) -> bool {
+        self.tab_capture_matches(entry.side, entry.index, entry.revision, &entry.path)
+            && self.close_tab_at(entry.side, entry.index)
+    }
+
+    pub fn close_captured_tabs(
+        &mut self,
+        entries: &[crate::tab_search::Entry],
+    ) -> Option<([usize; 2], [bool; 2])> {
+        if entries.is_empty() || !self.tabs_can_change() {
+            return None;
+        }
+        let sides = [ActivePanel::Left, ActivePanel::Right];
+        let snapshots = sides.map(|side| self.tab_snapshot(side));
+        let mut closing = [[false; MAX_TABS]; 2];
+        for entry in entries {
+            let pane = usize::from(entry.side == ActivePanel::Right);
+            let tab = snapshots[pane].entries.get(entry.index)?;
+            if entry.revision != self.tab_revision() || tab.path != entry.path {
+                return None;
+            }
+            closing[pane][entry.index] = !tab.close_protected;
+        }
+
+        let mut removed = [0; 2];
+        let mut visible_changed = [false; 2];
+        for (pane, side) in sides.into_iter().enumerate() {
+            let (tabs, visible) = self.tabs_and_panel(side);
+            let targets = &mut closing[pane][..tabs.slots.len()];
+            if targets.iter().all(|&close| close) {
+                targets[tabs.active] = false;
+            }
+            if targets[tabs.active] {
+                let next = (0..tabs.active)
+                    .rev()
+                    .chain(tabs.active + 1..targets.len())
+                    .find(|&index| !targets[index])
+                    .expect("a surviving tab always remains");
+                tabs.activate(visible, next);
+                visible_changed[pane] = true;
+            }
+            for (index, &close) in targets.iter().enumerate().rev() {
+                if close {
+                    let panel = tabs.slots.remove(index).expect("closing tab is suspended");
+                    tabs.remember_closed(panel, index);
+                    tabs.active -= usize::from(index < tabs.active);
+                    removed[pane] += 1;
+                }
+            }
+        }
+        if visible_changed.into_iter().any(|changed| changed) {
+            self.reset_tab_presentation();
+        } else if removed != [0; 2] {
+            self.tab_revision = self.tab_revision.wrapping_add(1);
+            *self.command_capabilities.borrow_mut() = None;
+        }
+        Some((removed, visible_changed))
+    }
+
+    pub(crate) fn reopen_last_closed_tab_group(&mut self, counts: [usize; 2], revision: u64) -> bool {
+        let sides = [ActivePanel::Left, ActivePanel::Right];
+        if self.tab_revision() != revision
+            || !self.tabs_can_change()
+            || counts == [0; 2]
+            || sides.into_iter().zip(counts).any(|(side, count)| {
+                count > self.closed_tab_count(side)
+                    || count > MAX_TABS.saturating_sub(self.tab_count(side))
+            })
+        {
+            return false;
+        }
+        for (side, count) in sides.into_iter().zip(counts) {
+            if count > 0 {
+                let end = self.closed_tab_count(side);
+                self.reopen_closed_tabs_in_background(side, side, (end - count..end).collect());
+            }
+        }
+        true
+    }
+
+    pub fn undo_captured_tab_close(
+        &mut self,
+        entry: &crate::tab_search::Entry,
+        closed_revision: u64,
+    ) -> bool {
+        if self.tab_revision() != closed_revision {
+            return false;
+        }
+        let tabs = &self.tabs[if entry.side == ActivePanel::Left {
+            0
+        } else {
+            1
+        }];
+        let Some(closed) = tabs.closed.last() else {
+            return false;
+        };
+        if closed.position != entry.index || closed.panel.current_path != entry.path {
+            return false;
+        }
+        self.restore_closed_tab(entry.side, entry.side, tabs.closed.len() - 1, entry.current)
     }
 
     /// Close a group relative to the menu's tab, without cycling through its peers.
@@ -1200,6 +1831,16 @@ impl Workspace {
         ))
     }
 
+    pub(crate) fn open_tab_paths_for_copy(&self, side: ActivePanel) -> String {
+        let paths: Vec<_> = self
+            .tab_snapshot(side)
+            .entries
+            .into_iter()
+            .map(|tab| tab.path)
+            .collect();
+        crate::clipboard::format(&paths, crate::clipboard::PathStyle::FullPath, None)
+    }
+
     pub fn closed_tab_count(&self, side: ActivePanel) -> usize {
         self.tabs[if side == ActivePanel::Left { 0 } else { 1 }]
             .closed
@@ -1218,12 +1859,24 @@ impl Workspace {
 
     /// Forget presentation history only; never switch panes or disturb live previews.
     pub fn forget_closed_tab_at(&mut self, side: ActivePanel, index: usize) -> bool {
-        if !self.tabs_can_change() || index >= self.closed_tab_count(side) {
+        self.forget_closed_tabs_at(side, &[index])
+    }
+
+    pub(crate) fn forget_closed_tabs_at(&mut self, side: ActivePanel, indices: &[usize]) -> bool {
+        let count = self.closed_tab_count(side);
+        if !self.tabs_can_change()
+            || indices.is_empty()
+            || indices.iter().any(|&index| index >= count)
+        {
             return false;
         }
-        self.tabs[if side == ActivePanel::Left { 0 } else { 1 }]
-            .closed
-            .remove(index);
+        let closed = &mut self.tabs[usize::from(side == ActivePanel::Right)].closed;
+        let mut remove = [false; MAX_CLOSED_TABS];
+        for &index in indices {
+            remove[index] = true;
+        }
+        let mut slots = remove.into_iter();
+        closed.retain(|_| !slots.next().expect("closed history is bounded"));
         self.tab_revision = self.tab_revision.wrapping_add(1);
         true
     }
@@ -1247,21 +1900,96 @@ impl Workspace {
     }
 
     pub fn reopen_closed_tab_at(&mut self, side: ActivePanel, closed_index: usize) -> bool {
+        self.restore_closed_tab(side, side, closed_index, true)
+    }
+
+    pub(crate) fn reopen_closed_tab_in_background(
+        &mut self,
+        side: ActivePanel,
+        closed_index: usize,
+    ) -> bool {
+        self.restore_closed_tab(side, side, closed_index, false)
+    }
+
+    pub(crate) fn reopen_closed_tab_in_other_pane(
+        &mut self,
+        source: ActivePanel,
+        closed_index: usize,
+    ) -> bool {
+        self.restore_closed_tab(source, source.other(), closed_index, false)
+    }
+
+    pub(crate) fn reopen_closed_tabs_in_background(
+        &mut self,
+        source: ActivePanel,
+        destination: ActivePanel,
+        mut indices: Vec<usize>,
+    ) -> bool {
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        indices.dedup();
         if !self.tabs_can_change()
-            || self.tab_count(side) >= MAX_TABS
-            || closed_index >= self.closed_tab_count(side)
+            || indices.is_empty()
+            || indices.len() > MAX_TABS.saturating_sub(self.tab_count(destination))
+            || indices[0] >= self.closed_tab_count(source)
         {
             return false;
         }
-        let (tabs, visible) = self.tabs_and_panel(side);
-        let closed = tabs.closed.remove(closed_index);
-        let index = closed.position.min(tabs.slots.len());
+        let (tabs, _) = self.tabs_and_panel(source);
+        if source == destination {
+            // Restore newest closures first to preserve their old tab positions.
+            for index in indices {
+                let closed = tabs.closed.remove(index);
+                let position = closed.position.min(tabs.slots.len());
+                tabs.slots.insert(position, Some(closed.panel));
+                if position <= tabs.active {
+                    tabs.active += 1;
+                }
+            }
+        } else {
+            let restored: Vec<_> = indices
+                .into_iter()
+                .map(|index| Some(tabs.closed.remove(index).panel))
+                .collect();
+            let (tabs, _) = self.tabs_and_panel(destination);
+            let position = tabs.active + 1;
+            tabs.slots.splice(position..position, restored);
+        }
+        self.tab_revision = self.tab_revision.wrapping_add(1);
+        *self.command_capabilities.borrow_mut() = None;
+        true
+    }
+
+    fn restore_closed_tab(
+        &mut self,
+        source: ActivePanel,
+        destination: ActivePanel,
+        closed_index: usize,
+        activate: bool,
+    ) -> bool {
+        if !self.tabs_can_change()
+            || self.tab_count(destination) >= MAX_TABS
+            || closed_index >= self.closed_tab_count(source)
+        {
+            return false;
+        }
+        let closed = self.tabs_and_panel(source).0.closed.remove(closed_index);
+        let (tabs, visible) = self.tabs_and_panel(destination);
+        let index = if source == destination {
+            closed.position.min(tabs.slots.len())
+        } else {
+            tabs.active + 1
+        };
         tabs.slots.insert(index, Some(closed.panel));
         if index <= tabs.active {
             tabs.active += 1;
         }
-        tabs.activate(visible, index);
-        self.reset_tab_presentation();
+        if activate {
+            tabs.activate(visible, index);
+            self.reset_tab_presentation();
+        } else {
+            self.tab_revision = self.tab_revision.wrapping_add(1);
+            *self.command_capabilities.borrow_mut() = None;
+        }
         true
     }
 
@@ -1312,8 +2040,47 @@ impl Workspace {
         true
     }
 
+    pub(crate) fn sort_tabs(&mut self, side: ActivePanel, sort: TabSort) -> bool {
+        if !self.tabs_can_change() || self.tab_count(side) < 2 {
+            return false;
+        }
+        let snapshot = self.tab_snapshot(side);
+        let mut order: Vec<_> = (0..snapshot.entries.len()).collect();
+        match sort {
+            TabSort::Title => order.sort_by_cached_key(|&index| {
+                snapshot.entries[index].display_title().to_lowercase()
+            }),
+            TabSort::ProtectedFirst => {
+                order.sort_by_key(|&index| !snapshot.entries[index].close_protected);
+            }
+            TabSort::Path => {
+                order.sort_by(|&a, &b| snapshot.entries[a].path.cmp(&snapshot.entries[b].path))
+            }
+        }
+        if order.iter().copied().eq(0..order.len()) {
+            return false;
+        }
+        let active = order
+            .iter()
+            .position(|&index| index == snapshot.active)
+            .unwrap();
+        let (tabs, _) = self.tabs_and_panel(side);
+        tabs.slots = order
+            .into_iter()
+            .map(|index| tabs.slots[index].take())
+            .collect();
+        tabs.active = active;
+        self.tab_revision = self.tab_revision.wrapping_add(1);
+        *self.command_capabilities.borrow_mut() = None;
+        true
+    }
+
     pub fn duplicate_tab_count(&self, side: ActivePanel) -> usize {
-        duplicate_removals(&self.tab_snapshot(side)).len()
+        self.duplicate_tab_indices(side).len()
+    }
+
+    pub(crate) fn duplicate_tab_indices(&self, side: ActivePanel) -> Vec<usize> {
+        duplicate_removals(&self.tab_snapshot(side))
     }
 
     /// Preserve protected/named tabs and remember every discarded runtime panel.
@@ -1407,6 +2174,67 @@ mod miller_session_tests {
 #[cfg(test)]
 mod closed_history_persistence_tests {
     use super::*;
+    use std::path::Path;
+    #[test]
+    fn sorting_folder_tabs_preserves_active_slot_and_equal_titles() {
+        let saved: SavedTabs = serde_json::from_value(serde_json::json!({
+            "entries": [
+                {"path": "/", "title": "Zulu"},
+                {"path": "/tmp", "title": "alpha"},
+                {"path": "/var", "title": "Alpha"}
+            ]
+        }))
+        .unwrap();
+        let side = ActivePanel::Left;
+        let mut ws = Workspace::new("/".into(), "/".into());
+        ws.restore_tabs(&saved, &SavedTabs::default());
+        ws.active = ActivePanel::Right;
+
+        assert!(ws.sort_tabs(side, TabSort::Title));
+        let snapshot = ws.tab_snapshot(side);
+        let paths: Vec<_> = snapshot
+            .entries
+            .iter()
+            .map(|tab| tab.path.as_path())
+            .collect();
+        assert_eq!(
+            paths,
+            [Path::new("/tmp"), Path::new("/var"), Path::new("/")]
+        );
+        assert_eq!(snapshot.active, 2);
+        assert_eq!(ws.left.current_path, Path::new("/"));
+        assert_eq!(ws.active, ActivePanel::Right);
+        let revision = ws.tab_revision();
+        assert!(!ws.sort_tabs(side, TabSort::Title));
+        assert_eq!(ws.tab_revision(), revision);
+    }
+
+    #[test]
+    fn reopen_closed_tab_in_background_preserves_the_active_slot() {
+        let saved: SavedTabs = serde_json::from_value(serde_json::json!({
+            "entries": [{"path": "/"}],
+            "closed": [{"tab": {"path": "/tmp", "title": "Restored"}, "position": 0}]
+        }))
+        .unwrap();
+        let side = ActivePanel::Left;
+        let mut ws = Workspace::new("/".into(), "/".into());
+        ws.restore_tabs(&saved, &SavedTabs::default());
+        ws.active = ActivePanel::Right;
+        let revision = ws.tab_revision();
+
+        assert!(ws.reopen_closed_tab_in_background(side, 0));
+
+        let snapshot = ws.tab_snapshot(side);
+        assert_eq!(snapshot.entries.len(), 2);
+        assert_eq!(snapshot.entries[0].path, PathBuf::from("/tmp"));
+        assert_eq!(snapshot.entries[0].title.as_deref(), Some("Restored"));
+        assert!(snapshot.closed.is_empty());
+        assert_eq!(snapshot.active, 1);
+        assert_eq!(ws.left.current_path, PathBuf::from("/"));
+        assert_eq!(ws.active, ActivePanel::Right);
+        assert_ne!(ws.tab_revision(), revision);
+    }
+
     #[test]
     fn closed_history_is_optional_tolerant_recent_bounded_and_lazy() {
         let mut rows: Vec<_> = (0..20)
@@ -1444,7 +2272,7 @@ mod closed_history_management_tests {
         let file = root.file("a.txt", "data");
         let mut ws = Workspace::new(root.path().into(), root.path().into());
         for side in [ActivePanel::Left, ActivePanel::Right] {
-            for title in ["First", "Second"] {
+            for title in ["First", "Second", "Third", "Fourth"] {
                 assert!(ws.new_tab(side, None));
                 let index = ws.active_tab_index(side);
                 assert!(ws.set_tab_title(side, index, title));
@@ -1459,6 +2287,7 @@ mod closed_history_management_tests {
                 path: file.clone(),
                 size: 4,
                 modified: None,
+                search_read_options: None,
             },
             content: std::sync::Arc::from("preview"),
         });
@@ -1467,6 +2296,7 @@ mod closed_history_management_tests {
         let other = ws.tab_snapshot(ActivePanel::Right);
         let tab_revision = ws.tab_revision();
         assert!(!ws.forget_closed_tab_at(ActivePanel::Left, 99));
+        assert!(!ws.forget_closed_tabs_at(ActivePanel::Left, &[0, 99]));
         assert_eq!(ws.tab_revision(), tab_revision);
         assert!(ws.forget_closed_tab_at(ActivePanel::Left, 0));
         assert_eq!(
@@ -1477,6 +2307,11 @@ mod closed_history_management_tests {
             Some("Second")
         );
         assert_eq!(ws.tab_revision(), tab_revision + 1);
+        assert!(ws.forget_closed_tabs_at(ActivePanel::Left, &[2, 0, 2]));
+        let history = ws.tab_snapshot(ActivePanel::Left).closed;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].tab.title.as_deref(), Some("Third"));
+        assert_eq!(ws.tab_revision(), tab_revision + 2);
         assert_eq!(ws.tab_snapshot(ActivePanel::Right), other);
         assert_eq!(ws.right.preview, preview);
         assert_eq!(ws.left.entries_gen(), revision);

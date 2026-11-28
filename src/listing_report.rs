@@ -156,8 +156,16 @@ pub fn json(panel: &PanelState) -> Result<String, String> {
             "visible_selected_rows"
         },
         view: panel.view_config(),
-        query: panel.search_query(),
-        facets: panel.facets(),
+        query: if panel.filters_paused() {
+            ""
+        } else {
+            panel.search_query()
+        },
+        facets: if panel.filters_paused() {
+            Default::default()
+        } else {
+            panel.facets()
+        },
         listing_rows: panel.entries().len(),
         visible_rows: panel.filtered_entries().len(),
         selected_rows: selected,

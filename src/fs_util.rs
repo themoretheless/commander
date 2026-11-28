@@ -4,6 +4,79 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Write a complete staged file beside its destination and publish it without replacing entries.
+pub(crate) fn write_new_file(
+    path: &Path,
+    number_on_collision: bool,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    use std::fs;
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|_| path.is_absolute() && path.file_name().is_some())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "choose an absolute file path")
+        })?;
+
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    let stage = loop {
+        let id = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".commander-new-{}-{id}", std::process::id()));
+        match builder.create(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let staged_file = stage.join("file");
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_file)?;
+        write(&mut file)?;
+        file.sync_all()?;
+        drop(file);
+        let mut destination = path.to_path_buf();
+        for index in 1..=1024 {
+            match crate::fs_at::publish_new_file(&staged_file, &destination) {
+                Ok(()) => return Ok(destination),
+                Err(error)
+                    if number_on_collision
+                        && index < 1024
+                        && error.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+                    name.push(format!(" {index}"));
+                    if let Some(extension) = path.extension() {
+                        name.push(".");
+                        name.push(extension);
+                    }
+                    destination.set_file_name(name);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the last publish attempt returns")
+    })();
+    let _ = fs::remove_file(&staged_file);
+    if let Err(error) = fs::remove_dir(&stage) {
+        log::warn!("Could not remove file creation staging directory: {error}");
+    }
+    result
+}
+
 /// Observe lexical emptiness without opening file payloads or following links.
 /// A directory must enumerate successfully; hidden entries still make it nonempty.
 pub fn observed_empty(path: &Path, metadata: &std::fs::Metadata) -> Option<bool> {
@@ -491,14 +564,18 @@ fn copy_leaf_name(stem: &OsStr, ext: Option<&OsStr>, index: usize) -> OsString {
     } else {
         format!(" copy {}", index + 1)
     };
+    suffixed_leaf_name(stem, ext, &suffix)
+}
+
+pub(crate) fn suffixed_leaf_name(stem: &OsStr, ext: Option<&OsStr>, suffix: &str) -> OsString {
     let extension_budget =
-        MAX_COPY_LEAF_UNITS.saturating_sub(component_units(OsStr::new(&suffix)) + 1);
+        MAX_COPY_LEAF_UNITS.saturating_sub(component_units(OsStr::new(suffix)) + 1);
     let extension = ext.map(|ext| truncate_component(ext, extension_budget));
     let extension_units = extension
         .as_deref()
         .map_or(0, |ext| 1 + component_units(ext));
     let stem_budget =
-        MAX_COPY_LEAF_UNITS.saturating_sub(component_units(OsStr::new(&suffix)) + extension_units);
+        MAX_COPY_LEAF_UNITS.saturating_sub(component_units(OsStr::new(suffix)) + extension_units);
 
     let mut name = truncate_component(stem, stem_budget);
     name.push(suffix);
