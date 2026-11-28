@@ -51,6 +51,10 @@ impl Identity {
             changed: entry.changed,
         })
     }
+    pub(crate) fn still_matches(&self) -> bool {
+        std::fs::symlink_metadata(&self.preview.path).is_ok_and(|metadata| self.matches(&metadata))
+    }
+
     fn matches(&self, meta: &std::fs::Metadata) -> bool {
         #[cfg(unix)]
         let object = {
@@ -371,6 +375,77 @@ fn parse(bytes: &[u8], limited: bool) -> Result<Report, String> {
     Ok(Report { rows, note })
 }
 fn load(identity: &Identity, cancelled: impl Fn() -> bool) -> Result<Report, String> {
+    load_with(identity, cancelled, |bytes| parse(bytes, identity.preview.size > MAX_INPUT as u64))
+}
+
+pub(crate) struct PhotoMetadata {
+    pub(crate) date: Option<SystemTime>,
+    pub(crate) camera_model: Option<String>,
+}
+
+pub(crate) fn photo_metadata(
+    identity: &Identity,
+    cancelled: impl Fn() -> bool,
+) -> Result<PhotoMetadata, String> {
+    load_with(identity, cancelled, |bytes| {
+        let metadata = exif::Reader::new()
+            .read_from_container(&mut std::io::Cursor::new(bytes))
+            .map_err(|error| error.to_string())?;
+        let text = |tag| match &metadata.get_field(tag, exif::In::PRIMARY)?.value {
+            exif::Value::Ascii(values) => std::str::from_utf8(values.first()?).ok(),
+            _ => None,
+        };
+        Ok(PhotoMetadata {
+            date: photo_date_from_tags(text),
+            camera_model: text(exif::Tag::Model).map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(|model| model.chars().take(64).collect()),
+        })
+    })
+}
+
+#[cfg(test)]
+fn photo_date(identity: &Identity, cancelled: impl Fn() -> bool) -> Result<SystemTime, String> {
+    photo_metadata(identity, cancelled)?.date.ok_or_else(|| "Photo date is missing or invalid".into())
+}
+
+fn photo_date_from_tags<'a>(text: impl Fn(exif::Tag) -> Option<&'a str>) -> Option<SystemTime> {
+    use exif::Tag;
+    [
+        (Tag::DateTimeOriginal, Tag::OffsetTimeOriginal, Tag::SubSecTimeOriginal),
+        (Tag::DateTimeDigitized, Tag::OffsetTimeDigitized, Tag::SubSecTimeDigitized),
+    ]
+    .into_iter()
+    .find_map(|(date, offset, subsecond)| {
+        parse_photo_date(text(date)?, text(offset), text(subsecond))
+    })
+}
+
+fn parse_photo_date(
+    date: &str,
+    offset: Option<&str>,
+    subsecond: Option<&str>,
+) -> Option<SystemTime> {
+    let date = date.trim();
+    let utc = if let Some(offset) = offset {
+        chrono::DateTime::parse_from_str(&format!("{date} {}", offset.trim()), "%Y:%m:%d %H:%M:%S %:z")
+            .ok()?.to_utc()
+    } else {
+        chrono::NaiveDateTime::parse_from_str(date, "%Y:%m:%d %H:%M:%S").ok()?.and_utc()
+    };
+    let nanos = subsecond.and_then(|digits| {
+        let mut exif_date = exif::DateTime::from_ascii(date.as_bytes()).ok()?;
+        exif_date.parse_subsec(digits.trim().as_bytes()).ok()?;
+        exif_date.nanosecond
+    }).unwrap_or(0);
+    SystemTime::from(utc).checked_add(Duration::from_nanos(u64::from(nanos)))
+}
+
+fn load_with<T>(
+    identity: &Identity,
+    cancelled: impl Fn() -> bool,
+    parse: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
     if IN_FLIGHT
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < 2).then_some(n + 1)
@@ -426,7 +501,7 @@ fn load(identity: &Identity, cancelled: impl Fn() -> bool) -> Result<Report, Str
         bytes.extend_from_slice(&chunk[..n]);
     }
     check()?;
-    let report = parse(&bytes, identity.preview.size > MAX_INPUT as u64)?;
+    let report = parse(&bytes)?;
     check()?;
     if !identity.matches(&file.metadata().map_err(|e| e.to_string())?)
         || !identity.matches(&std::fs::symlink_metadata(path).map_err(|e| e.to_string())?)
@@ -803,6 +878,43 @@ mod tests {
         Identity::from_entry(&FileEntry::observe_lexical(path.to_path_buf()).unwrap()).unwrap()
     }
     #[test]
+    fn digitized_photo_date_uses_its_own_offset_and_fraction_as_fallback() {
+        use exif::Tag;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let read = |original| {
+            super::photo_date_from_tags(|tag| match tag {
+                Tag::DateTimeOriginal => original,
+                Tag::OffsetTimeOriginal => Some("+01:00"),
+                Tag::DateTimeDigitized => Some("1970:01:02 02:30:00"),
+                Tag::OffsetTimeDigitized => Some("+02:30"),
+                Tag::SubSecTimeDigitized => Some("025"),
+                _ => None,
+            })
+        };
+        let digitized = Some(UNIX_EPOCH + Duration::from_millis(86_400_025));
+        assert_eq!(read(None), digitized);
+        assert_eq!(read(Some("invalid")), digitized);
+        assert_eq!(
+            read(Some("1970:01:02 01:00:01")),
+            Some(UNIX_EPOCH + Duration::from_secs(86_401)),
+        );
+    }
+
+    #[test]
+    fn photo_date_normalizes_offsets_and_keeps_unzoned_clock_values() {
+        assert_eq!(
+            super::parse_photo_date("1970:01:02 02:30:00", Some("+02:30"), Some("025")),
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(86_400_025)),
+        );
+        assert_eq!(
+            super::parse_photo_date("1970:01:02 00:00:00", None, Some("invalid")),
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86400)),
+        );
+        assert!(super::parse_photo_date("2024:02:30 00:00:00", None, None).is_none());
+    }
+
+    #[test]
     fn exif_snapshot_reports_camera_exposure_orientation_dimensions_and_gps() {
         let report = parse(&fixture(), false).unwrap();
         let value = |label| {
@@ -999,9 +1111,18 @@ mod tests {
         std::fs::write(&path, fixture()).unwrap();
         let id = identity(&path);
         assert!(!load(&id, || false).unwrap().rows.is_empty());
+        assert_eq!(photo_metadata(&id, || false).unwrap().camera_model.as_deref(), Some("Fixture Camera"));
+        assert_eq!(
+            photo_date(&id, || false).unwrap(),
+            parse_photo_date("2026:11:02 07:04:56", None, None).unwrap()
+                + Duration::from_millis(250),
+        );
         assert!(load(&id, || true).is_err());
+        assert!(photo_date(&id, || true).is_err());
         std::fs::write(&path, b"changed").unwrap();
         assert!(load(&id, || false).is_err());
+        assert!(!id.still_matches());
+        assert!(photo_date(&id, || false).is_err());
         let mut bytes = fixture();
         bytes.resize(MAX_INPUT + 1000, 7);
         std::fs::write(&path, bytes).unwrap();

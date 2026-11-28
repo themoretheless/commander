@@ -174,6 +174,34 @@ fn numeric_jump_due(buffer: &str, age: f64, jumped: bool) -> bool {
     !jumped && !buffer.is_empty() && !type_ahead_jumps(buffer) && age >= COUNT_WINDOW
 }
 
+fn numbered_tab_press(event: &egui::Event) -> Option<usize> {
+    let egui::Event::Key {
+        key,
+        physical_key,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::ALT,
+    } = event
+    else {
+        return None;
+    };
+    let digit = |key| {
+        [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+            egui::Key::Num6,
+            egui::Key::Num7,
+            egui::Key::Num8,
+        ]
+        .iter()
+        .position(|&digit| digit == key)
+    };
+    digit(*key).or_else(|| physical_key.and_then(digit))
+}
+
 /// Whether a key press with these modifiers may route to a binding. Bindings
 /// only distinguish Cmd and Shift, so Alt (and Ctrl where it is not the
 /// command key, i.e. macOS) would otherwise trigger the unmodified command.
@@ -253,6 +281,14 @@ fn prioritized_modal(
     top_open_modal(open).or(first_pending)
 }
 
+fn folder_tab_shortcut_command(command: Command, foreground: bool) -> Command {
+    if foreground && command == Command::OpenFolderBackgroundTab {
+        Command::OpenFolderTab
+    } else {
+        command
+    }
+}
+
 impl App {
     pub(crate) fn handle_keys(&mut self, ctx: &egui::Context) {
         // The viewer is rendered after begin_frame. Leave its keys intact before
@@ -296,6 +332,29 @@ impl App {
             self.custom_shortcuts.cancel();
             return;
         }
+        if self.handle_disk_scan_history_keys(ctx) {
+            self.ui.type_ahead = None;
+            self.ui.chord = None;
+            self.custom_shortcuts.cancel();
+            return;
+        }
+        if self.ui.tools.treemap.as_ref().is_some_and(|state| {
+            super::treemap_dialog::tree_owns_navigation(ctx, state)
+        }) {
+            self.ui.type_ahead = None;
+            self.ui.chord = None;
+            self.custom_shortcuts.cancel();
+            return;
+        }
+        if !self.ui.tools.any_open()
+            && self.fallback_menu.is_none()
+            && super::miller_browser::divider_owns_key(ctx, &self.ws.left, &self.ws.right)
+        {
+            self.ui.type_ahead = None;
+            self.ui.chord = None;
+            self.custom_shortcuts.cancel();
+            return;
+        }
         let active_preview = self.ws.active_panel_ref().preview.is_some();
         if self.hex_viewer.is_none()
             && !self.ui.tools.any_open()
@@ -319,6 +378,29 @@ impl App {
             }
         } else {
             self.custom_shortcuts.cancel();
+        }
+        if self.hex_viewer.is_none()
+            && !self.ui.tools.any_open()
+            && self.fallback_menu.is_none()
+            && let Some(index) = ctx.input_mut(|input| {
+                let (event, index) = input
+                    .events
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(event, key)| numbered_tab_press(key).map(|index| (event, index)))?;
+                input.events.remove(event);
+                Some(index)
+            })
+        {
+            self.ui.type_ahead = None;
+            self.ui.chord = None;
+            if self.ws.select_tab(self.ws.active, index) {
+                self.ui.cancel_context_menu();
+                self.compare_cache = None;
+                ctx.request_repaint();
+            }
+            return;
         }
         if let Some(command) =
             ctx.input_mut(|input| consume_miller_navigation(input, self.ws.active_panel_ref()))
@@ -382,6 +464,7 @@ impl App {
             })
             .collect();
         for cmd in map_keys(&presses) {
+            let cmd = folder_tab_shortcut_command(cmd, self.open_folder_shortcut_in_foreground);
             self.execute_key_command(ctx, cmd);
             if self.ws.has_any_pending_ui_modal() {
                 break;
@@ -540,6 +623,27 @@ impl App {
         }
         if egui::Popup::is_any_open(ctx) {
             return !query_focused;
+        }
+        if diff.binary.is_some() {
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
+                super::diff_dialog::reload_comparison(diff);
+                return true;
+            }
+            if ctx.input_mut(crate::diff_navigation::consume_swap_shortcut) {
+                super::diff_dialog::swap_sides(diff);
+                return true;
+            }
+            if let Some(step) = ctx.input_mut(crate::diff_navigation::consume_shortcut) {
+                if let Some(Ok(binary)) = &mut diff.binary {
+                    binary.go(step);
+                }
+                return true;
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+                diff.keyboard_focused = false;
+                return true;
+            }
+            return false;
         }
         if let Some(shortcut) = ctx.input_mut(crate::diff_find::consume_shortcut) {
             diff.find.refresh(&diff.lines);
@@ -721,12 +825,13 @@ impl App {
             {
                 let buffer = buffer.clone();
                 self.ui.type_ahead_jumped = true;
-                self.ui.type_ahead_miss = !self.ws.active_panel().type_ahead(&buffer);
+                self.jump_to_type_ahead_match(&buffer);
             }
             return;
         }
         self.ui.type_ahead_jumped = false;
         self.ui.type_ahead_miss = false;
+        self.ui.type_ahead_match = None;
         let buffer = match &mut self.ui.type_ahead {
             Some((b, t)) => {
                 b.push_str(&typed);
@@ -739,11 +844,21 @@ impl App {
             }
         };
         if type_ahead_jumps(&buffer) {
-            self.ui.type_ahead_miss = !self.ws.active_panel().type_ahead(&buffer);
+            self.jump_to_type_ahead_match(&buffer);
         } else {
             // Wake up to jump once the count window passes without a motion.
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(COUNT_WINDOW));
         }
+    }
+
+    fn jump_to_type_ahead_match(&mut self, buffer: &str) {
+        let panel = self.ws.active_panel();
+        self.ui.type_ahead_miss = !panel.type_ahead(buffer);
+        self.ui.type_ahead_match = if self.ui.type_ahead_miss {
+            None
+        } else {
+            panel.cursor_entry().map(|entry| entry.name.clone())
+        };
     }
 
     /// Backspace inside a live search deletes its last character and jumps
@@ -759,8 +874,9 @@ impl App {
         self.ui.type_ahead = Some((rest.clone(), now));
         self.ui.type_ahead_jumped = false;
         self.ui.type_ahead_miss = false;
+        self.ui.type_ahead_match = None;
         if type_ahead_jumps(&rest) {
-            self.ui.type_ahead_miss = !self.ws.active_panel().type_ahead(&rest);
+            self.jump_to_type_ahead_match(&rest);
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(COUNT_WINDOW));
         }
@@ -789,6 +905,7 @@ impl App {
             (egui::Key::F8, KeyCode::F8),
             (egui::Key::Delete, KeyCode::Delete),
             (egui::Key::A, KeyCode::A),
+            (egui::Key::B, KeyCode::B),
             (egui::Key::C, KeyCode::C),
             (egui::Key::D, KeyCode::D),
             (egui::Key::E, KeyCode::E),
@@ -800,11 +917,13 @@ impl App {
             (egui::Key::L, KeyCode::L),
             (egui::Key::M, KeyCode::M),
             (egui::Key::N, KeyCode::N),
+            (egui::Key::O, KeyCode::O),
             (egui::Key::P, KeyCode::P),
             (egui::Key::R, KeyCode::R),
             (egui::Key::S, KeyCode::S),
             (egui::Key::U, KeyCode::U),
             (egui::Key::V, KeyCode::V),
+            (egui::Key::Y, KeyCode::Y),
             (egui::Key::Z, KeyCode::Z),
             (egui::Key::T, KeyCode::T),
             (egui::Key::W, KeyCode::W),
@@ -823,6 +942,58 @@ impl App {
             (egui::Key::Num8, KeyCode::Digit(8)),
             (egui::Key::Num9, KeyCode::Digit(9)),
         ];
+        let tab_digit = |key| {
+            BINDINGS.iter().find_map(|(bound, code)| match code {
+                KeyCode::Digit(n @ 1..=8) if *bound == key => Some(*n),
+                _ => None,
+            })
+        };
+        let mut modified_navigation = None;
+        i.events.retain(|event| {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            {
+                if modifiers.alt
+                    && !modifiers.ctrl
+                    && !modifiers.command
+                    && !modifiers.mac_cmd
+                    && !modifiers.shift
+                    && let Some(n) = tab_digit(*key).or_else(|| physical_key.and_then(tab_digit))
+                {
+                    modified_navigation = Some(KeyPress {
+                        code: KeyCode::AltDigit(n),
+                        command: false,
+                        shift: false,
+                    });
+                    return false;
+                }
+                if !modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+                    return true;
+                }
+                let code = match key {
+                    egui::Key::Tab => KeyCode::ControlTab,
+                    egui::Key::Backspace if !modifiers.shift => KeyCode::ControlBackspace,
+                    egui::Key::Backslash if !modifiers.shift => KeyCode::ControlBackslash,
+                    egui::Key::O if !modifiers.shift => KeyCode::ControlO,
+                    _ => return true,
+                };
+                modified_navigation = Some(KeyPress {
+                    code,
+                    command: modifiers.command,
+                    shift: modifiers.shift,
+                });
+                return false;
+            }
+            true
+        });
+        if let Some(press) = modified_navigation {
+            return vec![press];
+        }
         if !binding_modifiers(i.modifiers) {
             return Vec::new();
         }
@@ -846,6 +1017,12 @@ impl App {
             {
                 i.consume_key(i.modifiers, key);
             }
+        }
+        if presses.iter().any(|press| {
+            press.code == KeyCode::Up
+                && crate::command::map_key(*press) == Some(Command::OpenFolderBackgroundTab)
+        }) {
+            i.consume_key(i.modifiers, egui::Key::ArrowUp);
         }
         presses
     }
@@ -1006,6 +1183,88 @@ mod tests {
     }
 
     #[test]
+    fn control_tab_cycles_folder_tabs_on_mac_and_other_platforms() {
+        for command in [false, true] {
+            for (shift, expected) in [(false, Command::NextTab), (true, Command::PreviousTab)] {
+                let modifiers = egui::Modifiers {
+                    ctrl: true,
+                    command,
+                    shift,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    map_keys(&presses_for(egui::Key::Tab, modifiers)),
+                    [expected]
+                );
+            }
+        }
+        assert_eq!(
+            map_keys(&presses_for(egui::Key::Tab, egui::Modifiers::NONE)),
+            [Command::SwitchPanel],
+        );
+    }
+
+    #[test]
+    fn control_backspace_goes_to_root_and_plain_backspace_goes_up() {
+        for command in [false, true] {
+            let modifiers = egui::Modifiers {
+                ctrl: true,
+                command,
+                ..Default::default()
+            };
+            assert_eq!(
+                map_keys(&presses_for(egui::Key::Backspace, modifiers)),
+                [Command::GoRoot]
+            );
+        }
+        assert_eq!(
+            map_keys(&presses_for(egui::Key::Backspace, egui::Modifiers::NONE)),
+            [Command::GoUp],
+        );
+    }
+
+    #[test]
+    fn control_backslash_matches_the_other_pane_folder() {
+        for command in [false, true] {
+            let modifiers = egui::Modifiers {
+                ctrl: true,
+                command,
+                ..Default::default()
+            };
+            assert_eq!(
+                map_keys(&presses_for(egui::Key::Backslash, modifiers)),
+                [Command::MatchOtherPane]
+            );
+        }
+        assert!(presses_for(egui::Key::Backslash, egui::Modifiers::NONE).is_empty());
+    }
+
+    #[test]
+    fn control_o_opens_highlighted_folder_in_the_other_pane() {
+        for command in [false, true] {
+            let modifiers = egui::Modifiers {
+                ctrl: true,
+                command,
+                ..Default::default()
+            };
+            assert_eq!(
+                map_keys(&presses_for(egui::Key::O, modifiers)),
+                [Command::OpenFolderOtherPane]
+            );
+        }
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            map_keys(&presses_for(egui::Key::O, modifiers)),
+            [Command::MoveActiveTabToOther]
+        );
+    }
+
+    #[test]
     fn home_shortcut_keeps_plain_command_h_for_hidden_files() {
         for (shift, expected) in [(false, Command::ToggleHidden), (true, Command::GoHome)] {
             let presses = presses_for(
@@ -1026,11 +1285,32 @@ mod tests {
     fn alt_and_mac_ctrl_never_route_to_unmodified_bindings() {
         assert!(presses_for(egui::Key::Backspace, egui::Modifiers::ALT).is_empty());
         assert!(presses_for(egui::Key::Delete, egui::Modifiers::ALT).is_empty());
+        assert_eq!(
+            map_keys(&presses_for(egui::Key::Num1, egui::Modifiers::ALT)),
+            [Command::GoToTab(0)]
+        );
+        assert_eq!(
+            map_keys(&presses_for(egui::Key::Num8, egui::Modifiers::ALT)),
+            [Command::GoToTab(7)]
+        );
+        assert!(presses_for(egui::Key::Num9, egui::Modifiers::ALT).is_empty());
+        assert!(presses_for(
+            egui::Key::Num1,
+            egui::Modifiers::ALT | egui::Modifiers::COMMAND
+        )
+        .is_empty());
+        assert_eq!(
+            map_keys(&presses_for(egui::Key::Num1, egui::Modifiers::COMMAND)),
+            [Command::JumpSlot(1)]
+        );
         let mac_ctrl = egui::Modifiers {
             ctrl: true,
             ..Default::default()
         };
-        assert!(presses_for(egui::Key::Backspace, mac_ctrl).is_empty());
+        assert_eq!(
+            map_keys(&presses_for(egui::Key::Backspace, mac_ctrl)),
+            [Command::GoRoot],
+        );
         assert_eq!(
             presses_for(egui::Key::Backspace, egui::Modifiers::NONE).len(),
             1
@@ -1038,6 +1318,22 @@ mod tests {
         let command = presses_for(egui::Key::A, egui::Modifiers::COMMAND);
         assert_eq!(command.len(), 1);
         assert!(command[0].command);
+    }
+
+    #[test]
+    fn highlighted_folder_shortcut_uses_the_configured_tab_destination() {
+        let presses = presses_for(egui::Key::ArrowUp, egui::Modifiers::COMMAND);
+        let commands = map_keys(&presses);
+        assert_eq!(commands, [Command::OpenFolderBackgroundTab]);
+        assert_eq!(
+            folder_tab_shortcut_command(commands[0], false),
+            Command::OpenFolderBackgroundTab,
+        );
+        assert_eq!(
+            folder_tab_shortcut_command(commands[0], true),
+            Command::OpenFolderTab,
+        );
+        assert_eq!(folder_tab_shortcut_command(Command::NewTab, true), Command::NewTab);
     }
 
     #[test]

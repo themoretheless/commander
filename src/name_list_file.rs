@@ -1,7 +1,26 @@
-//! Bounded, cancellable file import for the rename name-list editor.
+//! Bounded, cancellable file reads for name-list editors.
 use std::{io::Read, path::Path};
 
 pub fn read(path: &Path, cancelled: &impl Fn() -> bool) -> Result<String, String> {
+    let text = read_text(path, crate::rename::MAX_NAME_LIST_BYTES, cancelled)?;
+    crate::rename::parse_name_list(&text)?;
+    Ok(text)
+}
+
+pub fn read_text(
+    path: &Path,
+    limit: usize,
+    cancelled: &impl Fn() -> bool,
+) -> Result<String, String> {
+    String::from_utf8(read_bytes(path, limit, cancelled)?)
+        .map_err(|_| "Name-list file must be UTF-8".to_owned())
+}
+
+pub fn read_bytes(
+    path: &Path,
+    limit: usize,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Vec<u8>, String> {
     let check = || {
         if cancelled() {
             Err("Name-list loading cancelled".to_owned())
@@ -14,9 +33,11 @@ pub fn read(path: &Path, cancelled: &impl Fn() -> bool) -> Result<String, String
     if !before.is_file() {
         return Err("Choose a regular name-list file, not a symlink or directory".into());
     }
-    let limit = crate::rename::MAX_NAME_LIST_BYTES;
     if before.len() > limit as u64 {
-        return Err("Name lists are limited to 256 KiB".into());
+        return Err(format!(
+            "Name-list files are limited to {} KiB",
+            limit / 1024
+        ));
     }
     let identity = |meta: &std::fs::Metadata| {
         crate::path_identity::PathIdentity::from_metadata(path.into(), meta)
@@ -46,7 +67,10 @@ pub fn read(path: &Path, cancelled: &impl Fn() -> bool) -> Result<String, String
             break;
         }
         if bytes.len() + n > limit {
-            return Err("Name lists are limited to 256 KiB".into());
+            return Err(format!(
+                "Name-list files are limited to {} KiB",
+                limit / 1024
+            ));
         }
         bytes.extend_from_slice(&chunk[..n]);
     }
@@ -59,9 +83,7 @@ pub fn read(path: &Path, cancelled: &impl Fn() -> bool) -> Result<String, String
     {
         return Err("Name-list file changed while reading".into());
     }
-    let text = String::from_utf8(bytes).map_err(|_| "Name-list file must be UTF-8".to_owned())?;
-    crate::rename::parse_name_list(&text)?;
-    Ok(text)
+    Ok(bytes)
 }
 
 #[cfg(test)]

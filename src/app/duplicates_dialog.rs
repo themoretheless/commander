@@ -86,13 +86,18 @@ fn scan_progress_text(hashed: usize, to_hash: usize) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeepAction {
     Apply(KeepPolicy),
+    ApplyShown,
     KeepAll,
+    KeepShown,
     Undo,
     Redo,
     PreferRoot(usize),
     CopyCsv,
+    CopyShownCsv,
+    CopyShownJson,
     CopyJson,
     CopyPaths(crate::dedup::PathList),
+    CopyShownPaths(crate::dedup::PathList),
     Sort(crate::dedup::GroupSort),
 }
 
@@ -119,6 +124,308 @@ fn prefer_root_keepers(
         }
     }
     changed
+}
+
+#[derive(Clone, Copy)]
+enum FolderPlanAction {
+    KeepGroups,
+    PreferCopy,
+}
+
+fn apply_folder_plan(
+    groups: &[crate::dedup::DupGroup],
+    keep: &mut [Option<usize>],
+    folder: &std::path::Path,
+    recursive: bool,
+    action: FolderPlanAction,
+) {
+    let matches = |file: &crate::dedup::FileKey| file_in_folder(file, folder, recursive);
+    for (group, choice) in groups.iter().zip(keep) {
+        if let Some(first) = group.files.iter().position(matches) {
+            match action {
+                FolderPlanAction::KeepGroups => *choice = None,
+                FolderPlanAction::PreferCopy => {
+                    if !choice.and_then(|index| group.files.get(index)).is_some_and(matches) {
+                        *choice = Some(first);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn file_in_folder(
+    file: &crate::dedup::FileKey,
+    folder: &std::path::Path,
+    recursive: bool,
+) -> bool {
+    file.path.parent().is_some_and(|parent| {
+        parent == folder || (recursive && parent.starts_with(folder))
+    })
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ResultPlanFilter {
+    #[default]
+    Any,
+    ProposedTrash,
+    KeepAll,
+}
+
+impl ResultPlanFilter {
+    pub(crate) fn report_key(self) -> Option<&'static str> {
+        match self {
+            Self::Any => None,
+            Self::ProposedTrash => Some("proposed_trash"),
+            Self::KeepAll => Some("keep_all"),
+        }
+    }
+
+    fn matches(self, group: &crate::dedup::DupGroup, keeper: Option<usize>) -> bool {
+        if self == Self::Any {
+            return true;
+        }
+        let planned = trashed_members(std::slice::from_ref(group), &[keeper]).next().is_some();
+        planned == (self == Self::ProposedTrash)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ResultLimits {
+    pub min_size: String,
+    pub max_size: String,
+    pub min_copies: String,
+    pub max_copies: String,
+    pub modified_since: String,
+    pub modified_before: String,
+    pub folder: Option<(std::path::PathBuf, bool)>,
+    pub plan: ResultPlanFilter,
+}
+
+impl ResultLimits {
+    fn active(&self) -> bool {
+        self.plan != ResultPlanFilter::Any || self.folder.is_some() || [
+            &self.min_size,
+            &self.max_size,
+            &self.min_copies,
+            &self.max_copies,
+            &self.modified_since,
+            &self.modified_before,
+        ]
+            .into_iter()
+            .any(|value| !value.trim().is_empty())
+    }
+
+    fn parse(&self) -> Result<ParsedResultLimits<'_>, &'static str> {
+        let size = crate::dedup_scan::SizeRange::parse(&self.min_size, &self.max_size)?;
+        let min_copies = crate::dedup_scan::MinCopies::parse(&self.min_copies)?.get();
+        let max_copies = if self.max_copies.trim().is_empty() {
+            None
+        } else {
+            Some(
+                crate::dedup_scan::MinCopies::parse(&self.max_copies)
+                    .map_err(|_| "Maximum copies must be a whole number from 2 to 4294967295")?
+                    .get(),
+            )
+        };
+        if max_copies.is_some_and(|max| min_copies > max) {
+            return Err("Minimum copies must not exceed maximum copies");
+        }
+        let parse_date = |text: &str, error| {
+            let text = text.trim();
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                crate::query::parse_absolute_time(text).map(Some).map_err(|_| error)
+            }
+        };
+        let modified_since = parse_date(
+            &self.modified_since,
+            "Modified since needs a UTC date or an RFC 3339 timestamp",
+        )?;
+        let modified_before = parse_date(
+            &self.modified_before,
+            "Modified before needs a UTC date or an RFC 3339 timestamp",
+        )?;
+        if modified_since.zip(modified_before).is_some_and(|(since, before)| since >= before) {
+            return Err("Modified since must precede modified before");
+        }
+        Ok(ParsedResultLimits {
+            size,
+            min_copies,
+            max_copies,
+            modified_since,
+            modified_before,
+            plan: self.plan,
+            folder: self.folder.as_ref().map(|(path, recursive)| (path.as_path(), *recursive)),
+        })
+    }
+}
+
+struct ParsedResultLimits<'a> {
+    size: crate::dedup_scan::SizeRange,
+    min_copies: usize,
+    max_copies: Option<usize>,
+    modified_since: Option<std::time::SystemTime>,
+    modified_before: Option<std::time::SystemTime>,
+    folder: Option<(&'a std::path::Path, bool)>,
+    plan: ResultPlanFilter,
+}
+
+#[cfg(test)]
+#[test]
+fn result_filter_matches_any_path_and_preserves_scan_group_ids() {
+    let group = |size, files: &[(&str, Option<&str>)]| crate::dedup::DupGroup {
+        size,
+        files: files.iter().map(|(path, modified)| crate::dedup::FileKey {
+            path: path.into(),
+            identity: crate::panel::ListingIdentity::Unavailable,
+            size,
+            hash: size,
+            modified: modified.map(|time| crate::query::parse_absolute_time(time).unwrap()),
+        }).collect(),
+    };
+    let view = vec![
+        group(1, &[("/Source/first", Some("2026-01-01")), ("/Other/copy", None)]),
+        group(2, &[("/Backup/second", None), ("/Other/copy", None)]),
+        group(3, &[
+            ("/Other/third", Some("2026-01-01")),
+            ("/Source/copy", Some("2026-02-01")),
+            ("/Source/unknown", None),
+        ]),
+    ];
+    let defaults = ResultLimits::default();
+    let limits = defaults.parse().unwrap();
+    assert_eq!(filter_group_order(&[2, 1, 0], &view, &[], "/source/", &limits), [2, 0]);
+    assert_eq!(filter_group_order(&[2, 1, 0], &view, &[], "", &limits), [2, 1, 0]);
+    assert!(filter_group_order(&[2, 1, 0], &view, &[], "/missing/", &limits).is_empty());
+    let bounds = ResultLimits {
+        min_size: "2".into(),
+        max_size: "3".into(),
+        min_copies: "3".into(),
+        max_copies: "3".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        filter_group_order(&[2, 1, 0], &view, &[], "/source/", &bounds.parse().unwrap()),
+        [2]
+    );
+    assert!(ResultLimits { max_copies: "1".into(), ..bounds }.parse().is_err());
+    let dates = ResultLimits {
+        modified_since: "2025-12-31T19:00:00-05:00".into(),
+        modified_before: "2026-02-01".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        filter_group_order(&[2, 1, 0], &view, &[], "/source/", &dates.parse().unwrap()),
+        [0]
+    );
+    assert!(ResultLimits { modified_since: "2026-02-01".into(), ..dates }.parse().is_err());
+    for recursive in [false, true] {
+        let folder = ResultLimits {
+            folder: Some(("/Other".into(), recursive)),
+            ..Default::default()
+        };
+        assert!(filter_group_order(&[2, 1, 0], &view, &[], "/source/", &folder.parse().unwrap()).is_empty());
+    }
+    let mut root = ResultLimits {
+        folder: Some(("/".into(), false)),
+        ..Default::default()
+    };
+    assert!(filter_group_order(&[2, 1, 0], &view, &[], "", &root.parse().unwrap()).is_empty());
+    root.folder.as_mut().unwrap().1 = true;
+    assert_eq!(filter_group_order(&[2, 1, 0], &view, &[], "", &root.parse().unwrap()), [2, 1, 0]);
+    let keep = [Some(0), Some(99), None];
+    let mut plan = ResultLimits {
+        plan: ResultPlanFilter::ProposedTrash,
+        ..Default::default()
+    };
+    assert_eq!(
+        filter_group_order(&[2, 1, 0], &view, &keep, "/source/", &plan.parse().unwrap()),
+        [0]
+    );
+    plan.plan = ResultPlanFilter::KeepAll;
+    assert_eq!(
+        filter_group_order(&[2, 1, 0], &view, &keep, "", &plan.parse().unwrap()),
+        [2, 1]
+    );
+}
+
+fn filter_group_order(
+    order: &[usize],
+    groups: &[crate::dedup::DupGroup],
+    keep: &[Option<usize>],
+    query: &str,
+    limits: &ParsedResultLimits<'_>,
+) -> Vec<usize> {
+    let query = query.to_lowercase();
+    order
+        .iter()
+        .copied()
+        .filter(|&index| {
+            let group = &groups[index];
+            limits.plan.matches(group, keep.get(index).copied().flatten())
+                && group.size >= limits.size.min
+                && limits.size.max.is_none_or(|max| group.size <= max)
+                && group.files.len() >= limits.min_copies
+                && limits.max_copies.is_none_or(|max| group.files.len() <= max)
+                && ((query.is_empty() && limits.modified_since.is_none() && limits.modified_before.is_none() && limits.folder.is_none())
+                    || group.files.iter().any(|file| {
+                        limits.folder.is_none_or(|(path, recursive)| file_in_folder(file, path, recursive))
+                            && limits.modified_since.is_none_or(|since| file.modified.is_some_and(|time| time >= since))
+                            && limits.modified_before.is_none_or(|before| file.modified.is_some_and(|time| time < before))
+                            && (query.is_empty() || file.path.to_string_lossy().to_lowercase().contains(&query))
+                    }))
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum TrashScope {
+    All,
+    Shown,
+}
+
+impl TrashScope {
+    fn items(self, state: &DupState, shown: &[usize]) -> Vec<crate::ports::TrashBatchItem> {
+        match self {
+            Self::All => duplicate_trash_items(&state.groups, &state.keep, 0..state.groups.len()),
+            Self::Shown => duplicate_trash_items(&state.groups, &state.keep, shown.iter().copied()),
+        }
+    }
+}
+
+fn duplicate_trash_items(
+    groups: &[crate::dedup::DupGroup],
+    keep: &[Option<usize>],
+    indices: impl IntoIterator<Item = usize>,
+) -> Vec<crate::ports::TrashBatchItem> {
+    indices
+        .into_iter()
+        .flat_map(|index| trashed_members(&groups[index..=index], &keep[index..=index]))
+        .map(|(_, file)| {
+            crate::workspace::trash_batch_item_from_listing(file.path.clone(), &file.identity)
+        })
+        .collect()
+}
+
+fn filtered_trash_totals(
+    groups: &[crate::dedup::DupGroup],
+    keep: &[Option<usize>],
+    shown: &[usize],
+) -> [(usize, u64); 2] {
+    let mut is_shown = vec![false; groups.len()];
+    for &group in shown {
+        is_shown[group] = true;
+    }
+    let mut totals = [(0usize, 0u64); 2];
+    for ((group, choice), visible) in groups.iter().zip(keep).zip(is_shown) {
+        let count = delete_count(std::slice::from_ref(group), std::slice::from_ref(choice));
+        let (files, bytes) = &mut totals[usize::from(!visible)];
+        *files += count;
+        *bytes = bytes.saturating_add(group.size.saturating_mul(count as u64));
+    }
+    totals
 }
 
 fn keep_policy_controls(
@@ -409,6 +716,9 @@ fn duplicate_scan_state(
         policy: previous.map_or(KeepPolicy::ShortestPath, |state| state.policy),
         sort: previous.map_or(crate::dedup::GroupSort::default(), |state| state.sort),
         group_order: Vec::new(),
+        result_filter: previous.map_or_else(String::new, |s| s.result_filter.clone()),
+        result_limits: previous.map_or_else(ResultLimits::default, |s| s.result_limits.clone()),
+        excluded_folders: previous.map_or_else(Vec::new, |s| s.excluded_folders.clone()),
         root,
         recursive: previous.is_some_and(|state| state.recursive),
         max_depth: previous.and_then(|s| s.max_depth),
@@ -430,7 +740,96 @@ fn publish_duplicate_scan(state: &mut DupState, groups: Vec<crate::dedup::DupGro
     state.scan = None;
 }
 
+#[derive(Clone, Copy)]
+enum DuplicateReportFormat {
+    Csv,
+    Json,
+}
+
+impl DuplicateReportFormat {
+    fn name(self, shown: bool) -> &'static str {
+        match (self, shown) {
+            (Self::Csv, false) => "duplicates.csv",
+            (Self::Csv, true) => "duplicates-shown.csv",
+            (Self::Json, false) => "duplicates.json",
+            (Self::Json, true) => "duplicates-shown.json",
+        }
+    }
+
+    fn render(self, state: &DupState, shown: Option<&[usize]>) -> Result<String, String> {
+        match (self, shown) {
+            (Self::Csv, Some(order)) => crate::dedup::plan_csv_for_groups(&state.groups, &state.keep, order),
+            (Self::Csv, None) if state.sort == crate::dedup::GroupSort::Scan => {
+                crate::dedup::plan_csv(&state.groups, &state.keep)
+            }
+            (Self::Csv, None) => crate::dedup::plan_csv_in_order(&state.groups, &state.keep, &state.group_order),
+            (Self::Json, Some(order)) => crate::duplicate_report::json_for_shown_groups(state, order),
+            (Self::Json, None) => crate::duplicate_report::json(state),
+        }
+    }
+}
+
 impl App {
+    pub(super) fn poll_duplicate_export(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = &self.duplicate_export_receiver else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("Duplicate report writer stopped before completion".into())
+            }
+        };
+        self.duplicate_export_receiver = None;
+        match result {
+            Ok(path) => {
+                self.last_duplicate_export = Some(path.clone());
+                self.ws.left.refresh();
+                self.ws.right.refresh();
+                self.toast(
+                    ctx,
+                    crate::toasts::ToastKind::Info,
+                    format!("Saved duplicate report to {}", path.display()),
+                    false,
+                );
+            }
+            Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
+        }
+    }
+
+    fn save_duplicate_export(
+        &mut self,
+        ctx: &egui::Context,
+        path: std::path::PathBuf,
+        report: Result<String, String>,
+    ) {
+        if let Some(error) = self.ws.mutation_block_reason("saving a duplicate report") {
+            self.toast(ctx, crate::toasts::ToastKind::Error, error, false);
+            return;
+        }
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => {
+                self.toast(ctx, crate::toasts::ToastKind::Error, error, false);
+                return;
+            }
+        };
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let wake = ctx.clone();
+        match std::thread::Builder::new()
+            .name("duplicate-report-export".into())
+            .spawn(move || {
+                let result = super::report_export::save_new(&path, report.as_bytes(), true)
+                    .map_err(|error| format!("Could not save {}: {error}", path.display()));
+                let _ = sender.send(result);
+                wake.request_repaint();
+            }) {
+            Ok(_) => self.duplicate_export_receiver = Some(receiver),
+            Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error.to_string(), false),
+        }
+    }
+
     /// Opens the tool and starts hashing the active folder's candidates in
     /// the background; the groups appear when the scan finishes.
     pub(crate) fn open_duplicates(&mut self, ctx: &egui::Context) {
@@ -451,19 +850,26 @@ impl App {
         );
         let include_other = previous.is_some_and(|s| s.include_other);
         let recursive = previous.is_some_and(|s| s.recursive);
-        let fresh_enumeration =
-            include_other || recursive || self.ws.active_panel_ref().current_path != root;
+        let excluded = previous.map_or_else(Vec::new, |s| s.excluded_folders.clone());
+        let fresh_enumeration = include_other
+            || recursive
+            || !excluded.is_empty()
+            || self.ws.active_panel_ref().current_path != root;
         let sizes = previous.map_or(crate::dedup_scan::SizeRange::default(), |state| state.sizes);
         let names = previous.map_or_else(Default::default, |s| s.names.clone());
         let min_copies = previous.map_or_else(Default::default, |s| s.min_copies);
         let repaint = ctx.clone();
-        let scan = if include_other || (!recursive && fresh_enumeration) {
+        let scan = if fresh_enumeration {
             let mut roots = vec![root.clone()];
             if include_other {
                 roots.push(other_root.clone());
             }
-            crate::dedup_scan::spawn_roots_selected(
-                roots,
+            crate::dedup_scan::spawn_roots_with_exclusions(
+                crate::dedup_scan::RootScan::fresh(
+                    roots,
+                    excluded,
+                    include_other && previous.is_some_and(|s| s.cross_only),
+                ),
                 sizes,
                 names,
                 if recursive {
@@ -471,16 +877,6 @@ impl App {
                 } else {
                     Some(0)
                 },
-                min_copies,
-                include_other && previous.is_some_and(|s| s.cross_only),
-                move || repaint.request_repaint(),
-            )
-        } else if recursive {
-            crate::dedup_scan::spawn_tree_filtered(
-                root.clone(),
-                sizes,
-                names,
-                previous.and_then(|s| s.max_depth),
                 min_copies,
                 move || repaint.request_repaint(),
             )
@@ -613,8 +1009,14 @@ impl App {
         };
 
         let mut keep_action = None;
+        let mut reveal_paths = None;
+        let mut open_copy = None;
+        let mut folder_plan = None;
+        let mut copy_plan = None;
+        let mut save_report = None;
+        let mut shown_groups = Vec::new();
         let mut rescan = false;
-        let mut commit = false;
+        let mut commit = None;
         let mut cancel = false;
 
         {
@@ -662,8 +1064,57 @@ impl App {
                 rescan |= size_controls(ui, s);
                 rescan |= name_controls(ui, s);
                 rescan |= copies_controls(ui,s);
+                if !s.excluded_folders.is_empty() {
+                    ui.collapsing(format!("Excluded folders ({})", s.excluded_folders.len()), |ui| {
+                        let mut restore = None;
+                        for (index, folder) in s.excluded_folders.iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Include again").clicked() {
+                                        restore = Some(index);
+                                    }
+                                    let path = folder.display().to_string();
+                                    ui.add(egui::Label::new(&path).truncate()).on_hover_text(&path);
+                                });
+                            });
+                        }
+                        if let Some(index) = restore {
+                            s.excluded_folders.remove(index);
+                            rescan = true;
+                        }
+                    });
+                }
                 if s.scan_issues > 0 {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("Partial scan: {} paths could not be read or changed while scanning.", s.scan_issues));
+                }
+
+                if self.duplicate_export_receiver.is_some() {
+                    ui.small("Saving duplicate report…");
+                }
+                if let Some(path) = self.last_duplicate_export.as_ref()
+                    .filter(|path| path.parent() == Some(s.root.as_path()))
+                {
+                    ui.menu_button("Last saved report…", |ui| {
+                        ui.label(path.display().to_string());
+                        if ui.button("Open saved report").clicked() {
+                            open_copy = Some(crate::ports::OpenRequest::OpenPath(path.clone()));
+                            ui.close();
+                        }
+                        let text = path.to_str();
+                        if ui
+                            .add_enabled(text.is_some(), egui::Button::new("Copy saved report path"))
+                            .on_disabled_hover_text("No lossless UTF-8 text is available.")
+                            .clicked()
+                            && let Some(text) = text
+                        {
+                            copy_plan = Some(("saved duplicate report path", Ok(text.to_owned())));
+                            ui.close();
+                        }
+                        if ui.button("Reveal saved report in background tab").clicked() {
+                            reveal_paths = Some(vec![path.clone()]);
+                            ui.close();
+                        }
+                    });
                 }
 
                 if view.is_empty() {
@@ -728,6 +1179,196 @@ impl App {
                 ui.separator();
                 ui.add_space(6.0);
 
+                ui.collapsing("Result filters", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Trash plan");
+                        for (label, mode) in [
+                            ("Any status", ResultPlanFilter::Any),
+                            ("Proposed Trash", ResultPlanFilter::ProposedTrash),
+                            ("Keep all copies", ResultPlanFilter::KeepAll),
+                        ] {
+                            ui.selectable_value(&mut s.result_limits.plan, mode, label);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, value) in [
+                            ("Min bytes per copy", &mut s.result_limits.min_size),
+                            ("Max bytes per copy", &mut s.result_limits.max_size),
+                            ("Min group copies", &mut s.result_limits.min_copies),
+                            ("Max group copies", &mut s.result_limits.max_copies),
+                        ] {
+                            ui.label(label);
+                            let input = ui.add(egui::TextEdit::singleline(value)
+                                .hint_text("Any")
+                                .desired_width(72.0)
+                                .char_limit(32));
+                            input.widget_info(|| egui::WidgetInfo::labeled(
+                                egui::WidgetType::TextEdit, true, label,
+                            ));
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, value) in [
+                            ("Modified since", &mut s.result_limits.modified_since),
+                            ("Modified before", &mut s.result_limits.modified_before),
+                        ] {
+                            ui.label(label);
+                            let input = ui.add(egui::TextEdit::singleline(value)
+                                .hint_text("YYYY-MM-DD")
+                                .desired_width(110.0)
+                                .char_limit(64))
+                                .on_hover_text("UTC dates or RFC 3339 timestamps. Since includes the boundary; before excludes it. A copy must match both the path and date filters.");
+                            input.widget_info(|| egui::WidgetInfo::labeled(
+                                egui::WidgetType::TextEdit, true, label,
+                            ));
+                        }
+                    });
+                });
+                if let Some((folder, recursive)) = &s.result_limits.folder {
+                    let clear = ui.horizontal(|ui| {
+                        let path = folder.display().to_string();
+                        let scope = if *recursive { "Folder and subfolders" } else { "Folder only" };
+                        let clear = ui.small_button("Clear folder").clicked();
+                        ui.label(scope);
+                        ui.add(egui::Label::new(&path).truncate()).on_hover_text(&path);
+                        clear
+                    }).inner;
+                    if clear {
+                        s.result_limits.folder = None;
+                    }
+                }
+                let mut filtering = false;
+                let mut filter_error = None;
+                ui.horizontal_wrapped(|ui| {
+                    let filter = ui.add(
+                        egui::TextEdit::singleline(&mut s.result_filter)
+                            .id(egui::Id::new("duplicate-result-filter"))
+                            .hint_text("Filter groups by path")
+                            .desired_width(160.0)
+                            .char_limit(4096),
+                    );
+                    filter.widget_info(|| egui::WidgetInfo::labeled(
+                        egui::WidgetType::TextEdit, true, "Filter groups by path",
+                    ));
+                    filtering = !s.result_filter.is_empty() || s.result_limits.active();
+                    if filtering && ui.small_button("Clear filter").clicked() {
+                        s.result_filter.clear();
+                        s.result_limits = ResultLimits::default();
+                        filtering = false;
+                    }
+                    match s.result_limits.parse() {
+                        Ok(limits) => {
+                            shown_groups = filter_group_order(&s.group_order, &s.groups, &s.keep, &s.result_filter, &limits);
+                        }
+                        Err(error) => filter_error = Some(error),
+                    }
+                    if filtering {
+                        ui.small(format!("{} of {} groups", shown_groups.len(), view.len()));
+                        let [(shown_files, shown_bytes), (hidden_files, hidden_bytes)] =
+                            filtered_trash_totals(&s.groups, &s.keep, &shown_groups);
+                        ui.small(format!(
+                            "Planned Trash · shown: {shown_files} ({}) · outside filter: {hidden_files} ({})",
+                            format_size(shown_bytes),
+                            format_size(hidden_bytes),
+                        ));
+                        if ui
+                            .add_enabled(
+                                shown_files > 0,
+                                super::dialog_button(
+                                    t,
+                                    super::ButtonRole::Danger,
+                                    egui::RichText::new(format!("Trash {shown_files} from shown groups")).size(13.0),
+                                ),
+                            )
+                            .on_hover_text("Move only the proposed copies in the shown groups to the Trash.")
+                            .clicked()
+                        {
+                            commit = Some(TrashScope::Shown);
+                        }
+                        for (label, action, help) in [
+                            ("Apply policy to shown groups", KeepAction::ApplyShown, "Apply the current keep policy to every matching group."),
+                            ("Keep all copies in shown groups", KeepAction::KeepShown, "Remove every matching group from the proposed Trash plan."),
+                            ("Copy shown CSV plan", KeepAction::CopyShownCsv, "Copy paths and proposed actions for all copies in the matching groups."),
+                            ("Copy shown JSON report", KeepAction::CopyShownJson, "Copy paths and proposed actions for all copies in the matching groups."),
+                            ("Copy shown keeper paths", KeepAction::CopyShownPaths(crate::dedup::PathList::Keepers), "Copy the chosen keeper in each matching group, one absolute path per line."),
+                            ("Copy shown Trash paths", KeepAction::CopyShownPaths(crate::dedup::PathList::ProposedTrash), "Copy the proposed Trash paths in matching groups, one absolute path per line."),
+                        ] {
+                            let enabled = !shown_groups.is_empty()
+                                && (action != KeepAction::KeepShown
+                                    || shown_groups.iter().any(|&group| s.keep[group].is_some()));
+                            if ui
+                                .add_enabled(enabled, egui::Button::new(label))
+                                .on_hover_text(help)
+                                .clicked()
+                            {
+                                keep_action = Some(action);
+                            }
+                        }
+                    }
+                });
+                if let Some(error) = filter_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                } else if shown_groups.is_empty() {
+                    ui.small("No groups match the filters.");
+                }
+
+                ui.add_enabled_ui(self.duplicate_export_receiver.is_none(), |ui| {
+                    ui.menu_button("Save report…", |ui| {
+                        ui.label("Save in the primary scanned folder");
+                        for (label, format, shown) in [
+                            ("All groups as CSV", DuplicateReportFormat::Csv, false),
+                            ("All groups as JSON", DuplicateReportFormat::Json, false),
+                            ("Shown groups as CSV", DuplicateReportFormat::Csv, true),
+                            ("Shown groups as JSON", DuplicateReportFormat::Json, true),
+                        ] {
+                            if ui
+                                .add_enabled(!shown || (filtering && !shown_groups.is_empty()), egui::Button::new(label))
+                                .clicked()
+                            {
+                                save_report = Some((format, shown));
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+
+                ui.menu_button("Review Trash plan…", |ui| {
+                    for (label, scope) in [
+                        ("All groups", TrashScope::All),
+                        ("Shown groups", TrashScope::Shown),
+                    ] {
+                        if !filtering && matches!(scope, TrashScope::Shown) {
+                            continue;
+                        }
+                        ui.collapsing(label, |ui| {
+                            let items = scope.items(s, &shown_groups);
+                            if items.is_empty() {
+                                ui.small("No files in this plan.");
+                                return;
+                            }
+                            ui.small(format!("{} proposed files", items.len()));
+                            let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                            egui::ScrollArea::vertical()
+                                .id_salt(label)
+                                .max_height(200.0)
+                                .show_rows(ui, row_height, items.len(), |ui, rows| {
+                                    for item in &items[rows] {
+                                        let path = item.path().display().to_string();
+                                        let row = ui.add(egui::Label::new(&path).truncate());
+                                        match item {
+                                            crate::ports::TrashBatchItem::Ready(_) => {
+                                                row.on_hover_text(path);
+                                            }
+                                            crate::ports::TrashBatchItem::CaptureFailed { failure, .. } => {
+                                                row.on_hover_text(format!("{path}\n{}", failure.message));
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                });
+
                 // Expanded filters must not force the result area beyond the remaining footer budget.
                 let footer_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body) + 2.0 * ui.spacing().button_padding.y);
                 let footer_budget = footer_height + 10.0 + ui.spacing().item_spacing.y;
@@ -737,22 +1378,34 @@ impl App {
                     .min_scrolled_height(0.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        let groups = view.len();
-                        for (group, &source_group) in s.group_order.iter().enumerate() {
+                        let groups = shown_groups.len();
+                        for (group, &source_group) in shown_groups.iter().enumerate() {
                             let Some(((size, labels), keep)) =
                                 view.get(source_group).zip(s.keep.get_mut(source_group))
                             else {
                                 continue;
                             };
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} copies \u{00b7} {} each",
-                                    labels.len(),
-                                    format_size(*size)
-                                ))
-                                .size(11.0)
-                                .color(t.accent),
-                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "{} copies · {} each",
+                                        labels.len(),
+                                        format_size(*size),
+                                    ))
+                                    .size(11.0)
+                                    .color(t.accent),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Right-click to reveal the group in tabs.")
+                            .context_menu(|ui| {
+                                if ui.button("Reveal all copies in background tabs").clicked() {
+                                    reveal_paths = Some(s.groups[source_group].files.iter()
+                                        .map(|file| file.path.clone())
+                                        .collect());
+                                    ui.close();
+                                }
+                            });
                             for (fi, (label, path)) in labels.iter().enumerate() {
                                 let radio =
                                     ui.radio_value(keep, Some(fi), label).on_hover_text(path);
@@ -762,6 +1415,82 @@ impl App {
                                         egui::Id::new(("duplicate-keep", path.as_str())),
                                         radio.rect,
                                     )
+                                });
+                                radio.context_menu(|ui| {
+                                    let native_path = &s.groups[source_group].files[fi].path;
+                                    if ui.button("Open copy").clicked() {
+                                        open_copy = Some(crate::ports::OpenRequest::OpenPath(native_path.clone()));
+                                        ui.close();
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    if ui.button("Quick Look").clicked() {
+                                        open_copy = Some(crate::ports::OpenRequest::QuickLook(native_path.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button("Reveal copy in background tab").clicked() {
+                                        reveal_paths = Some(vec![native_path.clone()]);
+                                        ui.close();
+                                    }
+                                    if let Some(folder) = native_path.parent()
+                                        && ui.button("Exclude this folder and rescan")
+                                            .on_hover_text("Skip this folder and all descendants. Rescanning resets manual keeper choices.")
+                                            .clicked()
+                                    {
+                                        s.excluded_folders.push(folder.to_path_buf());
+                                        rescan = true;
+                                        ui.close();
+                                    }
+                                    if let Some(folder) = native_path.parent() {
+                                        for (label, recursive) in [
+                                            ("Filter groups to this folder", false),
+                                            ("Filter groups to this folder and subfolders", true),
+                                        ] {
+                                            if ui.button(label).clicked() {
+                                                s.result_limits.folder = Some((folder.to_path_buf(), recursive));
+                                                ui.close();
+                                            }
+                                        }
+                                        let keep_help = "Keep every copy in each matching group, including groups hidden by the result filter.";
+                                        let prefer_help = "Keep one matching copy per group, including hidden groups. Keep the existing choice if it matches; otherwise choose the first matching copy. All other copies enter the Trash plan.";
+                                        for (label, recursive, action, help) in [
+                                            ("Keep groups with copies in this folder", false, FolderPlanAction::KeepGroups, keep_help),
+                                            ("Keep groups with copies in this folder or subfolders", true, FolderPlanAction::KeepGroups, keep_help),
+                                            ("Prefer a copy from this folder", false, FolderPlanAction::PreferCopy, prefer_help),
+                                            ("Prefer a copy from this folder or subfolders", true, FolderPlanAction::PreferCopy, prefer_help),
+                                        ] {
+                                            if ui
+                                                .button(label)
+                                                .on_hover_text(help)
+                                                .clicked()
+                                            {
+                                                folder_plan = Some((folder.to_path_buf(), recursive, action));
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                    for (label, description, value) in [
+                                        ("Copy file path", "file path", native_path.to_str()),
+                                        (
+                                            "Copy folder path",
+                                            "folder path",
+                                            native_path.parent().and_then(std::path::Path::to_str),
+                                        ),
+                                        (
+                                            "Copy filename",
+                                            "filename",
+                                            native_path.file_name().and_then(std::ffi::OsStr::to_str),
+                                        ),
+                                    ] {
+                                        if ui
+                                            .add_enabled(value.is_some(), egui::Button::new(label))
+                                            .on_disabled_hover_text("No lossless UTF-8 text is available.")
+                                            .clicked()
+                                            && let Some(value) = value
+                                        {
+                                            copy_plan = Some((description, Ok(value.to_owned())));
+                                            ui.close();
+                                        }
+                                    }
                                 });
                                 let checked = *keep == Some(fi);
                                 radio.widget_info(|| {
@@ -807,8 +1536,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(format!(
-                            "{delete_total} file(s) ({}) will move to Trash",
-                            format_size(reclaimed)
+                            "{delete_total} file(s) ({}) will move to Trash{}",
+                            format_size(reclaimed),
+                            if filtering { " across all groups" } else { "" }
                         ))
                         .size(11.0)
                         .color(t.text_muted),
@@ -843,12 +1573,16 @@ impl App {
                                 super::dialog_button(
                                     t,
                                     super::ButtonRole::Danger,
-                                    egui::RichText::new("Move others to Trash").size(13.0),
+                                    egui::RichText::new(if filtering {
+                                        "Trash plan for all groups"
+                                    } else {
+                                        "Move others to Trash"
+                                    }).size(13.0),
                                 ),
                             )
                             .clicked()
                         {
-                            commit = true;
+                            commit = Some(TrashScope::All);
                         }
                     });
                 });
@@ -868,7 +1602,19 @@ impl App {
             self.start_duplicate_scan(ctx, true);
             return;
         }
-        let mut copy_plan = None;
+        if let Some(request) = open_copy {
+            self.open_external(request, ctx);
+        }
+        if let Some(paths) = reveal_paths
+            && !self.ws.reveal_grouped_in_background_tabs(self.ws.active, paths)
+        {
+            self.toast(
+                ctx,
+                crate::toasts::ToastKind::Error,
+                "Could not open background tabs: invalid path, tab limit or pending operation",
+                false,
+            );
+        }
         if let Some(action) = keep_action
             && let Some(s) = self.ui.tools.duplicates.as_mut()
         {
@@ -876,6 +1622,12 @@ impl App {
                 KeepAction::Apply(policy) => {
                     s.policy = policy;
                     s.keep = keep_plan(&s.groups, policy);
+                }
+                KeepAction::ApplyShown | KeepAction::KeepShown => {
+                    for &group in &shown_groups {
+                        s.keep[group] = (action == KeepAction::ApplyShown)
+                            .then(|| crate::dedup::default_keep(&s.groups[group], s.policy));
+                    }
                 }
                 KeepAction::KeepAll => s.keep.fill(None),
                 KeepAction::Undo | KeepAction::Redo => {
@@ -904,17 +1656,28 @@ impl App {
                     }
                 }
                 KeepAction::CopyCsv => {
+                    copy_plan = Some(("duplicate CSV plan", DuplicateReportFormat::Csv.render(s, None)));
+                }
+                KeepAction::CopyShownCsv => {
                     copy_plan = Some((
-                        "duplicate CSV plan",
-                        if s.sort == crate::dedup::GroupSort::Scan {
-                            crate::dedup::plan_csv(&s.groups, &s.keep)
-                        } else {
-                            crate::dedup::plan_csv_in_order(&s.groups, &s.keep, &s.group_order)
-                        },
+                        "filtered duplicate CSV plan",
+                        DuplicateReportFormat::Csv.render(s, Some(&shown_groups)),
+                    ));
+                }
+                KeepAction::CopyShownJson => {
+                    copy_plan = Some((
+                        "filtered duplicate JSON report",
+                        DuplicateReportFormat::Json.render(s, Some(&shown_groups)),
                     ));
                 }
                 KeepAction::CopyJson => {
-                    copy_plan = Some(("duplicate JSON report", crate::duplicate_report::json(s)));
+                    copy_plan = Some(("duplicate JSON report", DuplicateReportFormat::Json.render(s, None)));
+                }
+                KeepAction::CopyShownPaths(list) => {
+                    copy_plan = Some((
+                        "filtered duplicate path list",
+                        crate::dedup::plan_paths_for_groups(&s.groups, &s.keep, &shown_groups, list),
+                    ));
                 }
                 KeepAction::CopyPaths(list) => {
                     let order = if s.sort == crate::dedup::GroupSort::Scan {
@@ -933,6 +1696,11 @@ impl App {
                 }
             }
         }
+        if let Some((folder, recursive, action)) = folder_plan
+            && let Some(state) = self.ui.tools.duplicates.as_mut()
+        {
+            apply_folder_plan(&state.groups, &mut state.keep, &folder, recursive, action);
+        }
         if !matches!(keep_action, Some(KeepAction::Undo | KeepAction::Redo))
             && let Some(state) = self.ui.tools.duplicates.as_mut()
         {
@@ -948,7 +1716,14 @@ impl App {
                 Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
             }
         }
-        if commit {
+        if let Some((format, shown)) = save_report
+            && let Some(state) = self.ui.tools.duplicates.as_ref()
+        {
+            let path = state.root.join(format.name(shown));
+            let report = format.render(state, shown.then_some(shown_groups.as_slice()));
+            self.save_duplicate_export(ctx, path, report);
+        }
+        if let Some(scope) = commit {
             if self.ws.mutations_blocked() {
                 let reason = self.ws.mutation_block_reason("moving duplicates to Trash");
                 self.toast(
@@ -964,14 +1739,7 @@ impl App {
                 let Some(s) = self.ui.tools.duplicates.as_ref() else {
                     return;
                 };
-                trashed_members(&s.groups, &s.keep)
-                    .map(|(_, file)| {
-                        crate::workspace::trash_batch_item_from_listing(
-                            file.path.clone(),
-                            &file.identity,
-                        )
-                    })
-                    .collect()
+                scope.items(s, &shown_groups)
             };
             let requested = to_trash.len();
             if requested == 0 {
@@ -1010,6 +1778,76 @@ mod tests {
             hash: 1,
             modified: modified.map(|secs| UNIX_EPOCH + Duration::from_secs(secs)),
         }
+    }
+
+    #[test]
+    fn shown_trash_batch_excludes_hidden_groups_and_kept_copies() {
+        let group = |paths: &[&str]| crate::dedup::DupGroup {
+            size: 1,
+            files: paths.iter().map(|path| file(path, None)).collect(),
+        };
+        let groups = [
+            group(&["/hidden/keeper", "/hidden/copy"]),
+            group(&["/shown/copy", "/shown/keeper"]),
+            group(&["/skip/a", "/skip/b"]),
+        ];
+        let keep = [Some(0), Some(1), None];
+        let batch = super::duplicate_trash_items(&groups, &keep, [2, 1]);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].path(), std::path::Path::new("/shown/copy"));
+        assert!(matches!(batch[0], crate::ports::TrashBatchItem::CaptureFailed { .. }));
+    }
+
+    #[test]
+    fn filtered_trash_totals_count_only_proposed_files_in_each_scope() {
+        let group = |size| crate::dedup::DupGroup {
+            size,
+            files: vec![file("/a", None), file("/b", None), file("/c", None)],
+        };
+        let groups = [group(10), group(20), group(30), group(40)];
+        let keep = [Some(1), Some(0), None, Some(99)];
+        assert_eq!(super::filtered_trash_totals(&groups, &keep, &[2, 1]), [(2, 40), (2, 20)]);
+        assert_eq!(super::filtered_trash_totals(&groups, &keep, &[]), [(0, 0), (4, 60)]);
+    }
+
+    #[test]
+    fn keeping_groups_from_folder_preserves_unrelated_plans_and_matches_components() {
+        let group = |path: &str| crate::dedup::DupGroup {
+            size: 1,
+            files: vec![file("/other/copy", None), file(path, None)],
+        };
+        let groups = [
+            group("/data/copy"),
+            group("/data/sub/copy"),
+            group("/data-old/copy"),
+        ];
+        let mut keep = [Some(0), Some(1), Some(0)];
+        let folder = std::path::Path::new("/data");
+        super::apply_folder_plan(&groups, &mut keep, folder, false, super::FolderPlanAction::KeepGroups);
+        assert_eq!(keep, [None, Some(1), Some(0)]);
+        super::apply_folder_plan(&groups, &mut keep, folder, true, super::FolderPlanAction::KeepGroups);
+        assert_eq!(keep, [None, None, Some(0)]);
+        assert_eq!(crate::dedup::delete_count(&groups, &keep), 1);
+    }
+
+    #[test]
+    fn preferring_a_folder_retains_matching_choices_and_skips_unmatched_groups() {
+        use super::{FolderPlanAction, apply_folder_plan};
+        let group = |paths: &[&str]| crate::dedup::DupGroup {
+            size: 1,
+            files: paths.iter().map(|path| file(path, None)).collect(),
+        };
+        let groups = [
+            group(&["/data/a", "/data/b", "/other/c"]),
+            group(&["/other/a", "/data/sub/b"]),
+            group(&["/other/a", "/data-old/b"]),
+        ];
+        let mut keep = [Some(1), Some(0), None];
+        let folder = std::path::Path::new("/data");
+        apply_folder_plan(&groups, &mut keep, folder, false, FolderPlanAction::PreferCopy);
+        assert_eq!(keep, [Some(1), Some(0), None]);
+        apply_folder_plan(&groups, &mut keep, folder, true, FolderPlanAction::PreferCopy);
+        assert_eq!(keep, [Some(1), Some(1), None]);
     }
 
     #[test]

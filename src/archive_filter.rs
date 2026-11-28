@@ -41,7 +41,7 @@ impl ExtensionFilter {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModifiedFilter {
     since: Option<std::time::SystemTime>,
     before: Option<std::time::SystemTime>,
@@ -106,8 +106,17 @@ impl ModifiedFilter {
         }
         Ok(Self { since, before })
     }
+    pub fn is_empty(&self) -> bool {
+        self.since.is_none() && self.before.is_none()
+    }
+
+    pub fn utc_bounds(&self) -> (Option<String>, Option<String>) {
+        let date = |time| chrono::DateTime::<chrono::Utc>::from(time).date_naive().to_string();
+        (self.since.map(date), self.before.map(date))
+    }
+
     pub fn matches(&self, modified: Option<std::time::SystemTime>) -> bool {
-        if self.since.is_none() && self.before.is_none() {
+        if self.is_empty() {
             return true;
         }
         modified.is_some_and(|time| {

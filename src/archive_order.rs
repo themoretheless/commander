@@ -11,10 +11,12 @@ pub enum Field {
     Ratio,
     Modified,
     Crc32,
+    Compression,
+    Encryption,
 }
 
 impl Field {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Name,
         Self::Extension,
         Self::Size,
@@ -22,6 +24,8 @@ impl Field {
         Self::Ratio,
         Self::Modified,
         Self::Crc32,
+        Self::Compression,
+        Self::Encryption,
     ];
     pub const fn label(self) -> &'static str {
         match self {
@@ -32,13 +36,22 @@ impl Field {
             Self::Ratio => "Ratio",
             Self::Modified => "Modified",
             Self::Crc32 => "CRC-32",
+            Self::Compression => "Compression method",
+            Self::Encryption => "Encryption",
         }
     }
     pub fn available(self, kind: ArchiveKind) -> bool {
-        kind == ArchiveKind::Zip || !matches!(self, Self::Packed | Self::Ratio | Self::Crc32)
+        kind == ArchiveKind::Zip
+            || !matches!(
+                self,
+                Self::Packed | Self::Ratio | Self::Crc32 | Self::Compression | Self::Encryption
+            )
     }
     pub fn default_descending(self) -> bool {
-        !matches!(self, Self::Name | Self::Extension | Self::Crc32)
+        !matches!(
+            self,
+            Self::Name | Self::Extension | Self::Crc32 | Self::Compression | Self::Encryption
+        )
     }
 }
 
@@ -93,6 +106,13 @@ impl Order {
             if self.field == Field::Crc32 && crc_a.is_some() != crc_b.is_some() {
                 return crc_b.is_some().cmp(&crc_a.is_some());
             }
+            let zip_a = a.zip_info.as_ref();
+            let zip_b = b.zip_info.as_ref();
+            if matches!(self.field, Field::Compression | Field::Encryption)
+                && zip_a.is_some() != zip_b.is_some()
+            {
+                return zip_b.is_some().cmp(&zip_a.is_some());
+            }
             let cmp = match self.field {
                 Field::Name => self.compare_names(&lower_paths[left], &lower_paths[right]),
                 Field::Extension => extension_key(&lower_paths[left], a.is_dir)
@@ -101,6 +121,12 @@ impl Order {
                 Field::Packed => a.compressed_size.cmp(&b.compressed_size),
                 Field::Modified => a.modified.cmp(&b.modified),
                 Field::Crc32 => crc_a.cmp(&crc_b),
+                Field::Compression => zip_a
+                    .map(|info| info.compression.as_str())
+                    .cmp(&zip_b.map(|info| info.compression.as_str())),
+                Field::Encryption => zip_a
+                    .map(|info| (info.encrypted, info.encryption.as_str()))
+                    .cmp(&zip_b.map(|info| (info.encrypted, info.encryption.as_str()))),
                 Field::Ratio => match (a.compressed_size, b.compressed_size) {
                     (0, 0) => std::cmp::Ordering::Equal,
                     (0, _) => std::cmp::Ordering::Less,
@@ -136,8 +162,44 @@ mod tests {
     use crate::archive::ArchiveMember;
     use std::path::PathBuf;
 
+    #[test]
+    fn zip_metadata_sort_groups_known_methods_and_keeps_missing_records_last() {
+        let mut listing = listing();
+        for (member, (compression, encrypted, encryption)) in listing
+            .members
+            .iter_mut()
+            .zip([("Stored", true, "AES"), ("Deflated", false, "None")])
+        {
+            member.zip_info = Some(crate::archive::ZipMemberInfo {
+                comment: String::new(),
+                compression: compression.into(),
+                encrypted,
+                encryption: encryption.into(),
+                crc32: None,
+            });
+        }
+        let lower: Vec<_> = listing
+            .members
+            .iter()
+            .map(|member| member.path.to_string_lossy().to_lowercase())
+            .collect();
+        for field in [Field::Compression, Field::Encryption] {
+            assert!(field.available(ArchiveKind::Zip));
+            assert!(!field.available(ArchiveKind::Tar));
+            let mut order = Order::default();
+            order.choose(field);
+            let mut rows = [2, 0, 1];
+            order.apply(&listing, &lower, &mut rows);
+            assert_eq!(rows, [1, 0, 2]);
+            order.choose(field);
+            order.apply(&listing, &lower, &mut rows);
+            assert_eq!(rows, [0, 1, 2]);
+        }
+    }
+
     fn listing() -> ArchiveListing {
         ArchiveListing {
+            zip_comment: Box::default(),
             tree: Err("Not indexed".into()),
             kind: ArchiveKind::Zip,
             members: ["z.txt", "a.txt", "folder"]
@@ -413,6 +475,7 @@ mod tests {
             path: name.into(),
             is_dir: false,
             zip_info: Some(crate::archive::ZipMemberInfo {
+                comment: String::new(),
                 compression: "Stored".into(),
                 encrypted: false,
                 encryption: "None".into(),

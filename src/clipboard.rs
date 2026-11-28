@@ -9,14 +9,18 @@ use std::path::{Path, PathBuf};
 pub enum PathStyle {
     /// The full POSIX path.
     FullPath,
+    FullPathForwardSlash,
+    FullPathBackslash,
     /// Just the final component (file name).
     NameOnly,
     /// Final component with its last extension removed (a lexical operation).
     NameWithoutExtension,
     /// The enclosing directory.
     ParentPath,
+    ParentPathWithSeparator,
     /// A `file://` URL with the path percent-encoded.
     FileUrl,
+    ParentFileUrl,
     /// Single-quoted for safe pasting into a shell.
     ShellEscaped,
     /// Relative to the other pane's folder (falls back to the full path).
@@ -75,10 +79,14 @@ pub fn file_details<'a>(rows: impl IntoIterator<Item = [&'a str; 3]>) -> Result<
 pub const fn style_label(style: PathStyle) -> &'static str {
     match style {
         PathStyle::FullPath => "path",
+        PathStyle::FullPathForwardSlash => "path with forward slashes",
+        PathStyle::FullPathBackslash => "path with backslashes",
         PathStyle::NameOnly => "name",
         PathStyle::NameWithoutExtension => "name without extension",
         PathStyle::ParentPath => "parent path",
+        PathStyle::ParentPathWithSeparator => "parent path with trailing separator",
         PathStyle::FileUrl => "file URL",
+        PathStyle::ParentFileUrl => "parent folder URL",
         PathStyle::ShellEscaped => "shell-escaped path",
         PathStyle::RelativeToOther => "relative path",
     }
@@ -94,10 +102,14 @@ pub fn format(paths: &[PathBuf], style: PathStyle, other_root: Option<&Path>) ->
         let line = format_one(p, style, other_root);
         let line = match style {
             // Quoted and percent-encoded forms already carry controls safely.
-            PathStyle::ShellEscaped | PathStyle::FileUrl => line,
+            PathStyle::ShellEscaped | PathStyle::FileUrl | PathStyle::ParentFileUrl => line,
             _ => one_line(line),
         };
-        if style == PathStyle::ParentPath && !seen.insert(p.parent().unwrap_or(p).to_path_buf()) {
+        if matches!(
+            style,
+            PathStyle::ParentPath | PathStyle::ParentPathWithSeparator | PathStyle::ParentFileUrl
+        ) && !seen.insert(p.parent().unwrap_or(p).to_path_buf())
+        {
             continue;
         }
         lines.push(line);
@@ -120,6 +132,14 @@ fn format_one(p: &Path, style: PathStyle, other_root: Option<&Path>) -> String {
     let full = || p.to_string_lossy().to_string();
     match style {
         PathStyle::FullPath => full(),
+        PathStyle::FullPathForwardSlash => {
+            if cfg!(windows) {
+                full().replace('\\', "/")
+            } else {
+                full()
+            }
+        }
+        PathStyle::FullPathBackslash => full().replace('/', "\\"),
         PathStyle::NameOnly => p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -132,7 +152,13 @@ fn format_one(p: &Path, style: PathStyle, other_root: Option<&Path>) -> String {
             .parent()
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_default(),
-        PathStyle::FileUrl => format!("file://{}", percent_encode_path(&path_bytes(p))),
+        PathStyle::ParentPathWithSeparator => p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.join("").to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        PathStyle::FileUrl => file_url(p),
+        PathStyle::ParentFileUrl => format_one(p.parent().unwrap_or(p), PathStyle::FileUrl, None),
         PathStyle::ShellEscaped => shell_quote(&p.to_string_lossy()),
         PathStyle::RelativeToOther => match other_root {
             Some(root) => p
@@ -167,7 +193,41 @@ fn path_bytes(p: &Path) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_drive_file_url(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+
+    if !path.is_absolute() {
+        return None;
+    }
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    let text = path.to_str()?;
+    let text = match prefix.kind() {
+        Prefix::Disk(_) => text,
+        Prefix::VerbatimDisk(_) => text.strip_prefix(r"\\?\")?,
+        _ => return None,
+    };
+    let (drive, tail) = text.split_at(2);
+    if !crate::pathname::windows_file_url_tail_is_valid(tail) {
+        return None;
+    }
+    Some(format!(
+        "file:///{drive}{}",
+        percent_encode_path(tail.replace('\\', "/").as_bytes())
+    ))
+}
+
 /// Percent-encode a path, keeping `/` and the RFC 3986 unreserved set.
+pub(crate) fn file_url(path: &Path) -> String {
+    #[cfg(windows)]
+    if let Some(url) = windows_drive_file_url(path) {
+        return url;
+    }
+    format!("file://{}", percent_encode_path(&path_bytes(path)))
+}
+
 fn percent_encode_path(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
@@ -203,6 +263,20 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_file_urls_encode_and_deduplicate_folders_in_order() {
+        let paths = [
+            PathBuf::from("/z #/one.txt"),
+            PathBuf::from("/a%/two.txt"),
+            PathBuf::from("/z #/three.txt"),
+        ];
+        assert_eq!(
+            format(&paths, PathStyle::ParentFileUrl, None),
+            "file:///z%20%23\nfile:///a%25"
+        );
     }
 
     #[test]
@@ -278,6 +352,49 @@ mod tests {
         assert!(file_details([[&over, "", ""]]).is_err());
         let quotes = "\"".repeat(1024 * 1024 / 2);
         assert!(file_details([[&quotes, "", ""]]).is_err());
+    }
+
+    #[test]
+    fn explicit_path_separators_preserve_order_and_unix_filename_backslashes() {
+        let paths = [PathBuf::from("/one/two"), PathBuf::from("/three/four")];
+        assert_eq!(
+            format(&paths, PathStyle::FullPathBackslash, None),
+            "\\one\\two\n\\three\\four"
+        );
+        assert_eq!(
+            format(&paths, PathStyle::FullPathForwardSlash, None),
+            "/one/two\n/three/four"
+        );
+        let path = [PathBuf::from(r"a\b/c")];
+        let expected = if cfg!(windows) { "a/b/c" } else { r"a\b/c" };
+        assert_eq!(
+            format(&path, PathStyle::FullPathForwardSlash, None),
+            expected
+        );
+    }
+
+    #[test]
+    fn parent_paths_with_separator_keep_root_and_deduplicate() {
+        let root = if cfg!(windows) {
+            Path::new("C:\\")
+        } else {
+            Path::new("/")
+        };
+        let directory = root.join("parent");
+        let paths = [
+            directory.join("first"),
+            directory.join("second"),
+            root.join("third"),
+        ];
+        assert_eq!(
+            format(&paths, PathStyle::ParentPathWithSeparator, None),
+            format!(
+                "{}{}\n{}",
+                directory.display(),
+                std::path::MAIN_SEPARATOR,
+                root.display()
+            )
+        );
     }
 
     #[test]

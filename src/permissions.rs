@@ -9,6 +9,36 @@ use std::{
     },
 };
 
+/// Render Unix access and special bits without a file-type prefix.
+pub fn symbolic_mode(mode: u32) -> String {
+    let mut text = String::with_capacity(9);
+    for (shift, special, executable, non_executable) in [
+        (6, 0o4000, 's', 'S'),
+        (3, 0o2000, 's', 'S'),
+        (0, 0o1000, 't', 'T'),
+    ] {
+        let bits = (mode >> shift) & 7;
+        text.push(if bits & 4 != 0 { 'r' } else { '-' });
+        text.push(if bits & 2 != 0 { 'w' } else { '-' });
+        text.push(match (mode & special != 0, bits & 1 != 0) {
+            (true, true) => executable,
+            (true, false) => non_executable,
+            (false, true) => 'x',
+            (false, false) => '-',
+        });
+    }
+    text
+}
+
+#[cfg(test)]
+#[test]
+fn symbolic_mode_preserves_special_bits_with_and_without_execute() {
+    assert_eq!(symbolic_mode(0o644), "rw-r--r--");
+    assert_eq!(symbolic_mode(0o4755), "rwsr-xr-x");
+    assert_eq!(symbolic_mode(0o7644), "rwSr-Sr-T");
+    assert_eq!(symbolic_mode(0o1777), "rwxrwxrwt");
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub path: PathBuf,

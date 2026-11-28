@@ -89,10 +89,66 @@ fn menu_item(label: &str, command: crate::command::Command) -> egui::Button<'_> 
     }
 }
 
+fn document_template_menu(ui: &mut egui::Ui, directory: &std::path::Path) -> Option<PathBuf> {
+    let entries = match crate::workspace::document_templates(directory) {
+        Ok(entries) if !entries.is_empty() => entries,
+        Ok(_) => {
+            ui.label("No templates in this folder");
+            return None;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ui.label(format!("Add templates to {}", directory.display()));
+            return None;
+        }
+        Err(error) => {
+            ui.label(format!("Could not read {}: {error}", directory.display()));
+            return None;
+        }
+    };
+
+    egui::ScrollArea::vertical()
+        .id_salt(directory)
+        .max_height(280.0)
+        .show(ui, |ui| {
+            for entry in entries {
+                let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+                let selected = ui.push_id(&entry.path, |ui| {
+                    if entry.is_folder {
+                        ui.menu_button(name.as_ref(), |ui| document_template_menu(ui, &entry.path))
+                            .inner
+                            .flatten()
+                    } else {
+                        ui.button(name.as_ref()).clicked().then(|| entry.path.clone())
+                    }
+                }).inner;
+                if selected.is_some() {
+                    ui.close();
+                    return selected;
+                }
+            }
+            None
+        })
+        .inner
+}
+
+fn staged_transfer_button_text(kind: TransferKind, count: usize) -> String {
+    let action = match kind {
+        TransferKind::Copy => "Copy",
+        TransferKind::Move => "Move",
+    };
+    if count > 999 {
+        format!("{action} 999+")
+    } else {
+        format!("{action} {count}")
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ToolbarCommands {
+    has_picked_entries: bool,
     move_in: crate::command::CommandAvailability,
     copy_in: crate::command::CommandAvailability,
+    duplicate_selection: crate::command::CommandAvailability,
     create_dir: crate::command::CommandAvailability,
     create_dir_other: crate::command::CommandAvailability,
     create_empty_file: crate::command::CommandAvailability,
@@ -104,8 +160,10 @@ impl ToolbarCommands {
 
         let context = workspace.action_bar_command_context();
         Self {
+            has_picked_entries: context.picked_entries > 0,
             move_in: availability(Command::MoveIntoCursorFolder, &context),
             copy_in: availability(Command::CopyIntoCursorFolder, &context),
+            duplicate_selection: availability(Command::DuplicateSelection, &context),
             create_dir: availability(Command::CreateDir, &context),
             create_dir_other: availability(Command::CreateDirOther, &context),
             create_empty_file: availability(Command::CreateEmptyFile, &context),
@@ -129,7 +187,11 @@ impl App {
                     if cfg!(target_os = "macos") {
                         ui.add_space(68.0);
                     }
-                    let menu_width = 96.0;
+                    let staged = self.ws.staged_file_entries().and_then(|(kind, entries)| {
+                        (ui.available_width() >= 430.0)
+                            .then(|| (staged_transfer_button_text(kind, entries.len()), entries.len()))
+                    });
+                    let menu_width = if staged.is_some() { 184.0 } else { 96.0 };
                     let width = (ui.available_width() - menu_width).clamp(120.0, 560.0);
                     let lead = (ui.available_width() - menu_width - width).max(0.0) / 2.0;
                     ui.add_space(lead);
@@ -189,6 +251,20 @@ impl App {
                                 "View and settings",
                             )
                         });
+                        if let Some((label, count)) = &staged {
+                            let button = ui
+                                .menu_button(label, |ui| self.staged_transfer_menu(ui))
+                                .response;
+                            let description = format!("Review {count} staged items");
+                            button.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    &description,
+                                )
+                            });
+                            button.on_hover_text(description);
+                        }
                         let compare_fill = if self.show_compare {
                             t.accent.linear_multiply(0.18)
                         } else {
@@ -205,13 +281,79 @@ impl App {
                             compare_color,
                             self.show_compare,
                         )
-                        .on_hover_text("Compare panels: highlight differences");
+                        .on_hover_text("Compare panels: highlight differences. Right-click to select comparison results.");
                         if compare.clicked() {
                             self.show_compare = !self.show_compare;
                         }
+                        compare.context_menu(|ui| {
+                            use crate::command::Command;
+                            use crate::panel::SelectionTarget;
+
+                            for (label, target) in [
+                                ("Select newer or unique files", SelectionTarget::Files),
+                                ("Select unique folders", SelectionTarget::Folders),
+                                ("Select newer files and unique items", SelectionTarget::Both),
+                            ] {
+                                let command = Command::SelectNewerOrUniqueBoth(target);
+                                if ui.add(menu_item(label, command)).clicked() {
+                                    self.ws.execute(command);
+                                    ui.close();
+                                }
+                            }
+                        });
                     });
                 });
             });
+    }
+
+    fn staged_transfer_menu(&mut self, ui: &mut egui::Ui) -> bool {
+        use crate::command::{Command, availability};
+
+        if let Some((kind, entries)) = self.ws.staged_file_entries() {
+            let action = match kind {
+                TransferKind::Copy => "copy",
+                TransferKind::Move => "move",
+            };
+            ui.collapsing(format!("{} staged for {action}", entries.len()), |ui| {
+                ui.set_width(320.0);
+                egui::ScrollArea::vertical().max_height(160.0).show_rows(
+                    ui,
+                    ui.text_style_height(&egui::TextStyle::Body),
+                    entries.len(),
+                    |ui, rows| {
+                        for entry in &entries[rows] {
+                            ui.add(egui::Label::new(&entry.name).truncate())
+                                .on_hover_text(entry.path.display().to_string());
+                        }
+                    },
+                );
+            });
+        }
+
+        let context = self.ws.action_bar_command_context();
+        for (label, command) in [
+            ("Stage files for copy", Command::StageFilesForCopy),
+            ("Stage files for move", Command::StageFilesForMove),
+            ("Paste staged files here", Command::PasteStagedFiles),
+            ("Paste and replace existing items", Command::PasteStagedFilesOverwrite),
+            ("Paste and copy link targets", Command::PasteStagedFilesFollowLinks),
+            ("Create symlinks here", Command::LinkStagedFiles),
+            ("Create relative symlinks here", Command::RelativeLinkStagedFiles),
+            ("Create hard links here", Command::HardLinkStagedFiles),
+            ("Clear staged files", Command::ClearStagedFiles),
+        ] {
+            let action = availability(command, &context);
+            if ui
+                .add_enabled(action.enabled, menu_item(label, command))
+                .on_disabled_hover_text(action.reason.unwrap_or_default())
+                .clicked()
+            {
+                self.ws.execute(command);
+                ui.close();
+                return true;
+            }
+        }
+        false
     }
 
     fn view_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, actions: ToolbarCommands) {
@@ -220,6 +362,27 @@ impl App {
             .on_hover_text("Create an unused New File.txt, then name it. Cancel naming to keep the empty file.")
             .clicked() {
             self.ws.create_empty_file(); ui.close();
+        }
+        ui.add_enabled_ui(actions.create_empty_file.enabled, |ui| {
+            let template = ui.menu_button("New file from template", |ui| {
+                let Some(root) = crate::workspace::document_templates_dir() else {
+                    ui.label("Templates folder unavailable");
+                    return None;
+                };
+                document_template_menu(ui, &root)
+            }).inner.flatten();
+            if let Some(template) = template {
+                self.ws.create_file_from_template(&template);
+                ui.close();
+            }
+        });
+        if ui
+            .add_enabled(actions.create_empty_file.enabled, menu_item("Create files and folders from list…", crate::command::Command::BatchCreate))
+            .on_hover_text("Create empty files and folders in the active pane from one name per line.")
+            .clicked()
+        {
+            self.ws.execute(crate::command::Command::BatchCreate);
+            ui.close();
         }
         if ui.add_enabled(actions.create_dir_other.enabled, menu_item("New folder in other panel", crate::command::Command::CreateDirOther))
             .on_disabled_hover_text(actions.create_dir_other.reason.unwrap_or_default())
@@ -282,10 +445,137 @@ impl App {
             ui.close();
         }
 
+        let duplicate = crate::command::Command::DuplicateSelection;
+        if ui
+            .add_enabled(actions.duplicate_selection.enabled, menu_item("Duplicate selection here", duplicate))
+            .on_disabled_hover_text(actions.duplicate_selection.reason.unwrap_or_default())
+            .clicked()
+        {
+            self.ws.execute(duplicate);
+            ui.close();
+        }
+
+        let staged = ui.menu_button("Staged file transfer", |ui| self.staged_transfer_menu(ui));
+        if staged.inner == Some(true) {
+            ui.close();
+        }
+
+        if !self.recent_transfer_destinations.is_empty() {
+            let enabled = actions.has_picked_entries && self.ws.can_request_transfer();
+            for (label, kind) in [
+                ("Copy to recent folder", TransferKind::Copy),
+                ("Move to recent folder", TransferKind::Move),
+            ] {
+                let mut destination = None;
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.menu_button(label, |ui| {
+                        ui.set_width(300.0);
+                        for path in &self.recent_transfer_destinations {
+                            let label = path.display().to_string();
+                            if ui
+                                .add(egui::Button::new(&label).truncate())
+                                .on_hover_text(label)
+                                .clicked()
+                            {
+                                destination = Some(path.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                if let Some(destination) = destination {
+                    self.ws.request_transfer_to_folder(kind, destination);
+                    ui.close();
+                }
+            }
+        }
+
+        let mut return_action = None;
+        ui.menu_button("Folder return point", |ui| {
+            use crate::command::{Command, availability};
+
+            let context = self.ws.action_bar_command_context();
+            for (label, command) in [
+                ("Set to current folder", Command::SetReturnPoint),
+                ("Go to return point", Command::GoToReturnPoint),
+            ] {
+                let action = availability(command, &context);
+                let response = ui
+                    .add_enabled(action.enabled, menu_item(label, command))
+                    .on_disabled_hover_text(action.reason.unwrap_or_default());
+                let response = if command == Command::GoToReturnPoint {
+                    response.on_hover_text(
+                        self.ws.active_panel_ref().return_point.display().to_string(),
+                    )
+                } else {
+                    response
+                };
+                if response.clicked() {
+                    return_action = Some(command);
+                    ui.close();
+                }
+            }
+        });
+        if let Some(command) = return_action {
+            self.ws.execute(command);
+            ui.close();
+        }
+
+        ui.menu_button("Filter by highlighted file", |ui| {
+            use crate::command::{Command, availability};
+
+            let context = self.ws.action_bar_command_context();
+            for (label, command) in [
+                ("Same name without extension", Command::FilterByCursorStem),
+                ("Same extension", Command::FilterByCursorExtension),
+                (
+                    "Add this extension to filter",
+                    Command::AddCursorExtensionToFilter,
+                ),
+                ("Exclude this extension", Command::ExcludeCursorExtension),
+                (
+                    "Add this extension to exclusions",
+                    Command::AddCursorExtensionToExclusions,
+                ),
+            ] {
+                let action = availability(command, &context);
+                if ui
+                    .add_enabled(action.enabled, menu_item(label, command))
+                    .on_disabled_hover_text(action.reason.unwrap_or_default())
+                    .clicked()
+                {
+                    self.ws.execute(command);
+                    ui.close();
+                }
+            }
+        });
+
         let filtered = {
             let active = self.ws.active_panel_ref();
             crate::panel::filter_is_active(active.search_query(), &active.facets())
         };
+        if ui
+            .add_enabled(filtered, egui::Button::new("Find recursively with filter"))
+            .on_hover_text("Search this folder and its descendants with the pane’s filter")
+            .clicked()
+        {
+            self.ws.execute(crate::command::Command::FindWithPaneFilter);
+            ui.close();
+        }
+
+        if ui
+            .add_enabled(
+                filtered,
+                egui::Button::new("Find in this folder with filter"),
+            )
+            .on_hover_text("Search only direct entries in this folder")
+            .clicked()
+        {
+            self.ws
+                .execute(crate::command::Command::FindInFolderWithPaneFilter);
+            ui.close();
+        }
+
         if ui
             .add_enabled(filtered, egui::Button::new("Save filter as search"))
             .on_disabled_hover_text("Type in the panel filter or pick a filter chip first")
@@ -296,6 +586,38 @@ impl App {
         }
 
         ui.separator();
+        if ui
+            .add_enabled(filtered, egui::Button::new("Copy filter to other pane"))
+            .on_hover_text("Replace the other pane’s filter text and filter chips")
+            .clicked()
+        {
+            self.ws
+                .execute(crate::command::Command::CopyFilterToOtherPane);
+            ui.close();
+        }
+
+        if ui
+            .add_enabled(filtered, egui::Button::new("Clear pane filters"))
+            .clicked()
+        {
+            self.ws.execute(crate::command::Command::ClearPaneFilters);
+            ui.close();
+        }
+
+        let can_exclude_selected = self.ws.active_panel_ref().visible_selected_count() > 0;
+        if ui
+            .add_enabled(
+                can_exclude_selected,
+                egui::Button::new("Exclude selected names"),
+            )
+            .on_hover_text("Add the visible selection to this pane’s name exclusions")
+            .clicked()
+        {
+            self.ws
+                .execute(crate::command::Command::ExcludeSelectedNames);
+            ui.close();
+        }
+
         // Hidden files and density belong to the active panel; say so, since
         // the checkboxes around them are app-wide.
         let mut show_hidden = self.ws.active_panel_ref().show_hidden();
@@ -318,6 +640,24 @@ impl App {
         }
         ui.checkbox(&mut self.show_size_bars, "Show size bars");
         ui.checkbox(&mut self.show_key_bar, "Always show key bar");
+        ui.checkbox(
+            &mut self.hide_single_folder_tab_bar,
+            "Hide tab bar with one tab",
+        ).on_hover_text("Applies separately to each pane. New tabs and closed tab history are still available from the command palette.");
+        ui.checkbox(&mut self.folder_tabs_at_bottom, "Show folder tabs at bottom");
+        ui.checkbox(&mut self.wrap_folder_tabs, "Wrap folder tabs onto multiple rows");
+        ui.checkbox(&mut self.show_tab_close_buttons, "Show close button on each folder tab");
+        ui.checkbox(
+            &mut self.keep_pane_focus_on_tab_click,
+            "Keep pane focus when clicking another pane's tab",
+        ).on_hover_text("Switch the visible folder in the other pane while keeping file commands in the current pane.");
+        ui.checkbox(&mut self.ws.new_tabs_at_end, "Open new folder tabs at the end");
+        ui.checkbox(
+            &mut self.show_transfer_destination_tabs,
+            "Show destination tabs in copy and move dialogs",
+        );
+        ui.checkbox(&mut self.select_full_name_on_rename, "Select full filename when renaming")
+            .on_hover_text("Include the extension in the initial selection when it is editable.");
         ui.horizontal(|ui| {
             ui.label("View (this panel)");
             for (mode, label) in [
@@ -333,6 +673,17 @@ impl App {
                 }
             }
         });
+        let active = self.ws.active_panel_ref();
+        if ui
+            .add_enabled(
+                active.view_config() != crate::panel::ViewConfig::default(),
+                egui::Button::new("Reset folder view"),
+            )
+            .clicked()
+        {
+            self.ws.execute(crate::command::Command::ResetFolderView);
+            ui.close();
+        }
         let density_label = format!(
             "Row density (this panel): {}",
             crate::density::label(self.ws.active_panel_ref().density())
@@ -568,6 +919,15 @@ mod tests {
                 _ => 7.0,
             })
             .sum()
+    }
+
+    #[test]
+    fn staged_transfer_button_distinguishes_copy_and_move_and_bounds_the_count() {
+        use super::{TransferKind, staged_transfer_button_text};
+
+        assert_eq!(staged_transfer_button_text(TransferKind::Copy, 1), "Copy 1");
+        assert_eq!(staged_transfer_button_text(TransferKind::Move, 999), "Move 999");
+        assert_eq!(staged_transfer_button_text(TransferKind::Move, 1000), "Move 999+");
     }
 
     #[test]

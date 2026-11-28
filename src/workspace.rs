@@ -5,8 +5,11 @@
 
 use std::path::{Path, PathBuf};
 
+mod commands;
 mod delete;
 mod fileops;
+pub(crate) use fileops::{document_templates, document_templates_dir};
+pub(crate) use fileops::LinkKind;
 mod space_probe;
 pub mod tabs;
 mod transfer_queue;
@@ -53,8 +56,17 @@ impl ActivePanel {
 /// click in the other panel from silently retargeting the operation.
 #[derive(Clone)]
 pub struct BatchRenameContext {
+    pub(crate) opened_at: std::time::SystemTime,
+    pub(crate) camera_models: std::collections::HashMap<String, String>,
+    pub(crate) photo_dates: std::collections::HashMap<String, std::time::SystemTime>,
+    pub(crate) photo_bindings: std::collections::HashMap<String, crate::image_metadata::Identity>,
     /// Modification dates from the opening listing, keyed by original name.
     pub modified: std::collections::HashMap<String, std::time::SystemTime>,
+    /// Filesystem creation times from the opening listing, when available.
+    pub created: std::collections::HashMap<String, std::time::SystemTime>,
+    pub accessed: std::collections::HashMap<String, std::time::SystemTime>,
+    /// Display sizes captured at opening, including already measured folders.
+    pub sizes: std::collections::HashMap<String, u64>,
     pub panel: ActivePanel,
     pub dir: PathBuf,
     pub folding: crate::rename_order::NameFolding,
@@ -62,6 +74,45 @@ pub struct BatchRenameContext {
     /// The targets that are folders: their whole name is renamed as a stem.
     pub dirs: std::collections::HashSet<String>,
     pub existing: std::collections::HashSet<String>,
+}
+
+impl BatchRenameContext {
+    pub(crate) fn plan(
+        &self,
+        existing: &std::collections::HashSet<String>,
+        rule: &crate::rename::RenameRule,
+    ) -> Vec<crate::rename::RenamePlan> {
+        crate::rename::plan_batch_rename_in_folder(
+            &self.targets,
+            existing,
+            rule,
+            &self.dirs,
+            self.folding,
+            self.rename_timestamps(rule),
+            crate::rename::RenameFolder {
+                path: Some(&self.dir),
+                camera_models: Some(&self.camera_models),
+            },
+        )
+    }
+
+    pub(crate) fn camera_counter_needs_metadata(&self, rule: &crate::rename::RenameRule) -> bool {
+        rule.numbering.is_some() && rule.number_by_camera && self.camera_models.is_empty()
+    }
+
+    fn rename_timestamps(
+        &self,
+        rule: &crate::rename::RenameRule,
+    ) -> crate::rename::RenameTimestamps<'_> {
+        use crate::rename::{DateSource, RenameTimestamps};
+        match rule.date_stamp.as_ref().map(|stamp| stamp.source) {
+            Some(DateSource::BatchStart) => RenameTimestamps::Shared(self.opened_at),
+            Some(DateSource::Photographed) => RenameTimestamps::PerName(&self.photo_dates),
+            Some(DateSource::Created) => RenameTimestamps::PerName(&self.created),
+            Some(DateSource::Accessed) => RenameTimestamps::PerName(&self.accessed),
+            _ => RenameTimestamps::PerName(&self.modified),
+        }
+    }
 }
 
 /// Immutable disk-usage view captured when the treemap opens. The directory
@@ -93,6 +144,9 @@ pub struct PendingTransfer {
     /// Conflict-free drag/drop preserves its immediate-run UX, but only after
     /// the background preflight has published a trustworthy size snapshot.
     pub start_when_ready: bool,
+    pub choose_kind: bool,
+    consumes_staged_move: bool,
+    remember_symlink_policy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,6 +379,30 @@ enum ActionExecution {
     Started,
 }
 
+struct TransferPolicies {
+    collision: OverwritePolicy,
+    symlink_override: Option<crate::filesystem_policy::SymlinkPolicy>,
+}
+
+pub(crate) struct StagedFiles {
+    kind: TransferKind,
+    entries: Vec<FileEntry>,
+    by_path: std::collections::HashMap<PathBuf, usize>,
+}
+
+impl StagedFiles {
+    pub(crate) fn kind_for(&self, entry: &FileEntry) -> Option<TransferKind> {
+        let captured = &self.entries[*self.by_path.get(&entry.path)?];
+        match (&captured.identity, &entry.identity) {
+            (
+                crate::panel::ListingIdentity::Captured(expected),
+                crate::panel::ListingIdentity::Captured(current),
+            ) if expected.same_shallow_binding(current) => Some(self.kind),
+            _ => None,
+        }
+    }
+}
+
 struct CommandCapabilityCache {
     left_path: PathBuf,
     right_path: PathBuf,
@@ -339,7 +417,9 @@ pub struct Workspace {
     pub active: ActivePanel,
     tabs: [tabs::PaneTabs; 2],
     tab_revision: u64,
+    pub(crate) listing_column_presets: [Option<crate::panel::ListingColumnPreset>; 3],
     pub pending_op: Option<PendingOp>,
+    pub(crate) staged_files: Option<StagedFiles>,
     pub safe_state: Option<crate::operation::SafeState>,
     pub durability_profile: crate::operation::DurabilityProfile,
     pub version_retention: crate::operation::VersionRetentionPolicy,
@@ -363,6 +443,7 @@ pub struct Workspace {
     undo: crate::undo::UndoCenter,
     command_capabilities: std::cell::RefCell<Option<CommandCapabilityCache>>,
     pub nav_lock: bool,
+    pub(crate) new_tabs_at_end: bool,
     last_command: Option<Command>,
     /// The cursor entry the preview pane last found nothing to show for (a
     /// folder, or an image the provider declines), so `sync_preview` does
@@ -405,6 +486,21 @@ fn single_selected_file(panel: &PanelState) -> Option<PathBuf> {
     files.next().is_none().then_some(only.path)
 }
 
+/// Prefer the same name across panes, then use the opposite cursor when
+/// that pane has no explicit selection.
+fn diff_counterpart<'a>(panel: &'a PanelState, entry: &FileEntry) -> Option<&'a FileEntry> {
+    panel
+        .entries()
+        .iter()
+        .find(|other| !other.is_dir && other.name_lower == entry.name_lower)
+        .or_else(|| {
+            panel
+                .selection_is_empty()
+                .then(|| panel.cursor_entry().filter(|other| !other.is_dir))
+                .flatten()
+        })
+}
+
 /// Whether a Move would put every entry back in the folder it is in.
 fn moves_within_folder(entries: &[FileEntry], target: &Path) -> bool {
     entries
@@ -436,6 +532,48 @@ fn count_noun(count: usize, singular: &str, plural: &str) -> String {
 
 /// Toast for a link command: the count, plus the first failure's own text
 /// (path and OS error) so the user can see why, not just how many failed.
+fn validate_link_sources(entries: &[FileEntry], target: &Path, kind: LinkKind) -> Result<(), String> {
+    let target_volume = (kind == LinkKind::Hard)
+        .then(|| std::fs::metadata(target).ok())
+        .flatten()
+        .and_then(|metadata| {
+            crate::path_identity::PathIdentity::from_metadata(
+                target.to_path_buf(),
+                &metadata,
+            )
+            .volume
+        });
+    for entry in entries {
+        let current = crate::path_identity::PathIdentity::observe(&entry.path).ok();
+        if !matches!(
+            (&entry.identity, current),
+            (crate::panel::ListingIdentity::Captured(expected), Some(current))
+                if current.exists && expected.same_shallow_binding(&current)
+        ) {
+            return Err(format!(
+                "The source item changed: {}",
+                entry.path.display()
+            ));
+        }
+        if kind == LinkKind::Hard
+            && let crate::panel::ListingIdentity::Captured(identity) = &entry.identity
+        {
+            if identity.kind != Some(crate::path_identity::PathKind::File) {
+                return Err("Hard links require regular files".into());
+            }
+            if let (Some(source), Some(target)) = (identity.volume, target_volume)
+                && source != target
+            {
+                return Err(
+                    "Hard links require the source and destination to be on the same volume"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn link_report_message(noun: (&str, &str), created: usize, errors: &[String]) -> String {
     let created = count_noun(created, noun.0, noun.1);
     match errors {
@@ -720,7 +858,9 @@ impl Workspace {
             active: ActivePanel::Left,
             tabs: Default::default(),
             tab_revision: 0,
+            listing_column_presets: [const { None }; 3],
             pending_op: None,
+            staged_files: None,
             safe_state: None,
             durability_profile: crate::operation::DurabilityProfile::default(),
             version_retention: crate::operation::VersionRetentionPolicy::default(),
@@ -738,6 +878,7 @@ impl Workspace {
             undo: crate::undo::UndoCenter::default(),
             command_capabilities: std::cell::RefCell::new(None),
             nav_lock: false,
+            new_tabs_at_end: false,
             last_command: None,
             preview_declined: None,
             recovery_preparing: None,
@@ -922,12 +1063,7 @@ impl Workspace {
             } else {
                 cursor.filter(|entry| !entry.is_dir)
             };
-            candidate.is_some_and(|entry| {
-                inactive
-                    .entries()
-                    .iter()
-                    .any(|other| !other.is_dir && other.name_lower == entry.name_lower)
-            })
+            candidate.is_some_and(|entry| diff_counterpart(inactive, entry).is_some())
         };
 
         crate::command::CommandContext {
@@ -941,8 +1077,6 @@ impl Workspace {
             can_previous_selected,
             other_entries: inactive.entries().len(),
             listing_entries,
-            cursor_has_extension: cursor
-                .is_some_and(|entry| !entry.is_dir && !entry.extension.is_empty()),
             can_diff,
             ..self.base_command_context(selected_entries, has_transfer_source)
         }
@@ -987,6 +1121,7 @@ impl Workspace {
         let (closable_tabs_left, closable_tabs_right) = self
             .tab_snapshot(self.active)
             .closable_sides(self.active_tab_index(self.active));
+        let duplicate_tabs = self.duplicate_tab_count(self.active);
         let pending_operation = self.pending_op.is_some();
         let transfer_queue_busy = self.has_unfinished_transfer_work();
         let (left_read_only, right_read_only) = self.pane_read_only();
@@ -998,6 +1133,10 @@ impl Workspace {
                 elsewhere => selected_entries.saturating_add(elsewhere),
             },
             selected_entries,
+            has_staged_files: self.staged_files.is_some(),
+            has_staged_copy: self.staged_files.as_ref().is_some_and(|files| {
+                files.kind == TransferKind::Copy
+            }),
             local_selected_entries: active.selected_count(),
             can_save_selection: active.can_save_selection(),
             can_restore_selection: active.can_restore_selection(),
@@ -1009,15 +1148,23 @@ impl Workspace {
             active_tab_protected: self.active_panel_ref().tab_close_protected,
             active_tab_pinned: self.active_panel_ref().tab_pinned_path.is_some(),
             other_tab_count: self.tab_count(self.active.other()),
+            can_show_active_folder_in_other_pane: self
+                .can_show_folder_tab_in_other_pane(self.active, &active.current_path),
             active_tab_index: self.active_tab_index(self.active),
-            duplicate_tabs: self.duplicate_tab_count(self.active),
+            duplicate_tabs,
+            duplicate_tabs_in_either_pane: duplicate_tabs > 0
+                || self.duplicate_tab_count(self.active.other()) > 0,
             closed_tabs: self.closed_tab_count(self.active),
+            other_closed_tabs: self.closed_tab_count(self.active.other()),
             closable_tabs_left,
             closable_tabs_right,
             cursor_entry: cursor.is_some(),
             cursor_selected: cursor.is_some_and(|entry| active.is_selected(&entry.path)),
             cursor_is_dir: cursor.is_some_and(|entry| entry.is_dir),
             cursor_is_file: cursor.is_some_and(|entry| !entry.is_dir),
+            cursor_has_extension: cursor.is_some_and(|entry| {
+                !entry.is_dir && crate::pathname::rename_suffix(&entry.path).is_some()
+            }),
             cursor_is_symlink: cursor.is_some_and(|entry| entry.is_symlink()),
             can_go_up: active.current_path.parent().is_some(),
             can_go_back: active.can_go_back(),
@@ -1084,6 +1231,35 @@ impl Workspace {
         self.active_panel().replace_selection(paths);
     }
 
+    /// Compare both visible selections against the opposite panel's loaded listing.
+    fn select_newer_or_unique_both(&mut self, target: crate::panel::SelectionTarget) {
+        use crate::compare::{CompareCriterion, build_compare_map, select_by_compare};
+        use crate::panel::DirStatus;
+
+        if [&self.left, &self.right].iter().any(|panel| {
+            !matches!(
+                panel.dir_status(),
+                DirStatus::Listed | DirStatus::Empty | DirStatus::HiddenOnly(_)
+            )
+        }) {
+            self.notice("Both folder listings must be available to compare directories".into());
+            return;
+        }
+
+        let left = select_by_compare(
+            self.left.filtered_entries().into_iter(),
+            &build_compare_map(self.right.entries()),
+            CompareCriterion::NewerOrUnique(target),
+        );
+        let right = select_by_compare(
+            self.right.filtered_entries().into_iter(),
+            &build_compare_map(self.left.entries()),
+            CompareCriterion::NewerOrUnique(target),
+        );
+        self.left.replace_selection(left);
+        self.right.replace_selection(right);
+    }
+
     // ── Command dispatch ────────────────────────────────────────────────
 
     /// Shift+Home/End/PageUp/PageDown: select every entry between the
@@ -1141,6 +1317,8 @@ impl Workspace {
                     | Command::GoToTab(_)
                     | Command::CursorPageUp
                     | Command::CursorPageDown
+                    | Command::CursorHalfPageUp
+                    | Command::CursorHalfPageDown
                     | Command::CursorMove(_)
                     | Command::ExtendSelectUp
                     | Command::ExtendSelectDown
@@ -1167,24 +1345,22 @@ impl Workspace {
                 let index = self.active_tab_index(self.active);
                 self.set_tab_close_protection(self.active, index, cmd == Command::ProtectTab);
             }
-            Command::MoveTabLeft | Command::MoveTabRight => {
-                let index = self.active_tab_index(self.active);
-                let target = if cmd == Command::MoveTabLeft {
-                    index.checked_sub(1)
-                } else {
-                    index.checked_add(1)
-                };
-                if let Some(target) = target {
-                    self.move_tab(self.active, index, target);
-                }
-            }
+            Command::MoveTabLeft | Command::MoveTabRight => self.move_active_tab(cmd),
             Command::CloseOtherTabs | Command::CloseTabsLeft | Command::CloseTabsRight => {
-                let anchor = self.active_tab_index(self.active);
-                if cmd == Command::CloseTabsLeft {
-                    self.close_tabs_left(self.active, anchor);
-                } else {
-                    self.close_tab_group(self.active, anchor, cmd == Command::CloseOtherTabs);
-                }
+                self.close_tabs_around_active(cmd)
+            }
+            Command::SortTabsByTitle => {
+                self.sort_tabs(self.active, tabs::TabSort::Title);
+            }
+            Command::GroupProtectedTabs => {
+                self.sort_tabs(self.active, tabs::TabSort::ProtectedFirst);
+            }
+            Command::SortTabsByPath => {
+                self.sort_tabs(self.active, tabs::TabSort::Path);
+            }
+            Command::CloseDuplicateTabsBothPanes => {
+                self.close_duplicate_tabs(ActivePanel::Left);
+                self.close_duplicate_tabs(ActivePanel::Right);
             }
             Command::CloseDuplicateTabs => {
                 self.close_duplicate_tabs(self.active);
@@ -1192,47 +1368,34 @@ impl Workspace {
             Command::NewTab => {
                 self.new_tab(self.active, None);
             }
+            Command::DuplicateActiveTab => {
+                self.duplicate_tab_at(self.active, self.active_tab_index(self.active));
+            }
+            Command::MoveActiveTabToOther => {
+                self.move_tab_to_other(self.active, self.active_tab_index(self.active));
+            }
+            Command::ShowActiveFolderInOtherPane => {
+                self.show_folder_tab_in_other_pane(self.active, self.active_tab_index(self.active));
+            }
+            Command::CopyActiveTabToOther => {
+                self.copy_active_tab_to_other();
+            }
+            Command::CopyOpenTabPaths => self.emit_ui_request(UiRequest::CopyText {
+                text: self.open_tab_paths_for_copy(self.active),
+                label: "folder tab paths".into(),
+            }),
             Command::CopyTabsToOther => {
                 self.copy_tabs_to_other(self.active);
             }
             Command::OpenSelectedFoldersBackgroundTabs => {
-                if let Err(message) = self.open_selected_folders_background() {
-                    self.emit_ui_request(UiRequest::Notice {
-                        message,
-                        error: true,
-                    });
-                }
+                self.open_selected_folders_background_with_notice()
             }
             Command::OpenFolderTab | Command::OpenFolderBackgroundTab => {
-                let path = self
-                    .active_panel_ref()
-                    .cursor_entry()
-                    .filter(|entry| entry.is_dir)
-                    .map(|entry| entry.path.clone());
-                if let Some(path) = path {
-                    if cmd == Command::OpenFolderBackgroundTab {
-                        self.new_background_tab(self.active, path);
-                    } else {
-                        self.new_tab(self.active, Some(path));
-                    }
-                }
+                self.open_cursor_folder_in_tab(cmd)
             }
-            Command::EditPermissions | Command::EditTimestamps => {
-                match self.active_panel_ref().permission_targets() {
-                    Ok(targets) if !targets.is_empty() => {
-                        self.emit_ui_request(if cmd == Command::EditTimestamps {
-                            UiRequest::Timestamps(targets)
-                        } else {
-                            UiRequest::Permissions(targets)
-                        })
-                    }
-                    _ => self.emit_ui_request(UiRequest::Notice {
-                        message:
-                            "The selected items changed. Refresh the panel and select them again"
-                                .into(),
-                        error: true,
-                    }),
-                }
+            Command::EditPermissions | Command::EditTimestamps => self.request_metadata_editor(cmd),
+            Command::ReopenOtherPaneClosedTab => {
+                self.reopen_closed_tab(self.active.other());
             }
             Command::ReopenClosedTab => {
                 self.reopen_closed_tab(self.active);
@@ -1243,47 +1406,19 @@ impl Workspace {
             Command::GoToTab(index) => {
                 self.select_tab(self.active, index);
             }
-            Command::FirstTab | Command::LastTab => {
-                let index = if cmd == Command::FirstTab {
-                    0
-                } else {
-                    self.tab_count(self.active).saturating_sub(1)
-                };
-                self.select_tab(self.active, index);
-            }
+            Command::FirstTab | Command::LastTab => self.select_edge_tab(cmd),
             Command::NextTab => {
                 self.step_tab(self.active, true);
             }
             Command::PreviousTab => {
                 self.step_tab(self.active, false);
             }
-            Command::FocusLeftPanel | Command::FocusRightPanel => {
-                if self.pending_op.is_none() && !self.has_any_pending_ui_modal() {
-                    self.active = if cmd == Command::FocusLeftPanel {
-                        ActivePanel::Left
-                    } else {
-                        ActivePanel::Right
-                    };
-                }
-            }
+            Command::FocusLeftPanel | Command::FocusRightPanel => self.focus_side(cmd),
             Command::SwitchPanel => {
                 self.active = self.active.other();
             }
-            Command::CursorUp => {
-                let panel = self.active_panel();
-                if panel.cursor() > 0 {
-                    panel.set_cursor(panel.cursor() - 1);
-                    panel.set_scroll_to_cursor(true);
-                }
-            }
-            Command::CursorDown => {
-                let panel = self.active_panel();
-                let max = panel.filtered_count();
-                if panel.cursor() < max {
-                    panel.set_cursor(panel.cursor() + 1);
-                    panel.set_scroll_to_cursor(true);
-                }
-            }
+            Command::CursorUp => self.cursor_up(),
+            Command::CursorDown => self.cursor_down(),
             Command::CursorNextSelected | Command::CursorPreviousSelected => {
                 if self.pending_op.is_none() && !self.has_any_pending_ui_modal() {
                     self.active_panel()
@@ -1304,47 +1439,13 @@ impl Workspace {
                 panel.set_cursor(panel.filtered_count());
                 panel.set_scroll_to_cursor(true);
             }
-            Command::CursorPageUp => {
-                let panel = self.active_panel();
-                let page = panel.page_rows().max(1);
-                panel.set_cursor(panel.cursor().saturating_sub(page));
-                panel.set_scroll_to_cursor(true);
-            }
-            Command::CursorPageDown => {
-                let panel = self.active_panel();
-                let page = panel.page_rows().max(1);
-                let max = panel.filtered_count();
-                panel.set_cursor((panel.cursor() + page).min(max));
-                panel.set_scroll_to_cursor(true);
-            }
-            Command::CursorMove(delta) => {
-                let panel = self.active_panel();
-                // A vim count can be up to `i32::MAX`: step in `usize`,
-                // saturating, so a huge count lands on the last row.
-                let max = panel.filtered_count();
-                let step = isize::try_from(delta).unwrap_or(isize::MAX);
-                panel.set_cursor(panel.cursor().saturating_add_signed(step).min(max));
-                panel.set_scroll_to_cursor(true);
-            }
-            Command::ExtendSelectDown => {
-                let panel = self.active_panel();
-                panel.select_cursor();
-                let max = panel.filtered_count();
-                if panel.cursor() < max {
-                    panel.set_cursor(panel.cursor() + 1);
-                }
-                panel.select_cursor();
-                panel.set_scroll_to_cursor(true);
-            }
-            Command::ExtendSelectUp => {
-                let panel = self.active_panel();
-                panel.select_cursor();
-                if panel.cursor() > 1 {
-                    panel.set_cursor(panel.cursor() - 1);
-                }
-                panel.select_cursor();
-                panel.set_scroll_to_cursor(true);
-            }
+            Command::CursorPageUp => self.move_cursor_page(false, false),
+            Command::CursorPageDown => self.move_cursor_page(true, false),
+            Command::CursorHalfPageUp => self.move_cursor_page(false, true),
+            Command::CursorHalfPageDown => self.move_cursor_page(true, true),
+            Command::CursorMove(delta) => self.move_cursor_by(delta),
+            Command::ExtendSelectDown => self.extend_select_down(),
+            Command::ExtendSelectUp => self.extend_select_up(),
             Command::ExtendSelectHome => self.extend_select_to(|_| 1),
             Command::ExtendSelectEnd => self.extend_select_to(|panel| panel.filtered_count()),
             Command::ExtendSelectPageUp => self.extend_select_to(|panel| {
@@ -1356,36 +1457,7 @@ impl Workspace {
             Command::ExtendSelectPageDown => self.extend_select_to(|panel| {
                 (panel.cursor() + panel.page_rows().max(1)).min(panel.filtered_count())
             }),
-            Command::Activate => {
-                // Cursor 0 is the ".." row, real files start at cursor 1.
-                if self.active_panel_ref().cursor() == 0 {
-                    self.active_panel().go_up_preserving_miller();
-                    self.mirror_nav_locked_up();
-                } else if let Some(entry) = {
-                    let panel = self.active_panel_ref();
-                    panel.cursor_entry().cloned()
-                } {
-                    if entry.is_dir {
-                        let name = entry.name.clone();
-                        if self.active_panel_ref().browser_mode()
-                            == crate::panel::BrowserMode::Miller
-                        {
-                            self.active_panel().miller_navigate(entry.path, None);
-                        } else {
-                            self.active_panel().navigate_to(entry.path);
-                        }
-                        self.mirror_nav_locked_enter(&name);
-                    } else if crate::archive::is_supported(&entry.path) {
-                        // Interactive browse stays available; trust gates only
-                        // automatic inspection (search), not explicit open.
-                        self.emit_ui_request(UiRequest::Archive(entry.path));
-                    } else {
-                        self.emit_ui_request(UiRequest::OpenExternal(
-                            crate::ports::OpenRequest::OpenPath(entry.path),
-                        ));
-                    }
-                }
-            }
+            Command::Activate => self.activate_cursor(),
             Command::FollowSymlink => self.follow_symlink(),
             Command::CopySymlinkTarget => self.copy_symlink_target(false),
             Command::CopyResolvedSymlinkTarget => self.copy_symlink_target(true),
@@ -1399,206 +1471,74 @@ impl Workspace {
             Command::JumpForward => {
                 self.active_panel().go_forward();
             }
-            Command::JumpSlot(n) => {
-                if let Some(path) = self.bookmarks.by_slot(n).map(|b| b.path.clone()) {
-                    if path.is_dir() {
-                        self.active_panel().navigate_to(path);
-                    } else {
-                        self.emit_ui_request(UiRequest::Notice {
-                            message: format!("Quick jump {n} is unavailable: {}", path.display()),
-                            error: true,
-                        });
-                    }
-                } else {
-                    self.emit_ui_request(UiRequest::Notice {
-                        message: format!(
-                            "Quick jump {n} is empty: Cmd+Shift+{n} assigns the current folder"
-                        ),
-                        error: false,
-                    });
-                }
-            }
-            Command::AssignSlot(n) => {
-                let dir = self.active_panel_ref().current_path.clone();
-                let previous = self
-                    .bookmarks
-                    .by_slot(n)
-                    .filter(|held| held.path != dir)
-                    .map(|held| held.name.clone());
-                if let Err(message) = self.bookmark_dir(dir.clone()) {
-                    self.emit_ui_request(UiRequest::Notice {
-                        message: message.to_string(),
-                        error: true,
-                    });
-                    return;
-                }
-                self.bookmarks.assign_slot(&dir, n);
-                self.save_bookmarks();
-                let name = self
-                    .bookmarks
-                    .by_path(&dir)
-                    .map_or_else(|| dir.display().to_string(), |b| b.name.clone());
-                self.emit_ui_request(UiRequest::Notice {
-                    message: assign_slot_message(n, &name, previous.as_deref()),
-                    error: false,
-                });
-            }
-            Command::BookmarkSelectedFolders => {
-                let result = self.bookmark_selected_folders();
-                let (message, error) = match result {
-                    Ok(added) => (
-                        format!("Added {added} folder(s) to Favorites; existing entries kept"),
-                        false,
-                    ),
-                    Err(message) => (message, true),
-                };
-                self.emit_ui_request(UiRequest::Notice { message, error });
-            }
-            Command::BookmarkCurrentDir => {
-                // Toggle: bookmark the active directory, or un-bookmark it if it
-                // is already a favorite. The Favorites rail may be hidden, so
-                // say which way it went.
-                let dir = self.active_panel_ref().current_path.clone();
-                let (message, error) = if self.bookmarks.contains(&dir) {
-                    self.bookmarks.remove(&dir);
-                    ("Removed from Favorites", false)
-                } else if let Err(error) = self.bookmark_dir(dir) {
-                    (error, true)
-                } else {
-                    ("Added to Favorites", false)
-                };
-                if !error {
-                    self.save_bookmarks();
-                }
-                self.emit_ui_request(UiRequest::Notice {
-                    message: message.to_string(),
-                    error,
-                });
-            }
+            Command::JumpSlot(n) => self.jump_to_slot(n),
+            Command::AssignSlot(n) => self.assign_slot(n),
+            Command::BookmarkSelectedFolders => self.bookmark_selected_folders_with_notice(),
+            Command::BookmarkCurrentDir => self.toggle_current_dir_bookmark(),
             Command::ToggleSelectHere => {
                 let panel = self.active_panel();
                 if let Some(path) = panel.cursor_entry().map(|entry| entry.path.clone()) {
                     panel.toggle_select(path);
                 }
             }
-            Command::ToggleSelect => {
-                let panel = self.active_panel();
-                if let Some(path) = panel.cursor_entry().map(|entry| entry.path.clone()) {
-                    panel.toggle_select(path);
-                }
-                let max = panel.filtered_count();
-                if panel.cursor() < max {
-                    panel.set_cursor(panel.cursor() + 1);
-                }
-            }
+            Command::ToggleSelect => self.toggle_select_and_advance(),
             Command::MoveIntoCursorFolder => {
                 self.emit_ui_request(UiRequest::TransferIntoCursorFolder(TransferKind::Move))
             }
             Command::CopyIntoCursorFolder => {
                 self.emit_ui_request(UiRequest::TransferIntoCursorFolder(TransferKind::Copy))
             }
-            Command::TogglePreview => {
-                if self.inactive_panel().preview.is_some() {
-                    self.inactive_panel_mut().preview = None;
-                } else {
-                    let (preview, declined) = {
-                        let panel = self.active_panel_ref();
-                        let entry = panel.cursor_entry();
-                        let preview = entry.and_then(panel::make_preview);
-                        // Only an image can be declined; a folder has
-                        // nothing to preview by design.
-                        let declined = entry
-                            .filter(|entry| preview.is_none() && !entry.is_dir)
-                            .map(panel::image_preview_unavailable_message);
-                        (preview, declined)
-                    };
-                    if let Some(message) = declined {
-                        self.emit_ui_request(UiRequest::Notice {
-                            message,
-                            error: true,
-                        });
-                    }
-                    if preview.is_some() {
-                        // Opened from the pane that was showing one (after
-                        // Tab): only one side previews at a time.
-                        self.active_panel().preview = None;
-                    }
-                    self.inactive_panel_mut().preview = preview;
+            Command::TogglePreview => self.toggle_preview_pane(),
+            Command::RequestCopy => self.request_copy(),
+            Command::DuplicateSelection => self.request_duplicate_selection(),
+            Command::RequestMove => self.request_move(),
+            Command::StageFilesForCopy => self.stage_picked_files(TransferKind::Copy),
+            Command::StageFilesForMove => self.stage_picked_files(TransferKind::Move),
+            Command::PasteStagedFiles => self.paste_staged_files(TransferPolicies {
+                collision: OverwritePolicy::from(self.name_policy.collision),
+                symlink_override: None,
+            }),
+            Command::PasteStagedFilesOverwrite => self.paste_staged_files(TransferPolicies {
+                collision: OverwritePolicy::OverwriteAll,
+                symlink_override: None,
+            }),
+            Command::PasteStagedFilesFollowLinks => self.paste_staged_files(TransferPolicies {
+                collision: OverwritePolicy::from(self.name_policy.collision),
+                symlink_override: Some(crate::filesystem_policy::SymlinkPolicy::Follow),
+            }),
+            Command::LinkStagedFiles => self.link_staged_files(LinkKind::Symbolic),
+            Command::RelativeLinkStagedFiles => self.link_staged_files(LinkKind::Relative),
+            Command::HardLinkStagedFiles => self.link_staged_files(LinkKind::Hard),
+            Command::ClearStagedFiles => {
+                if self.pending_op.is_none() {
+                    self.staged_files = None;
                 }
             }
-            Command::RequestCopy => self.request_copy(),
-            Command::RequestMove => self.request_move(),
             Command::CreateDir => self.create_dir(),
             Command::CreateEmptyFile => self.create_empty_file(),
+            Command::BatchCreate => self.emit_ui_request(UiRequest::BatchCreate),
             Command::CreateDirOther => self.create_dir_in_other(),
             Command::RequestDelete => self.request_delete(),
-            Command::BeginRename => {
-                let panel = self.active_panel_ref();
-                if let Some(path) = panel.cursor_entry().map(|entry| entry.path.clone()) {
-                    self.emit_ui_request(UiRequest::Rename(path));
+            Command::BeginRename | Command::BeginRenameKeepExtension => {
+                if let Some(entry) = self.active_panel_ref().cursor_entry() {
+                    let request = if cmd == Command::BeginRename {
+                        UiRequest::Rename(entry.path.clone())
+                    } else if !entry.is_dir && crate::pathname::rename_suffix(&entry.path).is_some() {
+                        UiRequest::RenameKeepExtension(entry.path.clone())
+                    } else {
+                        return;
+                    };
+                    self.emit_ui_request(request);
                 }
             }
-            Command::OpenFolderOtherPane => {
-                if self.pending_op.is_some() {
-                    return;
-                }
-                if let Some(target) = self
-                    .active_panel_ref()
-                    .cursor_entry()
-                    .filter(|entry| entry.is_dir)
-                    .map(|entry| entry.path.clone())
-                {
-                    let other = self.inactive_panel_mut();
-                    other.preview = None;
-                    other.navigate_to(target);
-                }
-            }
-            Command::GoHome | Command::GoRoot => {
-                if self.pending_op.is_some() {
-                    return;
-                }
-                let target = if cmd == Command::GoHome {
-                    dirs::home_dir().filter(|path| path.is_absolute())
-                } else {
-                    let path = &self.active_panel_ref().current_path;
-                    path.is_absolute()
-                        .then(|| path.ancestors().last().map(Path::to_path_buf))
-                        .flatten()
-                };
-                match target {
-                    Some(target) => {
-                        let panel = self.active_panel();
-                        panel.preview = None;
-                        if panel.current_path != target {
-                            panel.navigate_to(target);
-                        }
-                    }
-                    None => self.notice("The requested home or root folder is unavailable".into()),
-                }
-            }
-            Command::EqualizePanels | Command::MatchOtherPane => {
-                if self.pending_op.is_some()
-                    || self.deletes.is_active()
-                    || self.has_any_pending_ui_modal()
-                {
-                    return;
-                }
-                let pull = cmd == Command::MatchOtherPane;
-                let target = if pull {
-                    self.inactive_panel().current_path.clone()
-                } else {
-                    self.active_panel_ref().current_path.clone()
-                };
-                let destination = if pull {
-                    self.active_panel()
-                } else {
-                    self.inactive_panel_mut()
-                };
-                if destination.current_path != target {
-                    destination.preview = None;
-                    destination.navigate_to(target);
-                }
-            }
+            Command::OpenFolderOtherPane => self.open_cursor_folder_in_pane(self.active.other()),
+            Command::OpenFolderInPane(destination) => self.open_cursor_folder_in_pane(destination),
+            Command::SetReturnPoint | Command::GoToReturnPoint => self.folder_return_point(cmd),
+            Command::GoHome | Command::GoRoot => self.go_home_or_root(cmd),
+            Command::EqualizePanels => self.align_panes(self.active.other()),
+            Command::MatchOtherPane => self.align_panes(self.active),
+            Command::MatchPaneToOpposite(destination) => self.align_panes(destination),
+            Command::SwapVisibleTabs => self.swap_visible_tabs(),
             Command::SwapPanels => {
                 std::mem::swap(&mut self.left, &mut self.right);
                 self.tabs.swap(0, 1);
@@ -1611,49 +1551,28 @@ impl Workspace {
             Command::DiffFiles => self.emit_ui_request(UiRequest::DiffFiles),
             Command::DiskTreemap => self.emit_ui_request(UiRequest::DiskTreemap),
             Command::BeginFind => self.emit_ui_request(UiRequest::Find),
-            Command::FindCursorHardlinks => {
+            Command::FindWithPaneFilter | Command::FindInFolderWithPaneFilter => {
                 let panel = self.active_panel_ref();
-                if let Some((device, inode)) = panel
-                    .cursor_entry()
-                    .and_then(crate::panel::FileEntry::regular_file_id)
-                {
-                    self.emit_ui_request(UiRequest::FindIdentity {
-                        root: panel.current_path.clone(),
-                        device,
-                        inode,
+                if crate::panel::filter_is_active(panel.search_query(), &panel.facets()) {
+                    self.emit_ui_request(UiRequest::FindWithPaneFilter {
+                        recursive: cmd == Command::FindWithPaneFilter,
                     });
                 }
             }
+            Command::FindCursorHardlinks => self.find_cursor_hardlinks(),
             Command::FocusFilter => self.emit_ui_request(UiRequest::FocusFilter),
             Command::OpenSavedSearch => self.emit_ui_request(UiRequest::SavedSearch),
             Command::OpenProjectCollections => self.emit_ui_request(UiRequest::ProjectCollections),
+            Command::CopyPathForwardSlash => self.emit_ui_request(UiRequest::CopyPaths(
+                crate::clipboard::PathStyle::FullPathForwardSlash,
+            )),
+            Command::CopyPathBackslash => self.emit_ui_request(UiRequest::CopyPaths(
+                crate::clipboard::PathStyle::FullPathBackslash,
+            )),
             Command::CopyPath => {
                 self.emit_ui_request(UiRequest::CopyPaths(crate::clipboard::PathStyle::FullPath))
             }
-            Command::CopyFileDetails => {
-                let entries = self
-                    .active_panel_ref()
-                    .selected_or_cursor()
-                    .unwrap_or_default();
-                if !entries.is_empty() {
-                    match crate::clipboard::file_details(entries.iter().map(|entry| {
-                        [
-                            entry.name.as_str(),
-                            entry.size_str.as_str(),
-                            entry.modified_str.as_str(),
-                        ]
-                    })) {
-                        Ok(text) => self.emit_ui_request(UiRequest::CopyText {
-                            text,
-                            label: format!("file details for {} item(s)", entries.len()),
-                        }),
-                        Err(message) => self.emit_ui_request(UiRequest::Notice {
-                            message,
-                            error: true,
-                        }),
-                    }
-                }
-            }
+            Command::CopyFileDetails => self.copy_file_details(),
             Command::CopyNameWithoutExtension => {
                 self.emit_ui_request(UiRequest::CopyPaths(
                     crate::clipboard::PathStyle::NameWithoutExtension,
@@ -1662,25 +1581,13 @@ impl Workspace {
             Command::CopyName => {
                 self.emit_ui_request(UiRequest::CopyPaths(crate::clipboard::PathStyle::NameOnly))
             }
-            Command::CopyFolderPath | Command::CopyFolderUrl => {
-                let style = if cmd == Command::CopyFolderUrl {
-                    crate::clipboard::PathStyle::FileUrl
-                } else {
-                    crate::clipboard::PathStyle::FullPath
-                };
-                let text = crate::clipboard::format(
-                    std::slice::from_ref(&self.active_panel_ref().current_path),
-                    style,
-                    None,
-                );
-                let label = if cmd == Command::CopyFolderUrl {
-                    "current folder URL"
-                } else {
-                    "current folder path"
-                }
-                .to_string();
-                self.emit_ui_request(UiRequest::CopyText { text, label });
-            }
+            Command::CopyFolderPath | Command::CopyFolderUrl => self.copy_current_folder(cmd),
+            Command::CopyParentPathWithSeparator => self.emit_ui_request(UiRequest::CopyPaths(
+                crate::clipboard::PathStyle::ParentPathWithSeparator,
+            )),
+            Command::CopyParentFileUrl => self.emit_ui_request(UiRequest::CopyPaths(
+                crate::clipboard::PathStyle::ParentFileUrl,
+            )),
             Command::CopyParentPath => self.emit_ui_request(UiRequest::CopyPaths(
                 crate::clipboard::PathStyle::ParentPath,
             )),
@@ -1702,6 +1609,7 @@ impl Workspace {
             Command::GatherIntoFolder => self.emit_ui_request(UiRequest::GatherIntoFolder),
             Command::BeginGoToPath => self.emit_ui_request(UiRequest::GoToPath),
             Command::OpenTabs => self.emit_ui_request(UiRequest::OpenTabs),
+            Command::OpenClosedTabs => self.emit_ui_request(UiRequest::OpenClosedTabs),
             Command::BeginRecent => self.emit_ui_request(UiRequest::Recent),
             Command::BeginPalette => self.emit_ui_request(UiRequest::Palette),
             Command::Undo => self.emit_ui_request(UiRequest::Undo),
@@ -1710,6 +1618,7 @@ impl Workspace {
             Command::SelectAll => self.active_panel().select_all(),
             Command::InvertSelection => self.active_panel().invert_selection(),
             Command::SelectSameNamed => self.select_same_named(),
+            Command::SelectNewerOrUniqueBoth(target) => self.select_newer_or_unique_both(target),
             Command::SelectOnlyHere => self.select_by_relation(|r| &r.only_here),
             Command::SelectDiffering => self.select_by_relation(|r| &r.differing),
             Command::SelectIdentical => self.select_by_relation(|r| &r.identical),
@@ -1752,6 +1661,53 @@ impl Workspace {
             Command::ShowListView => self
                 .active_panel()
                 .set_browser_mode(crate::panel::BrowserMode::List),
+            Command::ResetListingColumns => {
+                self.active_panel().reset_listing_columns();
+                self.notice("Restored default file list columns".into());
+            }
+            Command::SaveListingColumns(slot) => {
+                let source = self.active_panel_ref().view_config();
+                if let Some(preset) = self.listing_column_presets.get_mut(slot) {
+                    crate::panel::ListingColumnPreset::save(preset, source);
+                    self.notice(format!("Saved file list columns to preset {}", slot + 1));
+                }
+            }
+            Command::ApplyListingColumnsToPaneTabs(slot) => {
+                self.apply_listing_column_preset_to_tabs(self.active, slot);
+            }
+            Command::ApplyListingColumns(slot) | Command::ApplyListingColumnsToBoth(slot) => {
+                if let Some(preset) = self.listing_column_presets.get(slot) {
+                    if let Some(view) = preset.as_ref().map(|preset| preset.view) {
+                        self.active_panel().copy_listing_columns_from(view);
+                        let scope = if matches!(cmd, Command::ApplyListingColumnsToBoth(_)) {
+                            self.inactive_panel_mut().copy_listing_columns_from(view);
+                            " to both panes"
+                        } else {
+                            ""
+                        };
+                        self.notice(format!("Applied file list columns preset {}{scope}", slot + 1));
+                    } else {
+                        self.notice(format!("File list columns preset {} is empty", slot + 1));
+                    }
+                }
+            }
+            Command::CopyListingColumnsToOtherPane => {
+                let source = self.active_panel_ref().view_config();
+                self.inactive_panel_mut().copy_listing_columns_from(source);
+                self.notice("Copied file list columns to the other pane".into());
+            }
+            Command::ToggleExactSizes => {
+                let panel = self.active_panel();
+                panel.toggle_exact_sizes();
+                let exact = panel.view_config().exact_sizes();
+                self.notice(if exact { "File list sizes: exact bytes" } else { "File list sizes: automatic units" }.into());
+            }
+            Command::ToggleAbsoluteDates => {
+                let panel = self.active_panel();
+                panel.toggle_absolute_dates();
+                let absolute = panel.view_config().absolute_dates();
+                self.notice(if absolute { "File list dates: absolute" } else { "File list dates: relative" }.into());
+            }
             Command::ShowIconsView => self
                 .active_panel()
                 .set_browser_mode(crate::panel::BrowserMode::Icons),
@@ -1760,9 +1716,198 @@ impl Workspace {
             Command::ToggleFolderSidebar => self.emit_ui_request(UiRequest::ToggleFolderSidebar),
             Command::OpenReceipts => self.emit_ui_request(UiRequest::OperationHistory),
             Command::OpenRecoveryCenter => self.emit_ui_request(UiRequest::OpenRecoveryCenter),
+            Command::ExcludeCursorFolder
+            | Command::ExcludeCursorFile
+            | Command::ExcludeSelectedNames => {
+                let panel = self.active_panel();
+                let mut facets = panel.facets();
+                let mut files = facets.excluded_names.to_vec();
+                let mut folders = facets.excluded_directories.to_vec();
+                let selected = cmd == Command::ExcludeSelectedNames;
+                let entries = panel
+                    .cursor_entry()
+                    .into_iter()
+                    .filter(|entry| {
+                        !selected && entry.is_dir == (cmd == Command::ExcludeCursorFolder)
+                    })
+                    .chain(
+                        panel
+                            .visible_selected()
+                            .take(if selected { usize::MAX } else { 0 }),
+                    );
+                let mut failure = None;
+                for entry in entries {
+                    let name = &entry.name;
+                    if (entry.is_dir && entry.is_symlink())
+                        || name.contains(['*', '?', '/', ','])
+                        || name.trim() != name
+                    {
+                        failure = Some("A selected name cannot be used as a literal mask");
+                        break;
+                    }
+                    let masks = if entry.is_dir {
+                        &mut folders
+                    } else {
+                        &mut files
+                    };
+                    if !masks.contains(name) {
+                        if masks.len() >= 32 {
+                            failure = Some("Each name mask list can hold up to 32 entries");
+                            break;
+                        }
+                        masks.push(name.clone());
+                    }
+                }
+                if let Some(message) = failure {
+                    self.notice(message.into());
+                } else if files.as_slice() != facets.excluded_names.as_ref()
+                    || folders.as_slice() != facets.excluded_directories.as_ref()
+                {
+                    facets.excluded_names = files.into();
+                    facets.excluded_directories = folders.into();
+                    panel.set_facets(facets);
+                }
+            }
+            Command::FilterBySelectedExtensions | Command::ExcludeSelectedExtensions => {
+                let panel = self.active_panel();
+                let extensions: std::collections::BTreeSet<_> = panel
+                    .visible_selected()
+                    .filter(|entry| !entry.is_dir)
+                    .filter_map(|entry| {
+                        if crate::query::valid_panel_extension(&entry.extension) {
+                            Some(entry.extension.clone())
+                        } else if entry.extension.is_empty() {
+                            Some(crate::query::NO_EXTENSION.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if extensions.len() > 32 {
+                    self.notice("Select files with at most 32 different extensions".into());
+                } else if !extensions.is_empty() {
+                    let mut facets = panel.facets();
+                    if cmd == Command::ExcludeSelectedExtensions {
+                        facets.excluded_extensions = extensions.into_iter().collect();
+                    } else {
+                        facets.extensions = extensions.into_iter().collect();
+                    }
+                    panel.set_facets(facets);
+                }
+            }
+            #[cfg(unix)]
+            Command::FilterByCursorOwner | Command::FilterByCursorGroup => {
+                let panel = self.active_panel();
+                let owner = cmd == Command::FilterByCursorOwner;
+                let id = panel.cursor_entry().and_then(|entry| {
+                    if owner {
+                        entry.owner_uid
+                    } else {
+                        entry.owner_gid
+                    }
+                });
+                if let Some(id) = id {
+                    let mut facets = panel.facets();
+                    if owner {
+                        facets.owner_uid = Some((id, false));
+                    } else {
+                        facets.group_gid = Some((id, false));
+                    }
+                    panel.set_facets(facets);
+                } else {
+                    self.notice("The selected entry has no recorded ownership ID".into());
+                }
+            }
+            #[cfg(unix)]
+            Command::FilterByCursorPermissions => {
+                let panel = self.active_panel();
+                if let Some(mode) = panel.cursor_entry().and_then(FileEntry::lexical_unix_mode) {
+                    let expression = format!("{mode:04o}+{:04o}-", 0o7777 ^ mode);
+                    if let Ok(permissions) = crate::panel::PermissionFacet::parse(&expression) {
+                        let mut facets = panel.facets();
+                        facets.permissions = Some(std::sync::Arc::new(permissions));
+                        panel.set_facets(facets);
+                    }
+                } else {
+                    self.notice("The highlighted entry has no recorded Unix mode".into());
+                }
+            }
+            Command::FilterByCursorExtension
+            | Command::AddCursorExtensionToFilter
+            | Command::ExcludeCursorExtension
+            | Command::AddCursorExtensionToExclusions => {
+                let panel = self.active_panel();
+                if let Some(entry) = panel.cursor_entry()
+                    && !entry.is_dir
+                    && (entry.extension.is_empty()
+                        || crate::query::valid_panel_extension(&entry.extension))
+                {
+                    let mut facets = panel.facets();
+                    let extension = if entry.extension.is_empty() {
+                        crate::query::NO_EXTENSION.to_string()
+                    } else {
+                        entry.extension.clone()
+                    };
+                    let list = if matches!(
+                        cmd,
+                        Command::ExcludeCursorExtension | Command::AddCursorExtensionToExclusions
+                    ) {
+                        &mut facets.excluded_extensions
+                    } else {
+                        &mut facets.extensions
+                    };
+                    if matches!(
+                        cmd,
+                        Command::AddCursorExtensionToFilter
+                            | Command::AddCursorExtensionToExclusions
+                    ) {
+                        if list.contains(&extension) {
+                            return;
+                        }
+                        if list.len() >= 32 {
+                            self.notice("The list already contains 32 extensions".into());
+                            return;
+                        }
+                        let mut extensions = list.to_vec();
+                        extensions.push(extension);
+                        *list = extensions.into();
+                    } else {
+                        *list = vec![extension].into();
+                    }
+                    panel.set_facets(facets);
+                }
+            }
+            Command::FilterByCursorStem => {
+                let panel = self.active_panel();
+                if let Some(entry) = panel.cursor_entry()
+                    && !entry.is_dir
+                    && let Some(stem) = std::path::Path::new(&entry.name)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                {
+                    panel.set_search_query(format!(
+                        r"regex:\A{}(?:\.[^.]*)?\z",
+                        regex::escape(stem),
+                    ));
+                }
+            }
+            Command::TogglePaneFilterPause => self.active_panel().toggle_filter_pause(),
+            Command::ClearPaneFilters => self.active_panel().clear_filters(),
+            Command::CopyFilterToOtherPane => {
+                let source = self.active_panel_ref();
+                let facets = source.facets();
+                if crate::panel::filter_is_active(source.search_query(), &facets) {
+                    let query = source.search_query().to_string();
+                    self.inactive_panel_mut().set_filter(query, facets);
+                }
+            }
+            Command::ResetFolderView => {
+                let outcome = self.active_panel().reset_view_settings();
+                self.emit_ui_request(UiRequest::FolderViewOutcome(outcome));
+            }
             Command::ToggleHidden => {
                 let outcome = self.active_panel().toggle_hidden();
-                self.emit_ui_request(UiRequest::HiddenFilesOutcome(outcome));
+                self.emit_ui_request(UiRequest::FolderViewOutcome(outcome));
             }
             Command::ToggleFoldersByName => {
                 let panel = self.active_panel();
@@ -1788,9 +1933,17 @@ impl Workspace {
                 let on = panel.view_config().natural_name_sort();
                 self.notice(toggle_notice("Natural name sort", on));
             }
+            Command::ShuffleListing => {
+                self.active_panel().shuffle_listing();
+                self.notice("Shuffled file list".into());
+            }
             Command::SortByName
             | Command::SortByStem
+            | Command::SortByNameLength
             | Command::SortBySize
+            | Command::SortByPermissions
+            | Command::SortByOwner
+            | Command::SortByGroup
             | Command::SortByInode
             | Command::SortByHardLinks
             | Command::SortByAllocated
@@ -1799,94 +1952,26 @@ impl Workspace {
             | Command::SortByCreated
             | Command::SortByModified
             | Command::SortByExtension
-            | Command::SortByKind => {
-                let (column, label) = match cmd {
-                    Command::SortByStem => {
-                        (crate::panel::SortColumn::Stem, "name without extension")
-                    }
-                    Command::SortByName => (crate::panel::SortColumn::Name, "name"),
-                    Command::SortByHardLinks => {
-                        (crate::panel::SortColumn::HardLinks, "hard-link count")
-                    }
-                    Command::SortByInode => (crate::panel::SortColumn::Inode, "inode"),
-                    Command::SortByAllocated => {
-                        (crate::panel::SortColumn::Allocated, "allocated size")
-                    }
-                    Command::SortBySize => (crate::panel::SortColumn::Size, "size"),
-                    Command::SortByAccessed => (crate::panel::SortColumn::Accessed, "accessed"),
-                    Command::SortByChanged => {
-                        (crate::panel::SortColumn::Changed, "metadata changed")
-                    }
-                    Command::SortByCreated => (crate::panel::SortColumn::Created, "created"),
-                    Command::SortByModified => (crate::panel::SortColumn::Modified, "modified"),
-                    Command::SortByExtension => (crate::panel::SortColumn::Extension, "extension"),
-                    _ => (crate::panel::SortColumn::Kind, "kind"),
-                };
-                let panel = self.active_panel();
-                panel.set_sort(column);
-                let order = panel.view_config().sort_order();
-                self.notice(sort_notice(label, order));
-            }
-            Command::SelectJunk => {
-                let added = self.active_panel().select_junk();
-                self.notice(smart_select_message(
-                    added,
-                    ("clutter file", "clutter files"),
-                    "No clutter files to select here",
-                ));
-            }
+            | Command::SortByKind => self.sort_active_panel(cmd),
+            Command::SelectJunk => self.select_junk_with_notice(),
             Command::ReverseSort => self.active_panel().reverse_sort(),
-            Command::SelectCursorHardlinks => {
-                let added = self.active_panel().select_cursor_hardlink_group();
-                self.notice(smart_select_message(
-                    added,
-                    ("hard-link group file", "hard-link group files"),
-                    "No more visible hard-link aliases to select",
+            Command::SelectCursorHardlinks => self.select_cursor_hardlinks_with_notice(),
+            Command::SelectLargestAllocated => self.select_largest_allocated_with_notice(),
+            Command::SelectLargest => self.select_largest_with_notice(),
+            Command::SelectLikeCursor => self.select_like_cursor(),
+            Command::SelectLikeSelectedExtensions => {
+                let added = self.active_panel().select_more_with_selected_extensions();
+                self.notice(format!(
+                    "Added {added} visible file(s) with matching extensions"
                 ));
             }
-            Command::SelectLargestAllocated => {
-                let added = self.active_panel().select_largest_allocated(10);
-                self.notice(smart_select_message(
-                    added,
-                    ("file by allocated size", "files by allocated size"),
-                    "No more files to select by allocated size",
-                ));
-            }
-            Command::SelectLargest => {
-                let added = self.active_panel().select_largest(10);
-                self.notice(smart_select_message(
-                    added,
-                    ("large file", "of the largest files"),
-                    "No more large files to select here",
-                ));
-            }
-            Command::SelectLikeCursor => {
-                let ext = self
-                    .active_panel_ref()
-                    .cursor_entry()
-                    .filter(|entry| !entry.is_dir && !entry.extension.is_empty())
-                    .map(|entry| entry.extension.clone());
-                let message = match ext {
-                    Some(ext) => {
-                        let added = self.active_panel().select_same_extension_as_cursor();
-                        let (one, many) = (format!(".{ext} file"), format!(".{ext} files"));
-                        smart_select_message(
-                            added,
-                            (&one, &many),
-                            &format!("No more .{ext} files to select here"),
-                        )
-                    }
-                    None => "Highlight a file with an extension first".to_string(),
-                };
-                self.notice(message);
+
+            Command::SelectLikeSelectedStems => {
+                let added = self.active_panel().select_more_with_selected_stems();
+                self.notice(format!("Added {added} visible file(s) with matching names"));
             }
             Command::SelectSameStem | Command::DeselectSameStem => {
-                let select = matches!(cmd, Command::SelectSameStem);
-                let changed = self.active_panel().change_same_stem_as_cursor(select);
-                self.notice(format!(
-                    "{} {changed} visible file(s) with the cursor's name, ignoring extension",
-                    if select { "Selected" } else { "Deselected" }
-                ));
+                self.change_same_stem_selection(cmd)
             }
             Command::DeselectLikeCursor => {
                 let removed = self.active_panel().deselect_same_extension_as_cursor();
@@ -1895,73 +1980,25 @@ impl Workspace {
                 ));
             }
             Command::InvertVisibleFiles | Command::InvertVisibleFolders => {
-                let folders = cmd == Command::InvertVisibleFolders;
-                let changed = self.active_panel().invert_visible_kind(folders);
-                self.notice(format!(
-                    "Inverted selection for {changed} visible {}",
-                    if folders { "folder(s)" } else { "file(s)" }
-                ));
+                self.invert_visible_kind(cmd)
             }
             Command::DeselectVisibleFiles | Command::DeselectVisibleFolders => {
-                let folders = cmd == Command::DeselectVisibleFolders;
-                let removed = self.active_panel().deselect_visible_kind(folders);
-                self.notice(format!(
-                    "Removed {removed} visible {} from selection",
-                    if folders { "folder(s)" } else { "file(s)" }
-                ));
+                self.deselect_visible_kind(cmd)
             }
             Command::SelectVisibleFiles | Command::SelectVisibleFolders => {
-                let folders = cmd == Command::SelectVisibleFolders;
-                let added = self.active_panel().select_visible_kind(folders);
-                self.notice(format!(
-                    "Added {added} visible {} to selection",
-                    if folders { "folder(s)" } else { "file(s)" }
-                ));
+                self.select_visible_kind(cmd)
             }
-            Command::SelectVisibleSymlinks => {
-                let count = self.active_panel().select_visible_symlinks();
-                self.notice(format!(
-                    "Added {} to selection",
-                    count_noun(count, "visible symbolic link", "visible symbolic links")
-                ));
-            }
-            Command::DeselectVisibleSymlinks => {
-                let count = self.active_panel().deselect_visible_symlinks();
-                self.notice(format!(
-                    "Removed {} from selection",
-                    count_noun(count, "visible symbolic link", "visible symbolic links")
-                ));
-            }
-            Command::InvertVisibleSymlinks => {
-                let count = self.active_panel().invert_visible_symlinks();
-                self.notice(format!(
-                    "Inverted selection for {}",
-                    count_noun(count, "visible symbolic link", "visible symbolic links")
-                ));
-            }
-            Command::SelectEmptyFiles => {
-                let added = self.active_panel().select_empty_files();
-                self.notice(smart_select_message(
-                    added,
-                    ("empty file", "empty files"),
-                    "No empty files to select here",
-                ));
-            }
+            Command::SelectVisibleSymlinks => self.select_visible_symlinks_with_notice(),
+            Command::DeselectVisibleSymlinks => self.deselect_visible_symlinks_with_notice(),
+            Command::InvertVisibleSymlinks => self.invert_visible_symlinks_with_notice(),
+            Command::SelectEmptyFiles => self.select_empty_files_with_notice(),
             Command::CopyListingText => {
                 self.request_listing_copy(crate::listing_export::ListingFormat::Text)
             }
             Command::CopyListingCsv => {
                 self.request_listing_copy(crate::listing_export::ListingFormat::Csv)
             }
-            Command::CopyListingJson => {
-                match crate::listing_report::json(self.active_panel_ref()) {
-                    Ok(text) => self.emit_ui_request(UiRequest::CopyText {
-                        text,
-                        label: "listing as JSON".into(),
-                    }),
-                    Err(error) => self.notice(error),
-                }
-            }
+            Command::CopyListingJson => self.copy_listing_json(),
             Command::CopyListingMarkdown => {
                 self.request_listing_copy(crate::listing_export::ListingFormat::Markdown)
             }
@@ -1972,78 +2009,19 @@ impl Workspace {
             Command::OpenFavorites => self.emit_ui_request(UiRequest::OpenFavorites),
             Command::ImportFavoritesGtk => self.emit_ui_request(UiRequest::ImportFavoritesGtk),
             Command::ExportFavoritesGtk | Command::ExportFavoritesXbel => {
-                let result = if matches!(cmd, Command::ExportFavoritesXbel) {
-                    crate::bookmark_exchange::export_xbel(&self.bookmarks)
-                } else {
-                    crate::bookmark_exchange::export(&self.bookmarks)
-                };
-                match result {
-                    Ok(text) => self.emit_ui_request(UiRequest::CopyText {
-                        text,
-                        label: if matches!(cmd, Command::ExportFavoritesXbel) {
-                            "XBEL bookmarks"
-                        } else {
-                            "GTK bookmarks"
-                        }
-                        .into(),
-                    }),
-                    Err(message) => self.emit_ui_request(UiRequest::Notice {
-                        message,
-                        error: true,
-                    }),
-                }
+                self.export_favorites(cmd)
             }
-            Command::VerifyChecksumList => {
-                if let Some(path) = self
-                    .active_panel_ref()
-                    .cursor_entry()
-                    .filter(|entry| !entry.is_dir)
-                    .map(|entry| entry.path.clone())
-                {
-                    self.emit_ui_request(UiRequest::VerifyChecksumList(path));
-                }
-            }
-            Command::ViewHex => {
-                if let Some(entry) = self
-                    .active_panel_ref()
-                    .cursor_entry()
-                    .filter(|entry| !entry.is_dir && !entry.is_symlink())
-                {
-                    self.emit_ui_request(UiRequest::HexPreview(entry.path.clone()));
-                } else {
-                    self.notice("Hex preview requires a regular file under the cursor".into());
-                }
-            }
+            Command::VerifyChecksumList => self.verify_checksum_list_at_cursor(),
+            Command::ViewHex => self.view_hex_at_cursor(),
             Command::CreateSymlink => self.create_symlinks(),
             Command::CreateRelativeSymlink => {
                 let report = fileops::create_relative_symlinks(self);
                 self.link_notice(("relative symlink", "relative symlinks"), &report);
             }
             Command::CreateHardlink => self.create_hardlinks(),
-            Command::ToggleNavLock => {
-                self.nav_lock = !self.nav_lock;
-                // Back, Forward and quick jumps keep each pane's own history,
-                // so say exactly which moves the other pane follows.
-                self.notice(if self.nav_lock {
-                    "Navigation lock on: the other pane follows Enter and Go Up".to_string()
-                } else {
-                    "Navigation lock off".to_string()
-                });
-            }
+            Command::ToggleNavLock => self.toggle_nav_lock(),
             Command::RepeatLast => {}
-            Command::BrowseArchive => {
-                // The `..` row (or an empty folder) has no entry: it is not
-                // an archive either, so it gets the same hint.
-                match self.active_panel_ref().cursor_entry().cloned() {
-                    Some(entry) if crate::archive::is_supported(&entry.path) => {
-                        self.emit_ui_request(UiRequest::Archive(entry.path));
-                    }
-                    _ => self.emit_ui_request(UiRequest::Notice {
-                        message: "Highlight a ZIP or supported TAR archive first".to_string(),
-                        error: true,
-                    }),
-                }
-            }
+            Command::BrowseArchive => self.browse_archive_at_cursor(),
             Command::SetTrustTrusted => self.set_active_trust(crate::trust::TrustLabel::Trusted),
             Command::SetTrustRestricted => {
                 self.set_active_trust(crate::trust::TrustLabel::Restricted)
@@ -2226,8 +2204,15 @@ impl Workspace {
 
     /// Toast a link command's report: an error only when nothing was made.
     fn link_notice(&mut self, noun: (&str, &str), report: &fileops::LinkReport) {
+        let mut message = link_report_message(noun, report.created, &report.errors);
+        if report.skipped > 0 {
+            message.push_str(&format!(
+                " · {} skipped (name already exists)",
+                report.skipped
+            ));
+        }
         self.emit_ui_request(UiRequest::Notice {
-            message: link_report_message(noun, report.created, &report.errors),
+            message,
             error: !report.errors.is_empty() && report.created == 0,
         });
     }
@@ -2255,6 +2240,24 @@ impl Workspace {
 
     pub fn request_move(&mut self) {
         self.request_transfer(TransferKind::Move);
+    }
+
+    fn request_duplicate_selection(&mut self) {
+        if self.has_any_pending_ui_modal()
+            || !crate::command::availability(
+                Command::DuplicateSelection,
+                &self.action_bar_command_context(),
+            ).enabled
+        {
+            return;
+        }
+        let pane = self.active_panel_ref();
+        let Ok(entries) = pane.selected_or_cursor() else {
+            return;
+        };
+        if !entries.is_empty() {
+            self.stage_duplicate(entries, pane.current_path.clone());
+        }
     }
 
     pub fn request_context_duplicate(
@@ -2294,12 +2297,19 @@ impl Workspace {
             self.notice("This item cannot be duplicated in place".to_string());
             return;
         };
+        self.stage_duplicate(vec![entry], parent);
+    }
+
+    fn stage_duplicate(&mut self, entries: Vec<FileEntry>, destination: PathBuf) {
         let wake = self.active_panel_ref().notify_callback();
         self.stage_transfer_with_policy(
             TransferKind::Copy,
-            vec![entry],
-            parent,
-            OverwritePolicy::KeepBoth,
+            entries,
+            destination,
+            TransferPolicies {
+                collision: OverwritePolicy::KeepBoth,
+                symlink_override: None,
+            },
             true,
             move || {
                 if let Some(wake) = &wake {
@@ -2537,28 +2547,153 @@ impl Workspace {
         Ok(())
     }
 
+    pub(crate) fn staged_file_entries(&self) -> Option<(TransferKind, &[FileEntry])> {
+        self.staged_files
+            .as_ref()
+            .map(|staged| (staged.kind, staged.entries.as_slice()))
+    }
+
+    fn stage_picked_files(&mut self, kind: TransferKind) {
+        if self.pending_op.is_some()
+            || (kind == TransferKind::Move && self.known_active_volume_read_only())
+        {
+            return;
+        }
+        match self.active_panel_ref().picked_entries() {
+            Ok(entries) if !entries.is_empty() => {
+                let action = match kind {
+                    TransferKind::Copy => "copy",
+                    TransferKind::Move => "move",
+                };
+                self.notice(format!("Staged {} item(s) for {action}", entries.len()));
+                let by_path = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| (entry.path.clone(), index))
+                    .collect();
+                self.staged_files = Some(StagedFiles {
+                    kind,
+                    entries,
+                    by_path,
+                });
+            }
+            Ok(_) => {}
+            Err(_) => self.notice("The highlighted item is no longer available".to_string()),
+        }
+    }
+
+    fn paste_staged_files(&mut self, policies: TransferPolicies) {
+        if !self.can_request_transfer() || self.known_active_volume_read_only() {
+            return;
+        }
+        let Some((kind, entries)) = self.staged_file_entries() else {
+            return;
+        };
+        if policies.symlink_override.is_some() && kind != TransferKind::Copy {
+            return;
+        }
+        let target = self.active_panel_ref().current_path.clone();
+        self.request_transfer_entries(kind, entries.to_vec(), target, true, policies);
+        if let Some(PendingOp::Transfer(transfer)) = &mut self.pending_op {
+            transfer.consumes_staged_move = kind == TransferKind::Move;
+        }
+    }
+
+    fn link_staged_files(&mut self, kind: LinkKind) {
+        if !self.can_request_transfer()
+            || self.has_unfinished_transfer_work()
+            || self.known_active_volume_read_only()
+            || (!cfg!(unix) && kind != LinkKind::Hard)
+        {
+            return;
+        }
+        let Some((_, entries)) = self.staged_file_entries() else {
+            return;
+        };
+        let target = self.active_panel_ref().current_path.clone();
+        if !target.is_dir() {
+            self.notice("The destination folder is unavailable".into());
+            return;
+        }
+        if let Err(reason) = validate_link_sources(entries, &target, kind) {
+            self.notice(reason);
+            return;
+        }
+
+        let report = fileops::create_links_at(self, entries.to_vec(), &target, kind, false);
+        let noun = match kind {
+            LinkKind::Symbolic => ("symlink", "symlinks"),
+            LinkKind::Relative => ("relative symlink", "relative symlinks"),
+            LinkKind::Hard => ("hard link", "hard links"),
+        };
+        self.link_notice(noun, &report);
+    }
+
     fn request_transfer(&mut self, kind: TransferKind) {
+        let target = self.inactive_panel().current_path.clone();
+        self.request_transfer_to(kind, target, false);
+    }
+
+    pub(crate) fn request_transfer_to_folder(&mut self, kind: TransferKind, target: PathBuf) {
+        self.request_transfer_to(kind, target, true);
+    }
+
+    fn request_transfer_to(
+        &mut self,
+        kind: TransferKind,
+        target: PathBuf,
+        explicit_destination: bool,
+    ) {
         if !self.can_request_transfer() {
             return;
         }
-        let target = self.inactive_panel().current_path.clone();
         let Ok(entries) = self.active_panel_ref().picked_entries() else {
             return;
         };
+        self.request_transfer_entries(
+            kind,
+            entries,
+            target,
+            explicit_destination,
+            TransferPolicies {
+                collision: OverwritePolicy::from(self.name_policy.collision),
+                symlink_override: None,
+            },
+        );
+    }
+
+    fn request_transfer_entries(
+        &mut self,
+        kind: TransferKind,
+        entries: Vec<FileEntry>,
+        target: PathBuf,
+        explicit_destination: bool,
+        policies: TransferPolicies,
+    ) {
+        if explicit_destination && !target.is_dir() {
+            self.notice("The destination folder is unavailable".to_string());
+            return;
+        }
         if entries.is_empty() {
             return;
         }
-        if kind == TransferKind::Move && moves_within_folder(&entries, &target) {
-            // Every item would "already exist" at its own path; Copy keeps
-            // its conflict sheet, where Keep Both makes duplicates.
+        if (kind == TransferKind::Move || policies.collision == OverwritePolicy::OverwriteAll)
+            && moves_within_folder(&entries, &target)
+        {
+            // These operations would land on the source itself. An ordinary
+            // copy can still create duplicates with Keep Both.
             self.notice(
-                "Both panes show this folder: open the destination in the other pane first"
-                    .to_string(),
+                if explicit_destination {
+                    "The picked items are already in this folder"
+                } else {
+                    "Both panes show this folder: open the destination in the other pane first"
+                }
+                .to_string(),
             );
             return;
         }
         let wake = self.active_panel_ref().notify_callback();
-        self.stage_transfer(kind, entries, target, false, move || {
+        self.stage_transfer_with_policy(kind, entries, target, policies, false, move || {
             if let Some(wake) = &wake {
                 wake();
             }
@@ -2581,7 +2716,10 @@ impl Workspace {
             kind,
             entries,
             target,
-            OverwritePolicy::from(self.name_policy.collision),
+            TransferPolicies {
+                collision: OverwritePolicy::from(self.name_policy.collision),
+                symlink_override: None,
+            },
             auto_start,
             notify,
         );
@@ -2592,10 +2730,12 @@ impl Workspace {
         kind: TransferKind,
         entries: Vec<FileEntry>,
         target: PathBuf,
-        policy: OverwritePolicy,
+        policies: TransferPolicies,
         auto_start: bool,
         notify: impl Fn() + Send + 'static,
     ) {
+        let policy = policies.collision;
+        let symlink_policy = policies.symlink_override.unwrap_or(self.symlink_policy);
         let conflicts = scan::find_conflicts(&entries, &target);
         let flat = scan::pending_flat_list();
         let asks = !conflicts.is_empty() && policy == OverwritePolicy::Ask;
@@ -2603,7 +2743,7 @@ impl Workspace {
             entries.clone(),
             target.clone(),
             flat.clone(),
-            self.symlink_policy,
+            symlink_policy,
             notify,
         );
         let filesystem = filesystem_preflight(&entries, &target, self.name_policy);
@@ -2618,11 +2758,14 @@ impl Workspace {
             durability: self.durability_profile,
             version_retention: self.version_retention,
             name_policy: self.name_policy,
-            symlink_policy: self.symlink_policy,
+            symlink_policy,
             filesystem,
             flat,
             space: TransferSpaceState::Pending { generation },
             start_when_ready: auto_start && !asks,
+            choose_kind: false,
+            consumes_staged_move: false,
+            remember_symlink_policy: policies.symlink_override.is_none(),
         }));
     }
 
@@ -2641,6 +2784,10 @@ impl Workspace {
             symlink_policy: self.symlink_policy,
             ..TransferSpec::new(kind, entries, target)
         }
+    }
+
+    pub(crate) fn free_space_port(&self) -> std::sync::Arc<dyn crate::ports::FreeSpacePort> {
+        std::sync::Arc::clone(&self.free_space_port)
     }
 
     fn start_space_probe(
@@ -2823,6 +2970,92 @@ impl Workspace {
         true
     }
 
+    pub(crate) fn create_reviewed_drop_links(
+        &mut self,
+        kind: LinkKind,
+        skip_existing: bool,
+    ) -> Result<(), String> {
+        let Some(PendingOp::Transfer(transfer)) = &self.pending_op else {
+            return Err("No dropped items are awaiting confirmation".into());
+        };
+        if (!cfg!(unix) && kind != LinkKind::Hard)
+            || !transfer.choose_kind
+            || transfer.start_when_ready
+        {
+            return Err("Links are unavailable for this drop".into());
+        }
+        if let Some(reason) = self.mutation_block_reason("creating links") {
+            return Err(reason);
+        }
+        if self.has_unfinished_transfer_work() || !transfer.target.is_dir() {
+            return Err("The destination is unavailable or another transfer is running".into());
+        }
+        validate_link_sources(&transfer.entries, &transfer.target, kind)?;
+        let entries = transfer.entries.clone();
+        let target = transfer.target.clone();
+        self.dismiss_pending_op();
+        let report = fileops::create_links_at(self, entries, &target, kind, skip_existing);
+        let noun = if kind == LinkKind::Hard {
+            ("hard link", "hard links")
+        } else {
+            ("symlink", "symlinks")
+        };
+        self.link_notice(noun, &report);
+        Ok(())
+    }
+
+    pub(crate) fn set_reviewed_drop_kind(
+        &mut self,
+        kind: TransferKind,
+    ) -> Result<bool, &'static str> {
+        let Some(PendingOp::Transfer(transfer)) = &mut self.pending_op else {
+            return Ok(false);
+        };
+        if !transfer.choose_kind || transfer.start_when_ready || transfer.kind == kind {
+            return Ok(false);
+        }
+        if kind == TransferKind::Move && moves_within_folder(&transfer.entries, &transfer.target) {
+            return Err("The dropped items are already in this folder");
+        }
+        transfer.kind = kind;
+        transfer.method = CopyMethod::Native;
+        Ok(true)
+    }
+
+    pub(crate) fn set_pending_transfer_destination(
+        &mut self,
+        target: PathBuf,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<bool, &'static str> {
+        let Some(PendingOp::Transfer(transfer)) = &mut self.pending_op else {
+            return Ok(false);
+        };
+        if transfer.start_when_ready || transfer.target == target {
+            return Ok(false);
+        }
+        if !target.is_absolute() || !target.is_dir() {
+            return Err("Choose an existing absolute folder");
+        }
+        if transfer.kind == TransferKind::Move && moves_within_folder(&transfer.entries, &target) {
+            return Err("The picked items are already in this folder");
+        }
+        transfer.conflicts = scan::find_conflicts(&transfer.entries, &target);
+        transfer.filesystem =
+            filesystem_preflight(&transfer.entries, &target, transfer.name_policy);
+        transfer.target = target.clone();
+        transfer.policy = OverwritePolicy::Ask;
+        transfer.expectations.clear();
+        transfer.flat = scan::pending_flat_list();
+        let entries = transfer.entries.clone();
+        let flat = transfer.flat.clone();
+        let symlink_policy = transfer.symlink_policy;
+        let generation = self.start_space_probe(entries, target, flat, symlink_policy, notify);
+        if let Some(PendingOp::Transfer(transfer)) = &mut self.pending_op {
+            transfer.space = TransferSpaceState::Pending { generation };
+        }
+        Ok(true)
+    }
+
     pub fn set_pending_symlink_policy(
         &mut self,
         policy: crate::filesystem_policy::SymlinkPolicy,
@@ -2920,7 +3153,9 @@ impl Workspace {
         self.durability_profile = t.durability;
         self.version_retention = t.version_retention;
         self.name_policy = t.name_policy;
-        self.symlink_policy = t.symlink_policy;
+        if t.remember_symlink_policy {
+            self.symlink_policy = t.symlink_policy;
+        }
         let preflight_bytes = t.need_bytes();
         // A Move is undoable, promoted onto the history stack when it finishes
         // cleanly (see `poll_transfer`); a Copy records no history.
@@ -2943,6 +3178,9 @@ impl Workspace {
             ..TransferSpec::new(t.kind, t.entries, t.target)
         };
         self.enqueue_only(spec, undo);
+        if t.consumes_staged_move {
+            self.staged_files = None;
+        }
         self.pump_queue(notify);
     }
 
@@ -3440,6 +3678,39 @@ impl Workspace {
                 added += 1;
             }
         }
+        self.save_added_favorites(next, added)
+    }
+
+    pub(crate) fn bookmark_folder(&mut self, path: PathBuf) -> Result<usize, String> {
+        self.bookmark_folders([path])
+    }
+
+    pub(crate) fn bookmark_folders(
+        &mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<usize, String> {
+        let mut next = self.bookmarks.clone();
+        let mut added = 0;
+        for path in paths {
+            if next.contains(&path) {
+                continue;
+            }
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_str();
+            let Some(name) = name.filter(|name| {
+                path.is_absolute() && path.to_str().is_some() && crate::bookmarks::valid_name(name)
+            }) else {
+                return Err("This folder name or path cannot be saved in Favorites".into());
+            };
+            added += usize::from(next.add(name.to_owned(), path));
+        }
+        self.save_added_favorites(next, added)
+    }
+
+    fn save_added_favorites(
+        &mut self,
+        next: crate::bookmarks::Bookmarks,
+        added: usize,
+    ) -> Result<usize, String> {
         if added == 0 {
             return Ok(0);
         }
@@ -3451,7 +3722,7 @@ impl Workspace {
                 Ok(added)
             }
             Err(error) => {
-                let message = format!("Could not save selected favorites: {error:?}");
+                let message = format!("Could not save favorites: {error:?}");
                 crate::persistence::report_save("Bookmarks", Err(error));
                 Err(message)
             }
@@ -3476,6 +3747,53 @@ impl Workspace {
             }
             Err(error) => {
                 let message = format!("Could not save sorted favorites: {error:?}");
+                crate::persistence::report_save("Bookmarks", Err(error));
+                Err(message)
+            }
+        }
+    }
+
+    pub(crate) fn reorder_favorite(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        after: bool,
+    ) -> Result<bool, String> {
+        let Some(from) = self
+            .bookmarks
+            .items
+            .iter()
+            .position(|item| item.path == source)
+        else {
+            return Ok(false);
+        };
+        let Some(target) = self
+            .bookmarks
+            .items
+            .iter()
+            .position(|item| item.path == target)
+        else {
+            return Ok(false);
+        };
+        if from == target {
+            return Ok(false);
+        }
+        let insertion = target + usize::from(after);
+        let to = insertion - usize::from(from < insertion);
+        if from == to {
+            return Ok(false);
+        }
+        let mut next = self.bookmarks.clone();
+        next.reorder(from, to);
+        match crate::bookmarks::save_with(self.persistence.as_ref(), &next, &mut self.bookmark_gate)
+        {
+            Ok(outcome) => {
+                crate::persistence::report_save("Bookmarks", Ok(outcome));
+                self.bookmarks = next;
+                Ok(true)
+            }
+            Err(error) => {
+                let message = format!("Could not save reordered favorites: {error:?}");
                 crate::persistence::report_save("Bookmarks", Err(error));
                 Err(message)
             }
@@ -3531,6 +3849,10 @@ impl Workspace {
     /// asynchronously through their controller poll methods.
     pub fn confirm_pending_op(&mut self, notify: impl Fn() + Send + 'static) -> bool {
         fileops::confirm_pending_op(self, notify)
+    }
+
+    pub(crate) fn create_file_from_template(&mut self, template: &std::path::Path) {
+        fileops::create_file_from_template(self, template)
     }
 
     pub fn create_empty_file(&mut self) {
@@ -3893,6 +4215,62 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn show_disk_usage_result(
+        &mut self,
+        side: ActivePanel,
+        path: &Path,
+        is_dir: bool,
+    ) -> bool {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if is_dir {
+            return metadata.is_dir()
+                && self.open_folder_at(side, path, FavoriteTarget::CurrentPanel);
+        }
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        if !metadata.is_file() || !self.open_folder_at(side, parent, FavoriteTarget::CurrentPanel) {
+            return false;
+        }
+        let panel = match side {
+            ActivePanel::Left => &mut self.left,
+            ActivePanel::Right => &mut self.right,
+        };
+        panel.clear_filters();
+        if name.as_encoded_bytes().starts_with(b".") && !panel.show_hidden() {
+            let _ = panel.toggle_hidden();
+        }
+        panel.focus_child_path(path.to_path_buf());
+        true
+    }
+
+    pub(crate) fn reveal_typed_path(&mut self, side: ActivePanel, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        if !parent.is_dir()
+            || std::fs::symlink_metadata(path).is_err()
+            || !self.open_folder_at(side, parent, FavoriteTarget::CurrentPanel)
+        {
+            return false;
+        }
+        let panel = match side {
+            ActivePanel::Left => &mut self.left,
+            ActivePanel::Right => &mut self.right,
+        };
+        panel.clear_filters();
+        if name.starts_with('.') && !panel.show_hidden() {
+            let _ = panel.toggle_hidden();
+        }
+        panel.focus_child(name.to_owned());
+        true
+    }
+
     /// Reveal `path` in the active panel: navigate to its parent folder and put
     /// the cursor on it (used by find results).
     pub fn reveal(&mut self, path: &Path) {
@@ -3910,45 +4288,30 @@ impl Workspace {
 
     // ── Diff ────────────────────────────────────────────────────────────
 
-    /// Pick the file pair to diff: two selected files in the active panel (in
-    /// the panel's order), one selected file in each panel, or one active file
-    /// paired with a same-named file in the other panel. Returns `None` when
-    /// no sensible pair exists, including when more than two files are
-    /// selected.
+    /// Pick two selected active files, one selected file per pane, or a file
+    /// paired with the same name or cursor file in the opposite pane.
     pub fn diff_targets(&self) -> Option<(PathBuf, PathBuf)> {
         let active = self.active_panel_ref();
-        let files: Vec<PathBuf> = active
+        let inactive = self.inactive_panel();
+        let files: Vec<_> = active
             .selected_entries()
             .into_iter()
-            .filter(|e| !e.is_dir)
-            .map(|e| e.path)
+            .filter(|entry| !entry.is_dir)
             .collect();
-        match files.len() {
-            2 => return Some((files[0].clone(), files[1].clone())),
-            3.. => return None,
-            1 => {
-                if let Some(other) = single_selected_file(self.inactive_panel()) {
-                    return Some((other, files[0].clone()));
-                }
+        match files.as_slice() {
+            [first, second] => Some((first.path.clone(), second.path.clone())),
+            [only] => {
+                let other = single_selected_file(inactive)
+                    .or_else(|| diff_counterpart(inactive, only).map(|entry| entry.path.clone()))?;
+                Some((other, only.path.clone()))
             }
-            0 => {}
+            [] => {
+                let entry = active.cursor_entry().filter(|entry| !entry.is_dir)?;
+                let other = diff_counterpart(inactive, entry)?;
+                Some((other.path.clone(), entry.path.clone()))
+            }
+            _ => None,
         }
-        // One file (selected, else under the cursor) vs the same name opposite.
-        let one = if files.len() == 1 {
-            files.into_iter().next()
-        } else {
-            active
-                .cursor_entry()
-                .filter(|e| !e.is_dir)
-                .map(|e| e.path.clone())
-        }?;
-        let name = one.file_name()?.to_string_lossy().to_lowercase();
-        let other = self
-            .inactive_panel()
-            .entries()
-            .iter()
-            .find(|e| !e.is_dir && e.name_lower == name)?;
-        Some((other.path.clone(), one))
     }
 
     // ── Directory sync ──────────────────────────────────────────────────
@@ -3996,7 +4359,13 @@ impl Workspace {
         if self.mutation_commits_blocked() {
             return;
         }
-        self.enqueue_sync_between(actions, left_dir, right_dir, notify);
+        self.enqueue_sync_between(
+            actions,
+            left_dir,
+            right_dir,
+            OverwritePolicy::OverwriteAll,
+            notify,
+        );
     }
 
     /// Revalidate every fail-closed sync guard before the first transfer is
@@ -4011,10 +4380,20 @@ impl Workspace {
         }
         let assessment = crate::sync_guard::validate(&plan)?;
         self.sync_guard_policy = plan.guard.clone();
+        let overwrite = match plan.policy {
+            crate::sync::SyncPolicy::ExistingLeftToRight
+            | crate::sync::SyncPolicy::ExistingRightToLeft => OverwritePolicy::OverwriteExisting,
+            crate::sync::SyncPolicy::MissingLeftToRight
+            | crate::sync::SyncPolicy::MissingRightToLeft => OverwritePolicy::SkipAll,
+            crate::sync::SyncPolicy::NewerLeftToRight
+            | crate::sync::SyncPolicy::NewerRightToLeft => OverwritePolicy::OverwriteOlder,
+            _ => OverwritePolicy::OverwriteAll,
+        };
         self.enqueue_sync_between(
             plan.actions,
             &plan.stamp.left_root,
             &plan.stamp.right_root,
+            overwrite,
             notify,
         );
         Ok(assessment)
@@ -4034,6 +4413,7 @@ impl Workspace {
         actions: &[crate::sync::SyncAction],
         left_dir: &Path,
         right_dir: &Path,
+        overwrite: OverwritePolicy,
         notify: impl Fn() + Send + 'static,
     ) {
         use crate::sync::SyncDirection;
@@ -4080,17 +4460,12 @@ impl Workspace {
             self.enqueue_copy_grouped(
                 to_right,
                 right_dir.to_path_buf(),
-                OverwritePolicy::OverwriteAll,
+                overwrite,
                 Some(group_id.clone()),
             );
         }
         if !to_left.is_empty() {
-            self.enqueue_copy_grouped(
-                to_left,
-                left_dir.to_path_buf(),
-                OverwritePolicy::OverwriteAll,
-                Some(group_id),
-            );
+            self.enqueue_copy_grouped(to_left, left_dir.to_path_buf(), overwrite, Some(group_id));
         }
         self.pump_queue(notify);
     }
@@ -4134,6 +4509,50 @@ impl Workspace {
 
     // ── Preview ─────────────────────────────────────────────────────────
 
+    pub(crate) fn preview_typed_file(
+        &mut self,
+        source: ActivePanel,
+        path: PathBuf,
+    ) -> Result<(), String> {
+        let metadata = std::fs::metadata(&path)
+            .ok()
+            .filter(|metadata| path.is_absolute() && metadata.is_file())
+            .ok_or("The file is no longer available")?;
+        let entry = FileEntry::from_meta(path, &metadata).ok_or("The file has no previewable name")?;
+        let preview = panel::make_preview(&entry)
+            .ok_or_else(|| panel::image_preview_unavailable_message(&entry))?;
+        self.pin_typed_preview(source, preview);
+        Ok(())
+    }
+
+    pub(crate) fn preview_search_match(
+        &mut self,
+        source: ActivePanel,
+        expected: crate::panel::PreviewIdentity,
+    ) -> Result<(), String> {
+        let metadata = std::fs::symlink_metadata(&expected.path)
+            .ok()
+            .filter(|metadata| expected.path.is_absolute() && metadata.is_file())
+            .ok_or("The search result is no longer available")?;
+        if metadata.len() != expected.size || metadata.modified().ok() != expected.modified {
+            return Err("The file changed after the search. Run the search again.".into());
+        }
+        self.pin_typed_preview(source, PreviewContent::Pending(expected));
+        Ok(())
+    }
+
+    fn pin_typed_preview(&mut self, source: ActivePanel, preview: PreviewContent) {
+        let (source, target) = match source {
+            ActivePanel::Left => (&mut self.left, &mut self.right),
+            ActivePanel::Right => (&mut self.right, &mut self.left),
+        };
+        source.preview = None;
+        source.preview_pinned = false;
+        target.preview = Some(preview);
+        target.preview_pinned = true;
+        self.preview_declined = None;
+    }
+
     /// Keep the preview (shown in the opposite panel) in sync with the
     /// cursor. The preview is cached by path: while the cursor stays on
     /// the same file nothing touches the filesystem.
@@ -4152,6 +4571,9 @@ impl Workspace {
             if let Some(updated) = refreshed_info(source, card) {
                 **card = updated;
             }
+            return;
+        }
+        if target.preview_pinned {
             return;
         }
         let Some(entry) = source.cursor_entry() else {
@@ -4216,7 +4638,9 @@ impl Workspace {
         let card = panel::make_info(&entry, dir_size, children);
         // Only one side shows a preview/info pane at a time.
         self.active_panel().preview = None;
-        self.inactive_panel_mut().preview = Some(PreviewContent::Info(Box::new(card)));
+        let target = self.inactive_panel_mut();
+        target.preview_pinned = false;
+        target.preview = Some(PreviewContent::Info(Box::new(card)));
     }
 
     // ── Drag and drop ───────────────────────────────────────────────────
@@ -4233,6 +4657,10 @@ impl Workspace {
 
     /// Complete a drag using its announced effect. Option-drag copies; the
     /// default and keyboard equivalent move. Both share identical preflight.
+    pub(crate) fn review_dragged_transfer(&mut self, notify: impl Fn() + Send + 'static) {
+        fileops::stage_dropped_transfer(self, TransferKind::Copy, true, notify);
+    }
+
     pub fn drop_dragged_as(&mut self, kind: TransferKind, notify: impl Fn() + Send + 'static) {
         fileops::drop_dragged_as(self, kind, notify)
     }

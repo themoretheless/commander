@@ -5,7 +5,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
-const MAX_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 10_000;
 
 #[derive(Debug, PartialEq, Eq)]

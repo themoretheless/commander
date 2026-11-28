@@ -5,10 +5,12 @@ use std::sync::Arc;
 #[derive(Clone, Default)]
 pub struct PreviewLines {
     content: Option<std::sync::Arc<str>>,
+    display_content: Option<Arc<str>>,
     galley: Option<Arc<Galley>>,
     rows: std::sync::Arc<Vec<Rect>>,
     count: usize,
     input: String,
+    copy_range: String,
     error: bool,
     reveal: Option<usize>,
     #[cfg(any(test, feature = "visual-qa"))]
@@ -22,20 +24,35 @@ impl PreviewLines {
         let mut state = ui
             .ctx()
             .data(|data| data.get_temp::<Self>(id).unwrap_or_default());
-        state.bind_content(content);
+        state.bind(content, true);
         state
     }
 
     /// Bind caller-owned content without retaining this state in egui memory.
     pub fn bind_content(&mut self, content: &Arc<str>) {
+        self.bind(content, false);
+    }
+
+    fn bind(&mut self, content: &Arc<str>, normalize: bool) {
         if self
             .content
             .as_ref()
             .is_none_or(|old| !std::sync::Arc::ptr_eq(old, content))
         {
-            self.count = content.bytes().filter(|&byte| byte == b'\n').count() + 1;
+            self.display_content = normalize
+                .then(|| normalize_source_line_endings(content))
+                .flatten();
+            self.count = self
+                .display_content
+                .as_deref()
+                .unwrap_or(content)
+                .bytes()
+                .filter(|&byte| byte == b'\n')
+                .count()
+                + 1;
             self.content = Some(content.clone());
             self.input.clear();
+            self.copy_range.clear();
             self.error = false;
             self.reveal = None;
             self.galley = None;
@@ -46,6 +63,10 @@ impl PreviewLines {
                 self.revealed_visible = false;
             }
         }
+    }
+
+    pub fn display_content(&self) -> Option<&Arc<str>> {
+        self.display_content.as_ref()
     }
 
     #[cfg(any(test, feature = "visual-qa"))]
@@ -67,6 +88,14 @@ impl PreviewLines {
         ui.fonts_mut(|fonts| fonts.glyph_width(&egui::FontId::monospace(font_size), '0'))
             * digits as f32
             + 16.0
+    }
+
+    pub fn go_to_line(&mut self, line: usize) -> bool {
+        self.error = !(1..=self.count).contains(&line);
+        if !self.error {
+            self.reveal = Some(line - 1);
+        }
+        !self.error
     }
 
     pub fn toolbar(&mut self, ui: &mut Ui, id: Id) {
@@ -100,9 +129,8 @@ impl PreviewLines {
             });
             if go.clicked() || enter {
                 match self.input.trim().parse::<usize>() {
-                    Ok(line) if (1..=self.count).contains(&line) => {
-                        self.reveal = Some(line - 1);
-                        self.error = false;
+                    Ok(line) => {
+                        self.go_to_line(line);
                     }
                     _ => self.error = true,
                 }
@@ -114,6 +142,37 @@ impl PreviewLines {
                 );
             }
         });
+    }
+
+    pub fn copy_range_control(&mut self, ui: &mut Ui) -> Option<Arc<str>> {
+        let button = ui.button("Copy line range");
+        egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.copy_range)
+                        .hint_text("Line or range, e.g. 12-20")
+                        .char_limit(32),
+                );
+                let range = parse_line_range(&self.copy_range, self.count);
+                if range.is_none() && !self.copy_range.is_empty() {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("Enter lines 1–{}", self.count),
+                    );
+                }
+                if ui
+                    .add_enabled(range.is_some(), egui::Button::new("Copy lines"))
+                    .clicked()
+                    && let (Some((first, last)), Some(content)) = (range, &self.content)
+                {
+                    ui.close();
+                    let displayed = self.display_content.as_deref().unwrap_or(content);
+                    return Some(Arc::from(&content[line_range(displayed, first, last)]));
+                }
+                None
+            })
+            .and_then(|response| response.inner)
     }
 
     pub fn update_layout(&mut self, galley: &Arc<Galley>) {
@@ -195,6 +254,44 @@ impl PreviewLines {
     pub fn save(self, ui: &Ui, id: Id) {
         ui.ctx().data_mut(|data| data.insert_temp(id, self));
     }
+}
+
+fn parse_line_range(input: &str, count: usize) -> Option<(usize, usize)> {
+    let (first, last) = input.split_once('-').unwrap_or((input, input));
+    let first: usize = first.trim().parse().ok()?;
+    let last: usize = last.trim().parse().ok()?;
+    (first > 0 && first <= last && last <= count).then_some((first, last))
+}
+
+// egui breaks rows at LF. Replace lone CR for layout, preserving byte offsets
+// so copied ranges can still be sliced from the original source.
+fn normalize_source_line_endings(content: &str) -> Option<Arc<str>> {
+    let bytes = content.as_bytes();
+    let lone_cr = |offset: usize| bytes[offset] == b'\r' && bytes.get(offset + 1) != Some(&b'\n');
+    let first = (0..bytes.len()).find(|&offset| lone_cr(offset))?;
+    let mut normalized = bytes.to_vec();
+    for (offset, byte) in normalized.iter_mut().enumerate().skip(first) {
+        if lone_cr(offset) {
+            *byte = b'\n';
+        }
+    }
+    Some(String::from_utf8(normalized).expect("ASCII substitutions preserve UTF-8").into())
+}
+
+fn line_range(content: &str, first: usize, last: usize) -> std::ops::Range<usize> {
+    let mut start = 0;
+    let mut end = content.len();
+    for (index, (offset, _)) in content.match_indices('\n').enumerate() {
+        let line = index + 1;
+        if line + 1 == first {
+            start = offset + 1;
+        }
+        if line == last {
+            end = offset + 1;
+            break;
+        }
+    }
+    start..end
 }
 
 #[cfg(test)]
@@ -305,5 +402,26 @@ mod tests {
             assert_eq!(changed.count, 1);
             assert!(changed.input.is_empty());
         }));
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn copying_a_line_range_preserves_unicode_empty_lines_and_original_endings() {
+        let text = "α\r\n\rβ\nlast";
+        let displayed = normalize_source_line_endings(text).expect("mixed endings");
+        assert_eq!(&*displayed, "α\r\n\nβ\nlast");
+        assert!(normalize_source_line_endings(&displayed).is_none());
+        assert_eq!(parse_line_range(" 2 - 3 ", 4), Some((2, 3)));
+        assert_eq!(parse_line_range("4", 4), Some((4, 4)));
+        assert_eq!(&text[line_range(&displayed, 2, 3)], "\rβ\n");
+        assert_eq!(&text[line_range(&displayed, 4, 4)], "last");
+        assert_eq!(&"one\n"[line_range("one\n", 2, 2)], "");
+        for invalid in ["0", "3-1", "2-5", "2-", "3-4-5"] {
+            assert!(parse_line_range(invalid, 4).is_none());
+        }
     }
 }

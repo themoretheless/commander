@@ -358,7 +358,65 @@ impl App {
         Self::mark_modal_opened(ctx, UiModal::RunCommand);
     }
 
+    fn poll_command_export(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+
+        let Some(receiver) = &self.command_export_receiver else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("The command report writer stopped".into()),
+            Err(TryRecvError::Empty) => return,
+        };
+        self.command_export_receiver = None;
+        match result {
+            Ok(path) => {
+                self.toast(
+                    ctx,
+                    crate::toasts::ToastKind::Info,
+                    format!("Saved command output to {}", path.display()),
+                    false,
+                );
+                self.last_command_export = Some(path);
+            }
+            Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
+        }
+    }
+
+    fn start_command_export(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        text: std::sync::Arc<str>,
+        numbered: bool,
+    ) {
+        if let Some(error) = self.ws.mutation_block_reason("saving command output") {
+            self.toast(ctx, crate::toasts::ToastKind::Error, error, false);
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let wake = ctx.clone();
+        match std::thread::Builder::new()
+            .name("command-export".into())
+            .spawn(move || {
+                let result = super::report_export::save_new(&path, text.as_bytes(), numbered)
+                    .map_err(|error| format!("Could not save {}: {error}", path.display()));
+                let _ = sender.send(result);
+                wake.request_repaint();
+            }) {
+            Ok(_) => self.command_export_receiver = Some(receiver),
+            Err(error) => self.toast(
+                ctx,
+                crate::toasts::ToastKind::Error,
+                format!("Could not start report writer: {error}"),
+                false,
+            ),
+        }
+    }
+
     pub(crate) fn show_run_command_dialog(&mut self, ctx: &egui::Context) {
+        self.poll_command_export(ctx);
         let just_opened = Self::take_modal_opened(ctx, UiModal::RunCommand);
         let escape_requested = self.take_escape_request(crate::accessibility::EscapeRoute::Modal(
             crate::accessibility::ModalSurface::RunCommand,
@@ -394,6 +452,12 @@ impl App {
 
         let exchange_snapshot = self.command_templates_mut().clone();
         let mut report_copy = None;
+        let mut report_save = None;
+        let mut copy_saved_path = None;
+        let mut reveal_saved_report = None;
+        let saving_report = self.command_export_receiver.is_some();
+        let mut output_copy = None;
+        let mut search_save = None;
         let mut exchange_copy = None;
         let mut exchange_import = false;
         let state = self.ui.modals.run_command.as_mut().unwrap();
@@ -647,6 +711,43 @@ impl App {
                             ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new(("run-copy",format.key())),response.rect));
                         }
                     });
+                    ui.collapsing("Save output to file", |ui| {
+                        let id = egui::Id::new(("command-report-path", state.scroll_nonce));
+                        let mut input = ui.ctx().data(|data| data.get_temp::<String>(id)).unwrap_or_default();
+                        ui.add(egui::TextEdit::singleline(&mut input).hint_text("File name or absolute path"));
+                        ui.ctx().data_mut(|data| data.insert_temp(id, input.clone()));
+                        ui.horizontal_wrapped(|ui| {
+                            for format in crate::command_report::Format::ALL {
+                                let (label, filename) = format.save_name();
+                                let target = if input.is_empty() { filename } else { &input };
+                                let path = super::report_export::destination(target, Some(opening.dir()));
+                                let has_output = match format {
+                                    crate::command_report::Format::Stdout => !output.stdout.is_empty(),
+                                    crate::command_report::Format::Stderr => !output.stderr.is_empty(),
+                                    _ => true,
+                                };
+                                if ui.add_enabled(!saving_report && has_output && path.is_some(), egui::Button::new(label)).clicked()
+                                    && let Some(path) = path
+                                {
+                                    report_save = Some((format, path, input.is_empty()));
+                                }
+                            }
+                        });
+                        if saving_report {
+                            ui.spinner();
+                        }
+                        if let Some(path) = &self.last_command_export {
+                            ui.label(format!("Last saved output: {}", path.display()));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Copy saved path").clicked() {
+                                    copy_saved_path = Some(path.clone());
+                                }
+                                if ui.button("Show saved output in background tab").clicked() {
+                                    reveal_saved_report = Some(path.clone());
+                                }
+                            });
+                        }
+                    });
                     let exit = output
                         .exit_code
                         .map(|code| format!("exit {code}"))
@@ -681,7 +782,22 @@ impl App {
                             node.set_live(egui::accesskit::Live::Polite);
                         }
                     });
-                    state.output_view.show(ui, output_find_id(state.scroll_nonce), opening.dir(), output, t);
+                    let path_id = egui::Id::new(("command-report-path", state.scroll_nonce));
+                    let input = ui.ctx().data(|data| data.get_temp::<String>(path_id)).unwrap_or_default();
+                    let filename = if input.is_empty() { "command-matches.txt" } else { &input };
+                    let target = super::report_export::destination(filename, Some(opening.dir()));
+                    match state.output_view.show(ui, output_find_id(state.scroll_nonce), opening.dir(), output, t, !saving_report && target.is_some()) {
+                        Some(crate::preview_find::SearchTextAction::Copy(text)) => output_copy = Some(text),
+                        Some(crate::preview_find::SearchTextAction::Save(text)) => {
+                            search_save = target.map(|path| (path, text, input.is_empty()));
+                        }
+                        Some(crate::preview_find::SearchTextAction::SaveJsonLines(text)) => {
+                            let filename = if input.is_empty() { "command-matches.jsonl" } else { &input };
+                            search_save = super::report_export::destination(filename, Some(opening.dir()))
+                                .map(|path| (path, text, input.is_empty()));
+                        }
+                        None => {}
+                    }
 
                 }
             });
@@ -711,6 +827,51 @@ impl App {
                 .and_then(|state| state.run.as_ref())
         {
             run.stop();
+            return;
+        }
+        if let Some(path) = copy_saved_path {
+            let text =
+                crate::clipboard::format(&[path], crate::clipboard::PathStyle::FullPath, None);
+            self.write_clipboard(&text, "saved command output path", ctx);
+            return;
+        }
+        if let Some(path) = reveal_saved_report {
+            if self.ws.reveal_in_background_tab(opening.active_panel, path) {
+                ctx.request_repaint();
+            } else {
+                self.toast(
+                    ctx,
+                    crate::toasts::ToastKind::Error,
+                    "Could not open a background tab for the saved output",
+                    false,
+                );
+            }
+            return;
+        }
+        if let Some((path, text, numbered)) = search_save {
+            self.start_command_export(ctx, path, text, numbered);
+            return;
+        }
+        if let Some((format, path, numbered)) = report_save {
+            let Some(output) = self
+                .ui
+                .modals
+                .run_command
+                .as_ref()
+                .and_then(|state| state.output.as_ref())
+            else {
+                return;
+            };
+            match crate::command_report::export(output, format) {
+                Ok(text) => {
+                    self.start_command_export(ctx, path, std::sync::Arc::from(text), numbered)
+                }
+                Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
+            }
+            return;
+        }
+        if let Some(text) = output_copy {
+            self.write_clipboard(&text, "command output", ctx);
             return;
         }
         if let Some(format) = report_copy {

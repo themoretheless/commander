@@ -47,8 +47,93 @@ pub fn literal_pattern(query: &str) -> Option<LiteralPattern<'_>> {
     })
 }
 
+pub const CASE_PREFIX: &str = "case:";
+pub const EXTENDED_GLOB_PREFIX: &str = "xglob:";
+pub const EXCLUDE_EXTENDED_GLOB_PREFIX: &str = "notxglob:";
+pub const EXCLUDE_GLOB_PREFIX: &str = "notglob:";
+pub const GLOB_PREFIX: &str = "glob:";
+pub const REGEX_PREFIX: &str = "regex:";
+
+pub struct ExtendedGlob {
+    matcher: globset::GlobMatcher,
+    case_sensitive: bool,
+}
+
+impl ExtendedGlob {
+    pub(crate) fn is_match(&self, name: &str) -> bool {
+        if self.case_sensitive {
+            self.matcher.is_match(name)
+        } else {
+            self.matcher.is_match(name.to_lowercase())
+        }
+    }
+}
+
+pub fn compile_extended_glob(
+    pattern: &str,
+    case_sensitive: bool,
+) -> Result<ExtendedGlob, globset::Error> {
+    let folded;
+    let pattern = if case_sensitive {
+        pattern
+    } else {
+        folded = pattern.to_lowercase();
+        &folded
+    };
+    let matcher = globset::GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .backslash_escape(true)
+        .build()?
+        .compile_matcher();
+    Ok(ExtendedGlob {
+        matcher,
+        case_sensitive,
+    })
+}
+
+pub fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(1 << 20)
+        .build()
+}
+
+pub fn regex_highlight(regex: &regex::Regex, name: &str) -> Vec<(usize, usize)> {
+    let Some(found) = regex.find_iter(name).find(|found| !found.is_empty()) else {
+        return Vec::new();
+    };
+    let start = name[..found.start()].chars().count();
+    vec![(start, start + found.as_str().chars().count())]
+}
+
 pub fn normalized_query(query: &str) -> &str {
-    if query.trim_start().starts_with('\'') {
+    if let Some(pattern) = query.trim_start().strip_prefix(CASE_PREFIX) {
+        return if normalized_pattern(pattern).is_empty() {
+            ""
+        } else {
+            query.trim_start()
+        };
+    }
+    normalized_pattern(query)
+}
+
+fn normalized_pattern(query: &str) -> &str {
+    if matches!(
+        query.trim_start(),
+        "'" | REGEX_PREFIX
+            | GLOB_PREFIX
+            | EXTENDED_GLOB_PREFIX
+            | EXCLUDE_GLOB_PREFIX
+            | EXCLUDE_EXTENDED_GLOB_PREFIX
+    ) {
+        ""
+    } else if query.trim_start().starts_with('\'')
+        || query.trim_start().starts_with(REGEX_PREFIX)
+        || query.trim_start().starts_with(GLOB_PREFIX)
+        || query.trim_start().starts_with(EXTENDED_GLOB_PREFIX)
+        || query.trim_start().starts_with(EXCLUDE_GLOB_PREFIX)
+        || query.trim_start().starts_with(EXCLUDE_EXTENDED_GLOB_PREFIX)
+    {
         query.trim_start()
     } else {
         query.trim()
@@ -64,7 +149,25 @@ fn literal_range(
         .needle
         .chars()
         .map(|c| crate::fuzzy::fold_case(c, case_sensitive));
-    let length = literal.needle.chars().count();
+    folded_literal_range(
+        pattern,
+        literal.start,
+        literal.end,
+        candidate,
+        case_sensitive,
+    )
+}
+
+/// Char range of the first place `pattern` (already case-folded) occurs in
+/// `candidate`, honouring the `^` and `$` anchors.
+fn folded_literal_range(
+    pattern: impl Iterator<Item = char> + Clone,
+    anchored_start: bool,
+    anchored_end: bool,
+    candidate: &str,
+    case_sensitive: bool,
+) -> Option<(usize, usize)> {
+    let length = pattern.clone().count();
     let mut remaining = candidate.chars();
     let mut start = 0;
     loop {
@@ -73,11 +176,11 @@ fn literal_range(
             chars
                 .next()
                 .is_some_and(|actual| crate::fuzzy::fold_case(actual, case_sensitive) == expected)
-        }) && (!literal.end || chars.next().is_none())
+        }) && (!anchored_end || chars.next().is_none())
         {
             return Some((start, start + length));
         }
-        if literal.start {
+        if anchored_start {
             return None;
         }
         remaining.next()?;
@@ -188,13 +291,11 @@ fn valid_expression_branch(query: &str) -> bool {
 }
 
 fn branch_is_match(query: &str, candidate: &str, case_sensitive: bool) -> bool {
-    if !valid_expression_branch(query) {
-        return false;
-    }
-    match conjunctions(query) {
-        Some(mut terms) => terms.all(|term| single_is_match(term, candidate, case_sensitive)),
-        None => single_is_match(query, candidate, case_sensitive),
-    }
+    compile_branch(query, case_sensitive).is_some_and(|terms| {
+        terms
+            .iter()
+            .all(|term| term.matches(candidate, case_sensitive))
+    })
 }
 
 fn branch_ranges(query: &str, candidate: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
@@ -223,42 +324,178 @@ fn branch_ranges(query: &str, candidate: &str, case_sensitive: bool) -> Vec<(usi
 }
 
 pub fn is_fuzzy_query(query: &str) -> bool {
-    !query.trim_start().starts_with('"')
+    !query.starts_with(CASE_PREFIX)
+        && !query.starts_with(GLOB_PREFIX)
+        && !query.starts_with(EXTENDED_GLOB_PREFIX)
+        && !query.starts_with(EXCLUDE_GLOB_PREFIX)
+        && !query.starts_with(EXCLUDE_EXTENDED_GLOB_PREFIX)
+        && !query.starts_with(REGEX_PREFIX)
+        && !query.trim_start().starts_with('"')
         && alternatives(query).is_none()
         && conjunctions(query).is_none()
         && literal_pattern(query).is_none()
 }
 
-fn single_is_match(query: &str, candidate: &str, case_sensitive: bool) -> bool {
-    if !query.trim_start().starts_with('\'') && !valid_branch(query.trim()) {
-        return false;
-    }
-    match literal_pattern(query) {
-        Some(pattern) => {
-            literal_range(pattern, candidate, case_sensitive).is_some() != pattern.negated
-        }
-        None => {
-            if case_sensitive {
-                crate::fuzzy::is_match_case(query, candidate, true)
-            } else {
-                crate::fuzzy::is_match(query, candidate)
-            }
-        }
-    }
-}
-
+#[cfg(test)]
 pub fn is_match(query: &str, candidate: &str) -> bool {
     is_match_case(query, candidate, false)
 }
 
 pub fn is_match_case(query: &str, candidate: &str, case_sensitive: bool) -> bool {
-    if let Some(mut branches) = alternatives(query) {
-        return !branches
-            .clone()
-            .any(|branch| branch.is_empty() || !valid_expression_branch(branch))
-            && branches.any(|branch| branch_is_match(branch, candidate, case_sensitive));
+    NameMatcher::new(query, case_sensitive).is_match(candidate)
+}
+
+/// One case-folded term of a parsed filter.
+enum Term {
+    Literal {
+        needle: Vec<char>,
+        start: bool,
+        end: bool,
+        negated: bool,
+    },
+    Fuzzy(Vec<char>),
+    Never,
+}
+
+impl Term {
+    fn compile(query: &str, case_sensitive: bool) -> Self {
+        if !query.trim_start().starts_with('\'') && !valid_branch(query.trim()) {
+            return Self::Never;
+        }
+        let fold = |c| crate::fuzzy::fold_case(c, case_sensitive);
+        match literal_pattern(query) {
+            Some(pattern) => Self::Literal {
+                needle: pattern.needle.chars().map(fold).collect(),
+                start: pattern.start,
+                end: pattern.end,
+                negated: pattern.negated,
+            },
+            None => Self::Fuzzy(query.trim().chars().map(fold).collect()),
+        }
     }
-    branch_is_match(query, candidate, case_sensitive)
+
+    fn matches(&self, candidate: &str, case_sensitive: bool) -> bool {
+        match self {
+            Self::Literal {
+                needle,
+                start,
+                end,
+                negated,
+            } => {
+                folded_literal_range(
+                    needle.iter().copied(),
+                    *start,
+                    *end,
+                    candidate,
+                    case_sensitive,
+                )
+                .is_some()
+                    != *negated
+            }
+            Self::Fuzzy(pattern) => crate::fuzzy::is_folded_subsequence(
+                pattern.iter().copied(),
+                candidate,
+                case_sensitive,
+            ),
+            Self::Never => false,
+        }
+    }
+}
+
+/// `None` when the branch is malformed and can match nothing.
+fn compile_branch(query: &str, case_sensitive: bool) -> Option<Vec<Term>> {
+    if !valid_expression_branch(query) {
+        return None;
+    }
+    Some(match conjunctions(query) {
+        Some(terms) => terms
+            .map(|term| Term::compile(term, case_sensitive))
+            .collect(),
+        None => vec![Term::compile(query, case_sensitive)],
+    })
+}
+
+/// A filter expression parsed once, for matching many names: alternatives
+/// of conjunctions of literal or fuzzy terms.
+pub struct NameMatcher {
+    branches: Vec<Vec<Term>>,
+    regex: Option<regex::Regex>,
+    exclude_glob: bool,
+    extended_glob: Option<ExtendedGlob>,
+    case_sensitive: bool,
+}
+
+impl NameMatcher {
+    pub fn new(query: &str, case_sensitive: bool) -> Self {
+        let (query, case_sensitive) = query
+            .strip_prefix(CASE_PREFIX)
+            .map_or((query, case_sensitive), |pattern| {
+                (normalized_pattern(pattern), true)
+            });
+        let excluded = query.strip_prefix(EXCLUDE_EXTENDED_GLOB_PREFIX);
+        if let Some(pattern) = excluded.or_else(|| query.strip_prefix(EXTENDED_GLOB_PREFIX)) {
+            return Self {
+                branches: Vec::new(),
+                regex: None,
+                extended_glob: compile_extended_glob(pattern, case_sensitive).ok(),
+                exclude_glob: excluded.is_some(),
+                case_sensitive,
+            };
+        }
+        let excluded = query.strip_prefix(EXCLUDE_GLOB_PREFIX);
+        if let Some(pattern) = excluded.or_else(|| query.strip_prefix(GLOB_PREFIX)) {
+            return Self {
+                branches: Vec::new(),
+                extended_glob: None,
+                regex: crate::query::compile_name_glob(pattern, case_sensitive).ok(),
+                exclude_glob: excluded.is_some(),
+                case_sensitive,
+            };
+        }
+        if let Some(pattern) = query.strip_prefix(REGEX_PREFIX) {
+            return Self {
+                branches: Vec::new(),
+                extended_glob: None,
+                regex: compile_regex(pattern, case_sensitive).ok(),
+                exclude_glob: false,
+                case_sensitive,
+            };
+        }
+        let branches = match alternatives(query) {
+            Some(branches)
+                if branches
+                    .clone()
+                    .any(|branch| branch.is_empty() || !valid_expression_branch(branch)) =>
+            {
+                Vec::new()
+            }
+            Some(branches) => branches
+                .filter_map(|branch| compile_branch(branch, case_sensitive))
+                .collect(),
+            None => compile_branch(query, case_sensitive).into_iter().collect(),
+        };
+        Self {
+            branches,
+            regex: None,
+            extended_glob: None,
+            exclude_glob: false,
+            case_sensitive,
+        }
+    }
+
+    pub fn is_match(&self, candidate: &str) -> bool {
+        if let Some(glob) = &self.extended_glob {
+            return glob.is_match(candidate) != self.exclude_glob;
+        }
+        if let Some(regex) = &self.regex {
+            return regex.is_match(candidate) != self.exclude_glob;
+        }
+        self.branches.iter().any(|terms| {
+            terms
+                .iter()
+                .all(|term| term.matches(candidate, self.case_sensitive))
+        })
+    }
 }
 
 pub fn matched_ranges(query: &str, candidate: &str) -> Vec<(usize, usize)> {
@@ -270,6 +507,19 @@ pub fn matched_ranges_case(
     candidate: &str,
     case_sensitive: bool,
 ) -> Vec<(usize, usize)> {
+    let (query, case_sensitive) = query
+        .strip_prefix(CASE_PREFIX)
+        .map_or((query, case_sensitive), |pattern| {
+            (normalized_pattern(pattern), true)
+        });
+    if query.starts_with(REGEX_PREFIX)
+        || query.starts_with(GLOB_PREFIX)
+        || query.starts_with(EXTENDED_GLOB_PREFIX)
+        || query.starts_with(EXCLUDE_GLOB_PREFIX)
+        || query.starts_with(EXCLUDE_EXTENDED_GLOB_PREFIX)
+    {
+        return Vec::new();
+    }
     if let Some(mut branches) = alternatives(query) {
         if branches
             .clone()
@@ -305,6 +555,72 @@ fn single_ranges(query: &str, candidate: &str, case_sensitive: bool) -> Vec<(usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_exclusion_accepts_alternatives_and_rejects_invalid_syntax() {
+        let pattern = "notxglob:{*.tmp,*.bak}";
+        assert!(!is_match(pattern, "file.TMP"));
+        assert!(!is_match(pattern, "file.bak"));
+        assert!(is_match(pattern, "file.txt"));
+        assert!(!is_match("notxglob:[", "file.txt"));
+        assert_eq!(normalized_query("notxglob:"), "");
+    }
+
+    #[test]
+    fn excluded_glob_matches_only_names_outside_the_pattern() {
+        assert!(!is_match("notglob:*.tmp", "backup.TMP"));
+        assert!(is_match("notglob:*.tmp", "backup.txt"));
+        assert!(is_match("case:notglob:*.tmp", "backup.TMP"));
+        assert_eq!(normalized_query("notglob:"), "");
+    }
+
+    #[test]
+    fn extended_glob_supports_ranges_and_rejects_unclosed_classes() {
+        assert!(is_match("xglob:report[1-3].txt", "Report2.txt"));
+        assert!(!is_match("case:xglob:report[1-3].txt", "Report2.txt"));
+        assert!(!is_match("xglob:report[1-3].txt", "report4.txt"));
+        assert!(!is_match("xglob:[", "["));
+        assert!(is_match("xglob:отчёт[1-3].txt", "ОТЧЁТ2.TXT"));
+        assert!(!is_match("case:xglob:отчёт[1-3].txt", "ОТЧЁТ2.TXT"));
+        assert!(is_match("glob:[", "["));
+    }
+
+    #[test]
+    fn regex_highlight_uses_character_offsets_and_skips_empty_matches() {
+        let regex = compile_regex("é+", false).unwrap();
+        assert_eq!(regex_highlight(&regex, "界Éé.txt"), [(1, 3)]);
+        let regex = compile_regex("^", false).unwrap();
+        assert!(regex_highlight(&regex, "file.txt").is_empty());
+    }
+
+    #[test]
+    fn match_case_applies_to_each_filter_mode() {
+        for query in ["case:ABC", "case:'ABC", "case:glob:ABC*", "case:regex:^ABC"] {
+            assert!(is_match(query, "ABC.txt"));
+            assert!(!is_match(query, "abc.txt"));
+        }
+        assert_eq!(normalized_query("case:regex:"), "");
+    }
+
+    #[test]
+    fn glob_filter_matches_whole_names_and_treats_brackets_literally() {
+        assert!(is_match("glob:*.rs", "Main.RS"));
+        assert!(!is_match("glob:*.rs", "main.rs.bak"));
+        assert!(is_match("glob:report?.txt", "report1.txt"));
+        assert!(!is_match("glob:report?.txt", "report12.txt"));
+        assert!(is_match("glob:[", "["));
+        assert_eq!(normalized_query("glob:"), "");
+    }
+
+    #[test]
+    fn regex_filter_is_explicit_case_insensitive_and_rejects_invalid_patterns() {
+        assert!(is_match(r"regex:^a[0-9]+\.txt$", "A42.txt"));
+        assert!(!is_match(r"regex:^a[0-9]+\.txt$", "a.txt"));
+        assert!(!is_match("regex:[", "["));
+        assert!(is_match("'regex:[", "regex:["));
+        assert_eq!(normalized_query("regex:"), "");
+        assert!(!is_fuzzy_query("regex:a"));
+    }
 
     #[test]
     fn case_sensitive_filter_keeps_branch_highlights_in_original_coordinates() {

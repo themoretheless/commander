@@ -4,6 +4,7 @@
 
 mod activity;
 pub mod archive_dialog;
+mod batch_create_dialog;
 mod batch_rename_dialog;
 mod bookmark_import_dialog;
 mod checksum_list_dialog;
@@ -15,6 +16,7 @@ mod diff_dialog;
 mod duplicates_dialog;
 mod file_list;
 mod find_dialog;
+pub(crate) use find_dialog::{RESULT_MASK_PRESET_LIMIT, RESULT_MASK_PRESET_NAME_LIMIT, ResultMaskPreset};
 pub mod glyphs;
 mod history_dialog;
 mod keyboard_help;
@@ -29,6 +31,7 @@ mod queue_dialog;
 mod recovery_dialog;
 mod rename_dialog;
 mod render;
+mod report_export;
 mod run_command_dialog;
 mod safe_state_dialog;
 mod saved_search_dialog;
@@ -53,6 +56,15 @@ use crate::theme::{ThemeColors, ThemeMode, apply_theme};
 pub use crate::transfer::{CopyMethod, TransferKind};
 pub use crate::ui_request::{UiModal, UiRequest};
 pub use crate::workspace::{ActivePanel, PendingOp, Workspace};
+
+fn background_tab_clicked(response: &egui::Response) -> bool {
+    response.clicked_by(egui::PointerButton::Middle)
+        || (response.clicked()
+            && response.ctx.input(|input| {
+                let modifiers = input.modifiers;
+                modifiers.command && !modifiers.alt && !modifiers.shift
+            }))
+}
 
 pub struct AppServices {
     pub(crate) context_menu: Rc<dyn crate::ports::ContextMenuPort>,
@@ -110,9 +122,18 @@ pub struct App {
     pub(crate) show_compare: bool,
     /// Keep the key bar visible; otherwise it appears while a modifier is held.
     pub(crate) show_key_bar: bool,
+    double_click_closes_tab: bool,
+    open_folder_shortcut_in_foreground: bool,
+    hide_single_folder_tab_bar: bool,
+    folder_tabs_at_bottom: bool,
+    wrap_folder_tabs: bool,
+    show_tab_close_buttons: bool,
+    keep_pane_focus_on_tab_click: bool,
+    show_transfer_destination_tabs: bool,
+    select_full_name_on_rename: bool,
     /// Open egui context menu (panel, target, anchor) on platforms without
     /// a native one.
-    pub(crate) fallback_menu: Option<(ActivePanel, PathBuf, egui::Pos2)>,
+    pub(crate) fallback_menu: Option<(ActivePanel, crate::ports::ContextMenuTarget, egui::Pos2)>,
     /// Whether the unified queue/history/errors/recovery surface is visible.
     pub(crate) show_operations_center: bool,
     pub(crate) operations_tab: OperationsTab,
@@ -124,11 +145,23 @@ pub struct App {
     /// chronological. Persisted with the session.
     pub(crate) recent_order: crate::panel::RecentOrder,
     pub(crate) recent_match_mode: crate::panel::RecentMatchMode,
+    saved_result_masks: std::collections::BTreeMap<String, ResultMaskPreset>,
     /// Generation-based background search engine and replayable query history.
     pub(crate) search_engine: crate::search::SearchEngine,
     pub(crate) search_history: crate::search::QueryHistory,
     pub(crate) content_index: crate::content_index::ContentIndex,
     /// Transient operation toasts (move / rename confirmations with Undo).
+    last_find_export: Option<(PathBuf, usize)>,
+    last_command_export: Option<PathBuf>,
+    last_duplicate_export: Option<PathBuf>,
+    last_disk_usage_export: Option<PathBuf>,
+    archive_export_receiver:
+        Option<std::sync::mpsc::Receiver<Result<archive_dialog::SavedArchiveReport, String>>>,
+    duplicate_export_receiver: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    disk_usage_export_receiver: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    sync_export_receiver: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    command_export_receiver: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    find_export_receiver: Option<std::sync::mpsc::Receiver<Result<(PathBuf, usize), String>>>,
     pub(crate) toasts: crate::toasts::ToastQueue,
     /// Searchable history of completed moves/deletes/batch-renames.
     pub(crate) receipts: crate::receipts::ReceiptLog,
@@ -181,6 +214,11 @@ pub struct App {
     checksum_generation: u64,
     checksum_paths: Vec<PathBuf>,
     archive_keep_preferences: archive_dialog::ContentKeep,
+    recent_archive_outputs: std::collections::VecDeque<PathBuf>,
+    recent_transfer_destinations: std::collections::VecDeque<PathBuf>,
+    recent_disk_usage_roots: std::collections::VecDeque<PathBuf>,
+    recent_folder_names: Vec<String>,
+    default_archive_output: Option<PathBuf>,
     checksum_calculation: ChecksumCalculation,
     checksum_chosen_algorithms: crate::checksum::AlgorithmSet,
     checksum_calculated_algorithms: crate::checksum::AlgorithmSet,
@@ -459,9 +497,74 @@ pub enum DiskUsageMode {
     #[default]
     Map,
     Tree,
+    LargestFiles,
+    SmallestFiles,
+    Extensions,
 }
 
+pub use crate::tree_filter::Share as DiskTreeShare;
+
 pub struct DiskUsageState {
+    scan_history: treemap_dialog::ScanHistory,
+    scan_folder_input: String,
+    recent_disk_usage_query: String,
+    disk_usage_favorites_query: String,
+    scan_folder_probe: Option<crate::path_probe::PathProbeController>,
+    reuse_folder_scan_filters: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    mounted_roots: Option<std::collections::BTreeMap<std::path::PathBuf, crate::native_effect::MountedFilesystem>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    mounted_root_query: String,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    reuse_volume_scan_filters: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    mounted_volume_space: treemap_dialog::MountedVolumeSpace,
+    json_sections: crate::disk_usage_export::JsonSections,
+    json_destination: String,
+    saved_summary: Option<crate::disk_usage_export::SavedSummary>,
+    saved_summary_import: find_dialog::name_import::NameImport,
+    saved_summary_error: Option<String>,
+    size_units: crate::disk_usage_metric::SizeUnits,
+    map_branches: Vec<std::path::PathBuf>,
+    map_branch: Option<treemap_dialog::MapBranch>,
+    map_highlight: Option<treemap_dialog::MapColor>,
+    map_query: String,
+    map_color_mode: treemap_dialog::MapColorMode,
+    map_cleanup_paths: Option<std::collections::BTreeSet<std::path::PathBuf>>,
+    largest_files_limit: usize,
+    ranked_files_query: String,
+    ranked_files_show_modified: bool,
+    live_largest_files: crate::tree_overview::RankedFilesPreview,
+    live_smallest_files: crate::tree_overview::RankedFilesPreview,
+    live_extensions: crate::tree_overview::ExtensionUsage,
+    extension_sort: crate::tree_overview::ExtensionSort,
+    extension_query: String,
+    file_types: crate::tree_overview::FileTypes,
+    modified: crate::archive_filter::ModifiedFilter,
+    modified_input: String,
+    file_age: crate::tree_overview::FileAge,
+    minimum_age_input: String,
+    maximum_age_input: String,
+    modified_error: Option<String>,
+    file_type_include: String,
+    file_type_exclude: String,
+    file_name_include_regex: String,
+    file_name_exclude_regex: String,
+    file_min_logical_size: String,
+    file_max_logical_size: String,
+    file_type_error: Option<&'static str>,
+    file_types_before_extension_action: Option<crate::tree_overview::FileTypes>,
+    pub skip_hidden_directories: bool,
+    skip_hidden_files: bool,
+    count_hard_link_aliases: bool,
+    cross_filesystems: bool,
+    pub excluded_directories: crate::tree_overview::ExcludedDirectories,
+    excluded_files: crate::tree_overview::ExcludedFiles,
+    pub exclusion_patterns: crate::tree_overview::DirectoryPatterns,
+    pub exclusion_pattern_input: String,
+    exclusion_pattern_gitignore: bool,
+    pub exclusion_pattern_error: Option<String>,
+    exclusion_pattern_import: find_dialog::name_import::NameImport,
     pub metric: crate::disk_usage_metric::Metric,
     pub initial: crate::workspace::TreemapSnapshot,
     pub mode: DiskUsageMode,
@@ -469,7 +572,15 @@ pub struct DiskUsageState {
     pub progress: crate::tree_overview::ScanProgress,
     pub overview: Option<crate::tree_overview::OverviewSnapshot>,
     pub tree_filter: crate::tree_filter::View,
-    pub tree_share_parent: bool,
+    pub tree_minimum_input: String,
+    pub tree_collapse_name: String,
+    pub tree_share: DiskTreeShare,
+    pub tree_show_file_counts: bool,
+    tree_show_full_paths: bool,
+    tree_show_share_bars: bool,
+    tree_show_latest_modified: bool,
+    tree_show_baseline_change: bool,
+    pub tree_cursor: Option<std::path::PathBuf>,
     pub stopping: bool,
     pub error: Option<String>,
 }
@@ -492,12 +603,65 @@ pub struct ArchiveState {
     pub filter: String,
     pub run: Option<crate::archive::ListingRun>,
     pub extract: Option<crate::archive::ExtractRun>,
+    extract_output: Option<PathBuf>,
+    extract_sfv_indexes: Option<Vec<usize>>,
+    saved_archive_sfv: Option<PathBuf>,
+    archive_space_check: Option<archive_dialog::ArchiveSpaceCheck>,
+    extract_report_text: Option<String>,
+    open_output_after_extract: bool,
+    zip_extract_options: crate::archive::ExtractOptions,
+    extract_destination: archive_dialog::ExtractDestination,
+    custom_extract_folder: String,
     pub listing: Option<crate::archive::ArchiveListing>,
     /// Filter matches for `listing`; reset whenever the listing is replaced.
     pub member_filter: archive_dialog::MemberFilter,
     pub selected: std::collections::BTreeSet<usize>,
+    initial_archive_view: archive_dialog::InitialArchiveView,
+    search_match_rows: Vec<usize>,
+    search_match_cursor: Option<usize>,
+    pub return_to_find: Option<FindArchiveReturn>,
     pub status: Option<String>,
     pub error: Option<String>,
+}
+
+pub struct FindArchiveReturn {
+    find: Box<FindState>,
+    archives: Vec<PathBuf>,
+    current: usize,
+    opened: std::collections::HashSet<usize>,
+}
+
+impl FindArchiveReturn {
+    fn filtered_archives(
+        &self,
+        query: &str,
+        unopened_only: bool,
+    ) -> impl Iterator<Item = (usize, &std::path::Path)> {
+        let query = query.trim().to_lowercase();
+        self.archives
+            .iter()
+            .enumerate()
+            .filter(move |(index, _)| !unopened_only || !self.opened.contains(index))
+            .filter(move |(_, path)| {
+                query.is_empty() || path.to_string_lossy().to_lowercase().contains(&query)
+            })
+            .map(|(index, path)| (index, path.as_path()))
+    }
+
+    fn adjacent(&self, forward: bool) -> Option<usize> {
+        if forward {
+            self.current
+                .checked_add(1)
+                .filter(|&index| index < self.archives.len())
+        } else {
+            self.current.checked_sub(1)
+        }
+    }
+}
+
+pub struct HiddenFindResult {
+    location: crate::search::SearchLocation,
+    was_selected: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -505,13 +669,35 @@ pub enum FindCopyFormat {
     #[default]
     Paths,
     Names,
+    ExactNameList,
     ShellArguments,
     DetailsCsv,
+    DetailsTsv,
+    DetailsMarkdown,
     DetailsJson,
+    DetailsJsonLines,
     FileUrls,
+    MarkdownLinks,
     NamesWithoutExtension,
     ParentFolders,
     RelativePaths,
+    MatchLocations,
+    MatchExcerpts,
+    MatchText,
+    UniqueMatchText,
+    MatchTextCounts,
+    MatchDetailsCsv,
+    MatchOccurrencesCsv,
+    VimQuickfix,
+    CustomTemplate,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum MatchLocationCoordinates {
+    LineOnly,
+    #[default]
+    CharacterColumn,
+    ByteColumn,
 }
 
 /// One runtime-only selection snapshot, bound to a Find root.
@@ -526,34 +712,58 @@ pub struct FindState {
     pub use_archive_password: bool,
     pub archive_password: zeroize::Zeroizing<String>,
     pub expression: String,
+    content_condition: find_dialog::ContentConditionDraft,
     pub mode: crate::query::MatchMode,
     pub root: PathBuf,
     pub results: Vec<crate::search::SearchHit>,
+    pub hidden_result_history: Vec<Vec<HiddenFindResult>>,
     pub hidden_results: std::collections::HashSet<crate::search::SearchLocation>,
     pub selected_results: std::collections::HashSet<crate::search::SearchLocation>,
     pub result_selection_anchor: Option<crate::search::SearchLocation>,
     pub remembered_result_selection: Option<FindResultSelection>,
     pub result_copy_format: FindCopyFormat,
+    pub(crate) result_template: String,
+    pub result_export_archive_paths: bool,
+    pub result_export_relative_nul_paths: bool,
+    pub result_export_prefix_relative_paths: bool,
+    pub result_export_nul_paths: bool,
+    pub result_export_nul_template: bool,
+    pub result_export_nul_match_locations: bool,
+    pub match_location_coordinates: MatchLocationCoordinates,
+    pub match_locations_relative_paths: bool,
+    pub result_export_path: String,
+    exact_name_imports: [find_dialog::name_import::NameImport; 2],
+    result_path_import: find_dialog::name_import::NameImport,
     pub result_action_error: Option<String>,
     pub run: Option<crate::search::SearchRun>,
     pub generation: u64,
     pub ran: bool,
     /// True only after a non-cancelled completion for the retained query.
+    pub result_limit: usize,
+    pub applied_result_limit: Option<usize>,
     pub result_complete: bool,
     pub scanned: usize,
     pub matched: usize,
     pub elapsed: std::time::Duration,
     pub truncated: bool,
+    pub stopped_early: bool,
     pub content_skipped: usize,
     /// The first archive open error of the last search, shown with the
     /// skipped count.
     pub archive_error: Option<String>,
+    pub ignore_error: Option<String>,
+    pub ignored_path_examples: Vec<crate::search::IgnoredPathExample>,
+    pub filesystem_errors: crate::search::FilesystemDiagnostics,
     pub error: Option<String>,
     pub stable_order: Vec<crate::search::FileIdentity>,
     pub last_query: Option<(String, crate::query::MatchMode, PathBuf)>,
     pub time_pivot: crate::search::TimePivot,
     pub result_sort: crate::search_order::Sort,
+    pub show_result_folders: Option<bool>,
+    pub result_group: crate::search_order::Group,
+    pub result_group_sort: crate::search_order::GroupSort,
     pub history_open: bool,
+    pub history_filter: String,
     /// The hit whose "why matched" line is open. Keyed by identity and
     /// location: hard links share an identity, so identity alone would open
     /// the first link's explanation for every link.
@@ -561,6 +771,7 @@ pub struct FindState {
     /// Display-order row selected with Up/Down while the query field owns focus.
     pub highlighted_result: Option<usize>,
     pub highlight_scroll_pending: bool,
+    pub auto_search: bool,
     pub pending_rerun: bool,
     pub last_edit_at: f64,
     pub search_source: String,
@@ -607,34 +818,59 @@ impl Default for FindState {
             use_archive_password: false,
             archive_password: zeroize::Zeroizing::new(String::new()),
             expression: String::new(),
+            content_condition: Default::default(),
             mode: crate::query::MatchMode::Exact,
             root: PathBuf::new(),
             results: Vec::new(),
+            hidden_result_history: Vec::new(),
             hidden_results: std::collections::HashSet::new(),
             selected_results: std::collections::HashSet::new(),
             result_selection_anchor: None,
             remembered_result_selection: None,
             result_copy_format: FindCopyFormat::Paths,
+            result_template: "{}".into(),
+            result_export_archive_paths: false,
+            result_export_relative_nul_paths: false,
+            result_export_prefix_relative_paths: false,
+            result_export_nul_paths: false,
+            result_export_nul_template: false,
+            result_export_nul_match_locations: false,
+            match_location_coordinates: MatchLocationCoordinates::default(),
+            match_locations_relative_paths: false,
+            result_export_path: String::new(),
+            exact_name_imports: Default::default(),
+            result_path_import: Default::default(),
             result_action_error: None,
             run: None,
             generation: 0,
             ran: false,
+            result_limit: crate::search::DEFAULT_RESULT_CAP,
+            applied_result_limit: None,
             result_complete: false,
             scanned: 0,
             matched: 0,
             elapsed: std::time::Duration::ZERO,
             truncated: false,
+            stopped_early: false,
             content_skipped: 0,
             archive_error: None,
+            ignore_error: None,
+            ignored_path_examples: Vec::new(),
+            filesystem_errors: Default::default(),
             error: None,
             stable_order: Vec::new(),
             last_query: None,
             time_pivot: crate::search::TimePivot::None,
             result_sort: Default::default(),
+            show_result_folders: None,
+            result_group: Default::default(),
+            result_group_sort: Default::default(),
             history_open: false,
+            history_filter: String::new(),
             explanation_open: None,
             highlighted_result: None,
             highlight_scroll_pending: false,
+            auto_search: true,
             pending_rerun: false,
             last_edit_at: 0.0,
             search_source: "Live".to_string(),
@@ -661,6 +897,10 @@ impl FindState {
     /// Reconstruct the editable fields from a saved smart-folder definition.
     pub(crate) fn from_definition(def: &crate::smart_folder::Definition) -> Self {
         Self {
+            result_limit: def
+                .result_limit
+                .unwrap_or(crate::search::DEFAULT_RESULT_CAP)
+                .clamp(1, crate::search::DEFAULT_RESULT_CAP),
             expression: def.query.to_expression(),
             mode: def.query.mode,
             root: def.root.clone(),
@@ -677,7 +917,10 @@ impl FindState {
 pub struct DiffState {
     pub intraline: crate::diff_intraline::Intraline,
     pub source: Option<(String, String)>,
+    pub(crate) binary: Option<Result<diff_dialog::BinaryDiff, String>>,
     pub options: crate::textdiff::Options,
+    pub(crate) applied_options: crate::textdiff::Options,
+    pub(crate) manual_compare: bool,
     pub paths: (PathBuf, PathBuf),
     pub jump: crate::diff_goto::Jump,
     pub find: crate::diff_find::Find,
@@ -742,6 +985,9 @@ pub struct DupState {
     pub policy: crate::dedup::KeepPolicy,
     pub sort: crate::dedup::GroupSort,
     pub group_order: Vec<usize>,
+    pub result_filter: String,
+    pub result_limits: duplicates_dialog::ResultLimits,
+    pub excluded_folders: Vec<PathBuf>,
     pub root: std::path::PathBuf,
     pub recursive: bool,
     pub max_depth: Option<u32>,
@@ -774,6 +1020,8 @@ pub struct SyncState {
     pub allow_large_plan: bool,
     pub marker_enabled: bool,
     pub marker_input: String,
+    pub max_planned_bytes_input: String,
+    pub budget_patterns_input: String,
     pub error: Option<String>,
     /// When true, Apply only reports the planned actions without transferring.
     pub dry_run: bool,
@@ -797,6 +1045,8 @@ pub struct BatchRenameState {
     pub parent_suffix: bool,
     pub date_on: bool,
     pub date_format: String,
+    pub(crate) date_source: crate::rename::DateSource,
+    pub(crate) photo_date_load: batch_rename_dialog::PhotoDateLoad,
     pub date_position: crate::rename::DatePosition,
     pub context: crate::workspace::BatchRenameContext,
     /// Panel listing revision used to build `context.existing`. The selected
@@ -832,11 +1082,15 @@ pub struct BatchRenameState {
     pub stem_limit_on: bool,
     pub stem_limit: u32,
     pub replace_target: crate::rename::ReplaceTarget,
+    pub(crate) batch_label_on: bool,
+    pub(crate) batch_label_suffix: bool,
+    pub(crate) batch_label_value: String,
     pub prefix: String,
     pub suffix: String,
     pub case: crate::rename::CaseMode,
     pub extension_case: crate::rename::ExtensionCase,
     pub numbering_on: bool,
+    pub number_by_camera: bool,
     pub number_format: crate::rename::NumberFormat,
     pub number_position: crate::rename::NumberPosition,
     pub num_start: i64,
@@ -846,6 +1100,10 @@ pub struct BatchRenameState {
     pub preset_selected: Option<String>,
     pub preset_status: Option<Result<String, String>>,
     pub error: Option<String>,
+    pub(crate) save_rename_log: bool,
+    pub(crate) preview_name_edit: Option<(String, String)>,
+    pub(crate) add_target_query: String,
+    pub(crate) exclude_target_query: String,
     /// Separates egui scroll memory from earlier openings of this dialog.
     pub scroll_nonce: u64,
     /// Plan for the last rule shown; rebuilt only when the rule changes.
@@ -883,6 +1141,7 @@ impl BatchRenameState {
 
     fn load_rule(&mut self, rule: &crate::rename::RenameRule) {
         self.confirm_preset_discard = false;
+        self.preview_name_edit = None;
         self.name_list_on = rule.name_list.is_some();
         self.name_list_text = rule.name_list.clone().unwrap_or_default();
         self.parent_on = rule.parent_affix.is_some();
@@ -893,6 +1152,7 @@ impl BatchRenameState {
         self.date_on = rule.date_stamp.is_some();
         let date = rule.date_stamp.clone().unwrap_or_default();
         self.date_format = date.format;
+        self.date_source = date.source;
         self.date_position = date.position;
         self.character_target = rule.character_target;
         self.insert_text_on = rule.insert_text.is_some();
@@ -931,11 +1191,15 @@ impl BatchRenameState {
             self.stem_limit = limit as u32;
         }
         self.replace_target = rule.replace_target;
+        self.batch_label_on = rule.batch_label.is_some();
+        self.batch_label_suffix = rule.batch_label.as_ref().is_some_and(|label| label.suffix);
+        self.batch_label_value.clear();
         self.prefix = rule.prefix.clone();
         self.suffix = rule.suffix.clone();
         self.case = rule.case;
         self.extension_case = rule.extension_case;
         self.numbering_on = rule.numbering.is_some();
+        self.number_by_camera = rule.number_by_camera;
         self.number_format = rule.number_format;
         self.number_position = rule.number_position;
         if let Some(numbering) = rule.numbering {
@@ -945,7 +1209,15 @@ impl BatchRenameState {
         }
         self.validation = None;
     }
-    /// Build the pure rename rule from the current field values.
+    fn preview_rule(&self) -> crate::rename::RenameRule {
+        let mut rule = self.rule();
+        if let Some(label) = &mut rule.batch_label {
+            label.value.clone_from(&self.batch_label_value);
+        }
+        rule
+    }
+
+    /// Build the rename rule saved in presets, without per-run input.
     pub(crate) fn rule(&self) -> crate::rename::RenameRule {
         crate::rename::RenameRule {
             name_list: self.name_list_on.then(|| self.name_list_text.clone()),
@@ -956,6 +1228,7 @@ impl BatchRenameState {
             }),
             date_stamp: self.date_on.then(|| crate::rename::DateStamp {
                 format: self.date_format.clone(),
+                source: self.date_source,
                 position: self.date_position,
             }),
             character_target: self.character_target,
@@ -988,12 +1261,17 @@ impl BatchRenameState {
             normalization: self.normalization,
             stem_limit: self.stem_limit_on.then_some(self.stem_limit as usize),
             replace_target: self.replace_target,
+            batch_label: self.batch_label_on.then(|| crate::rename::BatchLabel {
+                suffix: self.batch_label_suffix,
+                value: String::new(),
+            }),
             prefix: self.prefix.clone(),
             suffix: self.suffix.clone(),
             case: self.case,
             extension_case: self.extension_case,
             number_format: self.number_format,
             number_position: self.number_position,
+            number_by_camera: self.number_by_camera,
             numbering: self.numbering_on.then_some(crate::rename::Numbering {
                 start: self.num_start,
                 step: self.num_step,
@@ -1006,8 +1284,10 @@ impl BatchRenameState {
 /// UI state for the rename editor.
 pub struct RenameState {
     pub path: PathBuf,
+    pub new_folder: bool,
     pub siblings: Vec<String>,
     pub buffer: String,
+    pub(crate) keep_extension: bool,
     pub error: Option<String>,
 }
 
@@ -1243,6 +1523,10 @@ impl App {
             free_space,
             persistence.clone(),
         );
+        if let Some(session) = &session {
+            ws.listing_column_presets = session.listing_column_presets.clone();
+            ws.new_tabs_at_end = session.new_tabs_at_end;
+        }
         let ui_scale =
             crate::accessibility::sanitize_text_scale(session.as_ref().map_or(1.0, |s| s.ui_scale));
         cc.egui_ctx.set_zoom_factor(ui_scale);
@@ -1303,6 +1587,15 @@ impl App {
             show_size_bars: session.as_ref().is_some_and(|s| s.show_size_bars),
             show_compare: session.as_ref().is_some_and(|s| s.show_compare),
             show_key_bar: session.as_ref().is_some_and(|s| s.show_key_bar),
+            double_click_closes_tab: session.as_ref().is_some_and(|s| s.double_click_closes_tab),
+            open_folder_shortcut_in_foreground: session.as_ref().is_some_and(|s| s.open_folder_shortcut_in_foreground),
+            hide_single_folder_tab_bar: session.as_ref().is_some_and(|s| s.hide_single_folder_tab_bar),
+            folder_tabs_at_bottom: session.as_ref().is_some_and(|s| s.folder_tabs_at_bottom),
+            wrap_folder_tabs: session.as_ref().is_some_and(|s| s.wrap_folder_tabs),
+            show_tab_close_buttons: session.as_ref().is_some_and(|s| s.show_tab_close_buttons),
+            keep_pane_focus_on_tab_click: session.as_ref().is_some_and(|s| s.keep_pane_focus_on_tab_click),
+            show_transfer_destination_tabs: session.as_ref().is_some_and(|s| s.show_transfer_destination_tabs),
+            select_full_name_on_rename: session.as_ref().is_some_and(|s| s.select_full_name_on_rename),
             // A first launch has no saved choice, so it follows the system.
             follow_system_theme: session.as_ref().is_none_or(|s| s.theme_follow_system),
             recent_order: session
@@ -1313,6 +1606,20 @@ impl App {
                 .map_or(crate::panel::RecentMatchMode::Fuzzy, |s| {
                     s.recent_match_mode
                 }),
+            saved_result_masks: session.as_ref().map_or_else(Default::default, |s| s.result_mask_presets()),
+            recent_archive_outputs: session
+                .as_ref()
+                .map_or_else(Default::default, |s| s.recent_archive_outputs.clone()),
+            recent_transfer_destinations: session
+                .as_ref()
+                .map_or_else(Default::default, |s| s.recent_transfer_destinations.clone()),
+            recent_disk_usage_roots: session.as_ref().map_or_else(Default::default, |s| s.recent_disk_usage_roots.clone()),
+            recent_folder_names: session
+                .as_ref()
+                .map_or_else(Vec::new, |s| s.recent_folder_names.clone()),
+            default_archive_output: session
+                .as_ref()
+                .and_then(|s| s.default_archive_output.clone()),
             rename_presets: session
                 .as_ref()
                 .map(|s| s.rename_presets.clone())
@@ -1489,6 +1796,15 @@ impl App {
             show_size_bars: false,
             show_compare: false,
             show_key_bar: false,
+            double_click_closes_tab: false,
+            open_folder_shortcut_in_foreground: false,
+            hide_single_folder_tab_bar: false,
+            folder_tabs_at_bottom: false,
+            wrap_folder_tabs: false,
+            show_tab_close_buttons: false,
+            keep_pane_focus_on_tab_click: false,
+            show_transfer_destination_tabs: false,
+            select_full_name_on_rename: false,
             follow_system_theme: false,
             theme_palette: None,
             custom_theme: Default::default(),
@@ -1502,9 +1818,20 @@ impl App {
             failure_notice_seen: std::collections::HashSet::new(),
             recent_order: crate::panel::RecentOrder::Frecency,
             recent_match_mode: crate::panel::RecentMatchMode::Fuzzy,
+            saved_result_masks: Default::default(),
             search_engine: crate::search::SearchEngine::default(),
             search_history: crate::search::QueryHistory::default(),
             content_index,
+            last_find_export: None,
+            find_export_receiver: None,
+            sync_export_receiver: None,
+            duplicate_export_receiver: None,
+            disk_usage_export_receiver: None,
+            command_export_receiver: None,
+            last_command_export: None,
+            last_duplicate_export: None,
+            last_disk_usage_export: None,
+            archive_export_receiver: None,
             toasts: crate::toasts::ToastQueue::default(),
             receipts: crate::receipts::ReceiptLog::default(),
             recovery,
@@ -1534,6 +1861,11 @@ impl App {
             checksum_generation: 0,
             checksum_paths: Vec::new(),
             archive_keep_preferences: archive_dialog::ContentKeep::default(),
+            recent_archive_outputs: std::collections::VecDeque::new(),
+            recent_transfer_destinations: Default::default(),
+            recent_disk_usage_roots: Default::default(),
+            recent_folder_names: Vec::new(),
+            default_archive_output: None,
             checksum_calculation: crate::checksum::Preferences::default().calculation,
             checksum_chosen_algorithms: crate::checksum::Preferences::default().checked,
             checksum_calculated_algorithms: crate::checksum::AlgorithmSet::all(),
@@ -1641,6 +1973,7 @@ impl App {
         let left_view = self.ws.left.view_config();
         let right_view = self.ws.right.view_config();
         crate::session::Session {
+            listing_column_presets: self.ws.listing_column_presets.clone(),
             left_path: self.ws.left.current_path.clone(),
             right_path: self.ws.right.current_path.clone(),
             active_left: self.ws.active == ActivePanel::Left,
@@ -1660,6 +1993,16 @@ impl App {
             show_size_bars: self.show_size_bars,
             show_compare: self.show_compare,
             show_key_bar: self.show_key_bar,
+            double_click_closes_tab: self.double_click_closes_tab,
+            open_folder_shortcut_in_foreground: self.open_folder_shortcut_in_foreground,
+            hide_single_folder_tab_bar: self.hide_single_folder_tab_bar,
+            folder_tabs_at_bottom: self.folder_tabs_at_bottom,
+            wrap_folder_tabs: self.wrap_folder_tabs,
+            show_tab_close_buttons: self.show_tab_close_buttons,
+            keep_pane_focus_on_tab_click: self.keep_pane_focus_on_tab_click,
+            new_tabs_at_end: self.ws.new_tabs_at_end,
+            show_transfer_destination_tabs: self.show_transfer_destination_tabs,
+            select_full_name_on_rename: self.select_full_name_on_rename,
             left_view: crate::session::PersistedLeftView::from(left_view),
             right_view: crate::session::PersistedRightView::from(right_view),
             palette_usage: self.palette_usage.clone(),
@@ -1669,6 +2012,13 @@ impl App {
             recent_stats,
             recent_order: self.recent_order,
             recent_match_mode: self.recent_match_mode,
+            saved_result_mask: None,
+            saved_result_masks: self.saved_result_masks.clone(),
+            recent_archive_outputs: self.recent_archive_outputs.clone(),
+            recent_transfer_destinations: self.recent_transfer_destinations.clone(),
+            recent_disk_usage_roots: self.recent_disk_usage_roots.clone(),
+            recent_folder_names: self.recent_folder_names.clone(),
+            default_archive_output: self.default_archive_output.clone(),
             search_history: self.search_history.clone(),
             rename_presets: self.rename_presets.clone(),
             durability_profile: self.ws.durability_profile,

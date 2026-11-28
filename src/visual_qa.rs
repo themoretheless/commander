@@ -27311,7 +27311,7 @@ impl eframe::App for VisualQaApp {
                         .tools
                         .treemap
                         .as_ref()
-                        .is_some_and(|state| state.tree_share_parent)
+                        .is_some_and(|state| state.tree_share == crate::app::DiskTreeShare::Parent)
                     && ctx.data(|data| {
                         data.get_temp::<(u64, Option<u128>)>(egui::Id::new((
                             "disk-tree-share-value",

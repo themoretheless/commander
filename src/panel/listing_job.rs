@@ -45,6 +45,8 @@ pub(super) enum PendingFocus {
         scroll_anchor: usize,
     },
     NamedChild(String),
+    ExactChild(PathBuf),
+    SelectedChildren(Vec<PathBuf>),
 }
 
 #[allow(dead_code)]

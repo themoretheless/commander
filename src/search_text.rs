@@ -2,6 +2,107 @@
 //! Callers own byte limits, EOF proof and cancellation.
 use std::borrow::Cow;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum SearchEncoding {
+    #[default]
+    Auto,
+    Utf8KeepBom,
+    Utf16Le,
+    Utf16Be,
+    Windows1251,
+    Windows1252,
+    Other(#[serde(with = "encoding_label")] &'static encoding_rs::Encoding),
+}
+
+impl SearchEncoding {
+    pub(crate) fn parse(label: &str) -> Option<Self> {
+        if label.trim().eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        if label.trim().eq_ignore_ascii_case("none") {
+            return Some(Self::Utf8KeepBom);
+        }
+        let encoding = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes())?;
+        Some(if encoding == encoding_rs::UTF_16LE {
+            Self::Utf16Le
+        } else if encoding == encoding_rs::UTF_16BE {
+            Self::Utf16Be
+        } else if encoding == encoding_rs::WINDOWS_1251 {
+            Self::Windows1251
+        } else if encoding == encoding_rs::WINDOWS_1252 {
+            Self::Windows1252
+        } else {
+            Self::Other(encoding)
+        })
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Utf8KeepBom => "none",
+            Self::Utf16Le => "utf-16le",
+            Self::Utf16Be => "utf-16be",
+            Self::Windows1251 => "windows-1251",
+            Self::Windows1252 => "windows-1252",
+            Self::Other(encoding) => encoding.name(),
+        }
+    }
+
+    pub(crate) fn decode(self, bytes: &[u8]) -> Cow<'_, str> {
+        let encoding = match self {
+            Self::Auto => return decode(bytes),
+            Self::Utf8KeepBom => return String::from_utf8_lossy(bytes),
+            Self::Utf16Le => encoding_rs::UTF_16LE,
+            Self::Utf16Be => encoding_rs::UTF_16BE,
+            Self::Windows1251 => encoding_rs::WINDOWS_1251,
+            Self::Windows1252 => encoding_rs::WINDOWS_1252,
+            Self::Other(encoding) => encoding,
+        };
+        encoding.decode_with_bom_removal(bytes).0
+    }
+}
+
+mod encoding_label {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(
+        encoding: &&'static encoding_rs::Encoding,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(encoding.name())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<&'static encoding_rs::Encoding, D::Error> {
+        let label = String::deserialize(deserializer)?;
+        match super::SearchEncoding::parse(&label) {
+            Some(super::SearchEncoding::Other(encoding)) => Ok(encoding),
+            _ => Err(D::Error::custom("invalid additional search encoding")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ReadOptions {
+    pub encoding: SearchEncoding,
+    pub include_binary: bool,
+}
+
+impl ReadOptions {
+    pub(crate) fn rejects(self, bytes: &[u8]) -> bool {
+        if self.include_binary {
+            return false;
+        }
+        let head = &bytes[..bytes.len().min(8192)];
+        match self.encoding {
+            SearchEncoding::Auto => binary_head(head),
+            SearchEncoding::Utf16Le | SearchEncoding::Utf16Be => head.as_chunks::<2>().0.contains(&[0; 2]),
+            _ => head.contains(&0),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Encoding {
     Utf8,

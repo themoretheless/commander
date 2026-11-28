@@ -22,6 +22,19 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const fn item_label(self) -> &'static str {
+        match self {
+            Self::Folder => "Folder",
+            Self::Image => "Image",
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Document => "Document",
+            Self::Code => "Code",
+            Self::Archive => "Archive",
+            Self::Other => "Other",
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Folder => "folders",

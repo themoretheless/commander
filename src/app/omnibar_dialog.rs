@@ -10,13 +10,14 @@ use crate::omnibar::OmnibarMode;
 pub struct OmnibarState {
     pub(crate) input: String,
     pub(crate) opening_panel: ActivePanel,
+    opening_tab_revision: u64,
     recent_base: PathBuf,
     recent_scoped: bool,
     pub(crate) selected: usize,
     pub(crate) probe: Option<crate::path_probe::PathProbeController>,
     /// Path input submitted with Enter before the probe finished; it goes
     /// once the probe validates that same input.
-    pub(crate) pending_go: Option<String>,
+    pending_go: Option<(String, PathDestination)>,
     pub(crate) assigning_slot: bool,
     pub(crate) favorites: crate::bookmarks::Bookmarks,
     pub(crate) favorite_cache: crate::favorite_search::Cache,
@@ -25,16 +26,27 @@ pub struct OmnibarState {
     pub(crate) favorite_case: crate::favorite_search::CaseMode,
     pub(crate) favorite_target: crate::workspace::FavoriteTarget,
     list_submit: Option<String>,
+    saved_search_pane: Option<ActivePanel>,
+    edit_saved_search: bool,
     tabs: Vec<crate::tab_search::Entry>,
     tab_search: crate::tab_search::Search,
-    tab_scope: crate::tab_search::Scope,
+    tab_options: crate::tab_search::Options,
+    tab_folder: Option<std::path::PathBuf>,
+    last_tab_close: Option<(crate::tab_search::Entry, u64)>,
+    last_tab_group_close: Option<([usize; 2], u64)>,
+    closed_tab_query: String,
+    tab_import: String,
+    tab_import_pane: ActivePanel,
+    tab_import_skip_open: bool,
+    tab_import_reveal: bool,
+    tab_import_grouped: bool,
 }
 
 #[cfg(feature = "visual-qa")]
 impl OmnibarState {
     pub(crate) fn tab_picker_snapshot(&self) -> serde_json::Value {
         let entry = |e: &crate::tab_search::Entry| serde_json::json!({"side":e.side_label(),"index":e.index,"revision":e.revision,"path":e.path.to_string_lossy(),"name":e.name,"current":e.current,"focused":e.focused,"protected":e.protected,"pin":e.pin.as_ref().map(|p|p.to_string_lossy())});
-        serde_json::json!({"input":self.input,"scope":self.tab_scope.label(),"selected":self.selected,"entries":self.tabs.iter().map(entry).collect::<Vec<_>>(),"matches":self.tab_search.rows.iter().map(|&i|entry(&self.tabs[i])).collect::<Vec<_>>(),"too_long":self.tab_search.too_long})
+        serde_json::json!({"input":self.input,"scope":self.tab_options.scope.label(),"selected":self.selected,"entries":self.tabs.iter().map(entry).collect::<Vec<_>>(),"matches":self.tab_search.rows.iter().map(|&i|entry(&self.tabs[i])).collect::<Vec<_>>(),"too_long":self.tab_search.too_long})
     }
     pub(crate) fn recent_scope_snapshot(&self) -> serde_json::Value {
         serde_json::json!({"base":self.recent_base,"enabled":self.recent_scoped,"query":self.input,"selected":self.selected})
@@ -54,6 +66,7 @@ enum OmniRow {
         slot: Option<u8>,
     },
     Command(usize),
+    SavedSearch { name: String, root: PathBuf, pinned: bool },
     QuickSlot {
         slot: u8,
         name: String,
@@ -63,11 +76,15 @@ enum OmniRow {
     AssignSlot(u8),
 }
 
-fn tab_scope_controls(ui: &mut egui::Ui, scope: &mut crate::tab_search::Scope) -> bool {
+fn tab_scope_controls(
+    ui: &mut egui::Ui,
+    scope: &mut crate::tab_search::Scope,
+    opening_panel: ActivePanel,
+) -> bool {
     let before = *scope;
     ui.horizontal_wrapped(|ui| {
         ui.label("Show tabs in:");
-        for value in crate::tab_search::Scope::ALL {
+        for value in crate::tab_search::Scope::choices(opening_panel) {
             let response=ui.selectable_value(scope,value,value.label()).on_hover_text("Search only the chosen pane's tabs. This changes the list without changing pane focus or loading folders. Resets on reopen.");
             #[cfg(any(test,feature="visual-qa"))]
             ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new(("tab-picker-scope",value.label())),response.rect));
@@ -78,14 +95,18 @@ fn tab_scope_controls(ui: &mut egui::Ui, scope: &mut crate::tab_search::Scope) -
     *scope != before
 }
 
-fn favorite_scope_controls(ui: &mut egui::Ui, scope: &mut crate::favorite_search::Scope) -> bool {
+fn search_field_controls(
+    ui: &mut egui::Ui,
+    scope: &mut crate::favorite_search::Scope,
+    _picker_id: &str,
+) -> bool {
     let before = *scope;
     ui.horizontal_wrapped(|ui| {
         ui.small("Search in:");
         for value in crate::favorite_search::Scope::ALL {
-            let response = ui.selectable_value(scope, value, value.label()).on_hover_text("Name matches the saved favorite label. Full path matches the complete saved folder path. Name + path ranks label matches first. Applies to every matching and letter-case mode; resets on close. No folder checks.");
+            let response = ui.selectable_value(scope, value, value.label()).on_hover_text("Name searches the item label. Full path searches the complete folder path. Name + path ranks name matches first. Resets when the switcher closes.");
             #[cfg(any(test, feature="visual-qa"))]
-            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("favorite-picker-scope",value.label())),response.rect));
+            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new((_picker_id,value.label())),response.rect));
             #[cfg(not(any(test, feature="visual-qa")))]
             let _ = response;
         }
@@ -93,17 +114,18 @@ fn favorite_scope_controls(ui: &mut egui::Ui, scope: &mut crate::favorite_search
     *scope != before
 }
 
-fn favorite_mode_controls(
+fn search_mode_controls(
     ui: &mut egui::Ui,
     mode: &mut crate::favorite_search::SearchMode,
+    _picker_id: &str,
 ) -> bool {
     let before = *mode;
     ui.horizontal_wrapped(|ui| {
         ui.small("Matching:");
         for value in crate::favorite_search::SearchMode::ALL {
-            let response = ui.selectable_value(mode, value, value.label()).on_hover_text("Match the selected favorite fields. Literal searches a substring; Exact and Glob match the whole field. Glob * stays within a path component; ** can cross folders; ? matches one UTF-8 byte. Regex uses Rust regex syntax. Invalid patterns show no results. Resets on close.");
+            let response = ui.selectable_value(mode, value, value.label()).on_hover_text("Match the selected fields. Literal searches a substring; Exact and Glob match the whole field. Glob * stays within a path component; ** can cross folders; ? matches one UTF-8 byte. Regex uses Rust regex syntax. Invalid patterns show no results. Resets on close.");
             #[cfg(any(test, feature="visual-qa"))]
-            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("favorite-picker-mode", value.label())), response.rect));
+            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new((_picker_id, value.label())), response.rect));
             #[cfg(not(any(test, feature="visual-qa")))]
             let _ = response;
         }
@@ -111,7 +133,11 @@ fn favorite_mode_controls(
     *mode != before
 }
 
-fn favorite_case_controls(ui: &mut egui::Ui, mode: &mut crate::favorite_search::CaseMode) -> bool {
+fn search_case_controls(
+    ui: &mut egui::Ui,
+    mode: &mut crate::favorite_search::CaseMode,
+    _picker_id: &str,
+) -> bool {
     let before = *mode;
     ui.horizontal_wrapped(|ui| {
         ui.small("Letter case:");
@@ -121,9 +147,9 @@ fn favorite_case_controls(ui: &mut egui::Ui, mode: &mut crate::favorite_search::
             (crate::favorite_search::CaseMode::Match, "Match case"),
         ] {
             let response = ui.selectable_value(mode, value, label)
-                .on_hover_text("Applies to favorite names and paths. Smart case matches uppercase queries exactly; lowercase queries ignore case. Resets when the switcher closes.");
+                .on_hover_text("Applies to names and paths. Smart case is case-sensitive when the query contains uppercase letters. Resets when the switcher closes.");
             #[cfg(any(test, feature="visual-qa"))]
-            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("favorite-picker-case",label)),response.rect));
+            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new((_picker_id,label)),response.rect));
             #[cfg(not(any(test, feature="visual-qa")))]
             let _ = response;
         }
@@ -142,6 +168,7 @@ fn recent_order_controls(
         for (order, label) in [
             (crate::panel::RecentOrder::Frecency, "Frequent + recent"),
             (crate::panel::RecentOrder::Chronological, "Recent first"),
+            (crate::panel::RecentOrder::Frequency, "Most visited"),
         ] {
             let response = ui.selectable_label(current == order, label);
             #[cfg(any(test, feature = "visual-qa"))]
@@ -229,11 +256,62 @@ fn recent_forget_control(ui: &mut egui::Ui, row: Option<&OmniRow>) -> (bool, Opt
     )
 }
 
+enum TabEdit {
+    CloseProtection,
+    PinnedFolder,
+    FullPathLabel,
+    Title(String),
+    Duplicate,
+    OpenReturnPointInBackground,
+    CopyToOtherPane,
+    MoveToOtherPane,
+    Reorder(usize),
+}
+
+enum TabImportMode {
+    Folders,
+    Reveal,
+    Grouped,
+}
+
 enum OmniAction {
     Tab(crate::tab_search::Entry),
+    CopyTabPath(crate::tab_search::Entry),
+    ShowTabsForFolder(crate::tab_search::Entry),
+    CopyTabReturnPoint(crate::tab_search::Entry),
+    CopyShownTabPaths(Vec<crate::tab_search::Entry>, bool),
+    CopyShownTabsToOtherPane(Vec<crate::tab_search::Entry>),
+    CloseTabs(Vec<crate::tab_search::Entry>),
+    EditTabs(Vec<crate::tab_search::Entry>, crate::workspace::tabs::TabBatchEdit),
+    CloseTab(crate::tab_search::Entry),
+    EditTab(crate::tab_search::Entry, TabEdit),
+    UndoTabClose,
+    UndoTabGroupClose,
+    ReopenRecentTabs(ActivePanel, ActivePanel, Vec<usize>, u64),
+    ForgetRecentTabs(ActivePanel, Vec<usize>, u64),
+    CopyRecentTabPaths(Vec<PathBuf>, bool, u64),
+    ImportTabPaths(ActivePanel, Vec<PathBuf>, TabImportMode, u64),
+    SortTabs(ActivePanel, crate::workspace::tabs::TabSort, u64),
     Go(std::path::PathBuf),
+    RevealPath { path: PathBuf, side: ActivePanel },
+    RevealPathInTab { path: PathBuf, activate: bool },
+    OpenFolderInOtherPane(PathBuf),
+    CopyFolderLocation(PathBuf, bool),
+    CopyEntryLocation(PathBuf, crate::clipboard::PathStyle),
+    OpenTypedFile(PathBuf),
+    PreviewTypedFile(PathBuf),
+    BookmarkFolderLocation(PathBuf),
+    SetFolderReturnPoint(PathBuf),
+    FindAt(PathBuf),
+    OpenFolderTab {
+        path: PathBuf,
+        side: ActivePanel,
+        activate: bool,
+        favorite: bool,
+    },
     Favorite(std::path::PathBuf),
     Run(String, crate::command::Command),
+    SavedSearch(String),
     ChooseSlot,
     Search(String),
     Shell(String),
@@ -244,6 +322,7 @@ fn row_action(row: &OmniRow, matches: &[crate::command::CommandMatch]) -> OmniAc
         OmniRow::Tab(entry) => OmniAction::Tab(entry.clone()),
         OmniRow::Folder { path, .. } => OmniAction::Go(path.clone()),
         OmniRow::Favorite { path, .. } => OmniAction::Favorite(path.clone()),
+        OmniRow::SavedSearch { name, .. } => OmniAction::SavedSearch(name.clone()),
         OmniRow::Command(index) => {
             OmniAction::Run(matches[*index].label.to_string(), matches[*index].command)
         }
@@ -271,6 +350,48 @@ fn enter_target(selected: usize, focused: Option<usize>, enabled: &[bool]) -> Op
         .copied()
         .unwrap_or(false)
         .then_some(index)
+}
+
+fn consume_folder_tab_shortcut(ctx: &egui::Context, mode: &OmnibarMode<'_>) -> Option<bool> {
+    if !matches!(mode, OmnibarMode::Jump(_) | OmnibarMode::Favorites(_) | OmnibarMode::Path(_)) {
+        return None;
+    }
+    ctx.input_mut(|input| {
+        let mut activate = None;
+        input.events.retain(|event| {
+            let egui::Event::Key {
+                key: egui::Key::Enter,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = event else {
+                return true;
+            };
+            if !modifiers.command {
+                return true;
+            }
+            if !repeat && !modifiers.alt && activate.is_none() {
+                activate = Some(modifiers.shift);
+            }
+            false
+        });
+        activate
+    })
+}
+
+fn folder_tab_action(row: &OmniRow, side: ActivePanel, activate: bool) -> Option<OmniAction> {
+    let (path, favorite) = match row {
+        OmniRow::Folder { path, pinned } => (path, *pinned),
+        OmniRow::Favorite { path, .. } => (path, true),
+        _ => return None,
+    };
+    Some(OmniAction::OpenFolderTab {
+        path: path.clone(),
+        side,
+        activate,
+        favorite,
+    })
 }
 
 /// Show `path` with the home folder abbreviated to `~`. Component-aware, so
@@ -334,30 +455,91 @@ fn step_selection(enabled: &[bool], selected: usize, up: bool, down: bool) -> us
 /// while the probe is still waiting or checking, the submit is remembered
 /// and fires once it turns valid. Editing the input or a probe error drops
 /// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathDestination {
+    Current,
+    OtherPane,
+    Tab { activate: bool },
+}
+
 fn path_submit(
-    enter: bool,
-    pending: &mut Option<String>,
+    destination: Option<PathDestination>,
+    pending: &mut Option<(String, PathDestination)>,
     input: &str,
     status: Option<&crate::path_probe::ProbeStatus>,
     validated: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
+) -> Option<(PathBuf, PathDestination)> {
     use crate::path_probe::ProbeStatus;
-    if pending.as_deref().is_some_and(|pending| pending != input) {
+    if pending.as_ref().is_some_and(|(pending, _)| pending != input) {
         *pending = None;
     }
-    if !enter && pending.is_none() {
-        return None;
-    }
+    let destination = destination.or_else(|| pending.as_ref().map(|(_, destination)| *destination))?;
     if let Some(path) = validated {
         *pending = None;
-        return Some(path.to_path_buf());
+        return Some((path.to_path_buf(), destination));
     }
     *pending = matches!(
         status,
         Some(ProbeStatus::Waiting | ProbeStatus::Busy | ProbeStatus::Checking)
     )
-    .then(|| input.to_string());
+    .then(|| (input.to_string(), destination));
     None
+}
+
+fn typed_path_action(
+    path: PathBuf,
+    destination: PathDestination,
+    source: ActivePanel,
+    is_entry: bool,
+) -> OmniAction {
+    match (destination, is_entry) {
+        (PathDestination::Current, true) => OmniAction::RevealPath { path, side: source },
+        (PathDestination::OtherPane, true) => OmniAction::RevealPath { path, side: source.other() },
+        (PathDestination::Tab { activate }, true) => OmniAction::RevealPathInTab { path, activate },
+        (PathDestination::Current, false) => OmniAction::Go(path),
+        (PathDestination::OtherPane, false) => OmniAction::OpenFolderInOtherPane(path),
+        (PathDestination::Tab { activate }, false) => OmniAction::OpenFolderTab {
+            path,
+            side: source,
+            activate,
+            favorite: false,
+        },
+    }
+}
+
+fn typed_file_open_request(path: PathBuf) -> Option<crate::ports::OpenRequest> {
+    (path.is_absolute() && path.is_file()).then_some(crate::ports::OpenRequest::OpenPath(path))
+}
+
+fn format_entry_location(
+    path: &std::path::Path,
+    style: crate::clipboard::PathStyle,
+) -> Result<String, &'static str> {
+    use crate::clipboard::PathStyle;
+
+    let text = match style {
+        PathStyle::FullPath => path.to_str(),
+        PathStyle::NameOnly => path.file_name().and_then(std::ffi::OsStr::to_str),
+        PathStyle::NameWithoutExtension => path.file_stem().and_then(std::ffi::OsStr::to_str),
+        PathStyle::ParentPath => path.parent().and_then(std::path::Path::to_str),
+        PathStyle::ParentFileUrl => {
+            let parent = path.parent().ok_or("The file has no containing folder")?;
+            return format_entry_location(parent, PathStyle::FileUrl);
+        }
+        PathStyle::FileUrl => {
+            if !path.is_absolute() {
+                return Err("A file link requires an absolute path");
+            }
+            #[cfg(windows)]
+            return crate::clipboard::windows_drive_file_url(path)
+                .ok_or("A file link requires a local drive path representable as UTF-8");
+            #[cfg(not(windows))]
+            return Ok(crate::clipboard::format(&[path.to_path_buf()], style, None));
+        }
+        _ => return Err("Unsupported file location format"),
+    };
+    text.map(str::to_owned)
+        .ok_or("The file location cannot be represented as UTF-8 text")
 }
 
 /// "1 saved search", "N saved searches".
@@ -374,9 +556,14 @@ const fn copy_style(command: crate::command::Command) -> Option<crate::clipboard
     use crate::clipboard::PathStyle;
     use crate::command::Command;
     match command {
+        Command::CopyPathForwardSlash => Some(PathStyle::FullPathForwardSlash),
+        Command::CopyPathBackslash => Some(PathStyle::FullPathBackslash),
         Command::CopyPath => Some(PathStyle::FullPath),
         Command::CopyName => Some(PathStyle::NameOnly),
+        Command::CopyNameWithoutExtension => Some(PathStyle::NameWithoutExtension),
+        Command::CopyParentPathWithSeparator => Some(PathStyle::ParentPathWithSeparator),
         Command::CopyParentPath => Some(PathStyle::ParentPath),
+        Command::CopyParentFileUrl => Some(PathStyle::ParentFileUrl),
         Command::CopyFileUrl => Some(PathStyle::FileUrl),
         Command::CopyShellPath => Some(PathStyle::ShellEscaped),
         Command::CopyRelativePath => Some(PathStyle::RelativeToOther),
@@ -428,6 +615,56 @@ const fn selection_reveal_requested(up: bool, down: bool, input_changed: bool) -
 }
 
 impl App {
+    pub(super) fn bookmark_folder_location(&mut self, path: PathBuf, ctx: &egui::Context) {
+        use crate::toasts::ToastKind;
+
+        let (message, kind) = match self.ws.bookmark_folder(path) {
+            Ok(0) => ("This folder is already in Favorites".into(), ToastKind::Info),
+            Ok(_) => ("Folder added to Favorites".into(), ToastKind::Success),
+            Err(message) => (message, ToastKind::Error),
+        };
+        self.toast(ctx, kind, message, false);
+    }
+
+    pub(super) fn open_folder_in_other_pane(
+        &mut self,
+        source: ActivePanel,
+        path: &std::path::Path,
+        ctx: &egui::Context,
+    ) -> bool {
+        if !self.ws.open_folder_at(source, path, crate::workspace::FavoriteTarget::OtherPanel) {
+            self.toast(
+                ctx,
+                crate::toasts::ToastKind::Info,
+                "Could not open the folder in the other pane",
+                false,
+            );
+            return false;
+        }
+        if super::update::pane_tool_covers(&self.ui.tools, source.other()) {
+            self.ui.tools = super::ui_state::PaneTools::default();
+        }
+        ctx.request_repaint();
+        true
+    }
+
+    pub(super) fn copy_folder_location(&mut self, path: PathBuf, url: bool, ctx: &egui::Context) {
+        let text = if url {
+            super::tabs::format_folder_tab_urls(std::slice::from_ref(&path))
+        } else {
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| "The folder path cannot be represented as UTF-8 text")
+        };
+        match text {
+            Ok(text) => {
+                let label = if url { "folder link" } else { "folder path" };
+                self.write_clipboard(&text, label, ctx);
+            }
+            Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
+        }
+    }
+
     fn persist_recent_change(&mut self, ctx: &egui::Context, success: &str, failure: &str) {
         let snapshot = self.to_session();
         let saved = crate::persistence::report_save(
@@ -461,6 +698,7 @@ impl App {
         self.ui.modals.palette_input = Some(OmnibarState {
             input,
             opening_panel: self.ws.active,
+            opening_tab_revision: self.ws.tab_revision(),
             recent_base: self.ws.active_panel_ref().current_path.clone(),
             recent_scoped: false,
             selected,
@@ -474,11 +712,34 @@ impl App {
             favorite_scope: Default::default(),
             favorite_target: crate::workspace::FavoriteTarget::CurrentPanel,
             list_submit: None,
+            saved_search_pane: None,
+            edit_saved_search: false,
             tabs,
             tab_search: Default::default(),
-            tab_scope: Default::default(),
+            tab_options: Default::default(),
+            tab_folder: None,
+            last_tab_close: None,
+            last_tab_group_close: None,
+            closed_tab_query: String::new(),
+            tab_import: String::new(),
+            tab_import_pane: self.ws.active,
+            tab_import_skip_open: false,
+            tab_import_reveal: false,
+            tab_import_grouped: false,
         });
         Self::mark_modal_opened(ctx, UiModal::Palette);
+    }
+
+    pub(super) fn show_tabs_for_folder(
+        &mut self,
+        ctx: &egui::Context,
+        path: std::path::PathBuf,
+    ) {
+        self.open_omnibar(ctx, "#".into());
+        if let Some(state) = &mut self.ui.modals.palette_input {
+            state.tab_folder = Some(path);
+            state.selected = 0;
+        }
     }
 
     /// Cmd+L: the omnibar pre-filled with the active folder as a path.
@@ -566,7 +827,18 @@ impl App {
         let mut matches = command_query
             .filter(|_| shown_commands > 0)
             .map(|q| {
-                if self.custom_shortcuts.is_empty() {
+                let names = self.ws.listing_column_presets.each_ref().map(|preset| {
+                    preset.as_ref().map(|preset| preset.name.trim()).filter(|name| !name.is_empty())
+                });
+                if names.iter().any(Option::is_some) {
+                    crate::command::rank_with_preset_names(
+                        q,
+                        &self.palette_usage,
+                        self.palette_tick,
+                        &names,
+                        |command, default| self.custom_shortcuts.hints(command, default),
+                    )
+                } else if self.custom_shortcuts.is_empty() {
                     crate::command::rank(q, &self.palette_usage, self.palette_tick)
                 } else {
                     crate::command::rank_with_shortcuts(
@@ -589,8 +861,17 @@ impl App {
         let shortcut_hints: Vec<String> = matches
             .iter()
             .map(|m| {
+                let shortcut = if self.open_folder_shortcut_in_foreground {
+                    match m.command {
+                        crate::command::Command::OpenFolderTab => "Cmd+Up",
+                        crate::command::Command::OpenFolderBackgroundTab => "",
+                        _ => m.shortcut,
+                    }
+                } else {
+                    m.shortcut
+                };
                 self.custom_shortcuts
-                    .hints(m.command, m.shortcut)
+                    .hints(m.command, shortcut)
                     .join(" / ")
             })
             .collect();
@@ -650,7 +931,7 @@ impl App {
                 let state = self.ui.modals.palette_input.as_mut().unwrap();
                 state
                     .tab_search
-                    .refresh(&state.tabs, query, state.tab_scope);
+                    .refresh_folder(&state.tabs, query, state.tab_options, state.tab_folder.as_deref());
                 rows = state
                     .tab_search
                     .rows
@@ -682,6 +963,16 @@ impl App {
                     })
                     .collect();
             }
+            OmnibarMode::SavedSearches(query) => {
+                let needle = query.to_lowercase();
+                rows.extend(self.smart_folders_mut().ordered()
+                    .filter(|definition| super::saved_search_dialog::matches_saved_search(definition, &needle))
+                    .map(|definition| OmniRow::SavedSearch {
+                        name: definition.name.clone(),
+                        root: definition.root.clone(),
+                        pinned: definition.pinned,
+                    }));
+            }
             OmnibarMode::Command(_) => rows.extend((0..matches.len()).map(OmniRow::Command)),
             OmnibarMode::Path(_) | OmnibarMode::Search(_) | OmnibarMode::Shell(_) => {}
         }
@@ -707,6 +998,20 @@ impl App {
                     });
                 }
             }
+            if matches!(mode, OmnibarMode::Command(_)) && !query.trim().is_empty() {
+                let saved = self.smart_folders_mut();
+                rows.extend(saved.ordered()
+                    .filter(|definition| dynamic_row_matches(
+                        &format!("Run saved search: {}", definition.name),
+                        query,
+                    ))
+                    .take(12)
+                    .map(|definition| OmniRow::SavedSearch {
+                        name: definition.name.clone(),
+                        root: definition.root.clone(),
+                        pinned: definition.pinned,
+                    }));
+            }
             let label = "Assign quick-jump slot";
             if dynamic_row_matches(label, query) {
                 rows.push(OmniRow::AssignSlotPrompt);
@@ -728,15 +1033,20 @@ impl App {
             )
         });
         let row_enabled = |row: &OmniRow| match row {
-            OmniRow::Folder { .. } | OmniRow::Favorite { .. } | OmniRow::Tab(_) => true,
+            OmniRow::Folder { .. } | OmniRow::Favorite { .. } | OmniRow::Tab(_) | OmniRow::SavedSearch { .. } => true,
             OmniRow::Command(i) => availabilities[*i].enabled,
             OmniRow::QuickSlot { .. } | OmniRow::AssignSlotPrompt | OmniRow::AssignSlot(_) => true,
         };
 
+        let tab_revision = self.ws.tab_revision();
+        let has_closed_tabs = [ActivePanel::Left, ActivePanel::Right]
+            .into_iter()
+            .any(|side| self.ws.closed_tab_count(side) != 0);
         let state = self.ui.modals.palette_input.as_mut().unwrap();
         let (up, down) = consume_selection_arrows(ctx);
+        let mut folder_tab_activation = consume_folder_tab_shortcut(ctx, &mode);
         let key_enter = ctx.input(|input| input.key_pressed(egui::Key::Enter));
-        let mut enter = if matches!(mode, OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_)) {
+        let mut enter = if matches!(mode, OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_) | OmnibarMode::SavedSearches(_)) {
             list_submit_ready(key_enter, &mut state.list_submit, &state.input)
         } else {
             state.list_submit = None;
@@ -749,6 +1059,11 @@ impl App {
             let exact = p.input().to_string();
             p.validated_path(&exact).map(std::path::Path::to_path_buf)
         });
+        let validated_entry = state
+            .probe
+            .as_ref()
+            .and_then(|probe| probe.validated_entry(probe.input()))
+            .map(std::path::Path::to_path_buf);
         let probe_status = state
             .probe
             .as_ref()
@@ -764,6 +1079,8 @@ impl App {
         let mut forget_recent = None;
         let mut recent_interaction = false;
         let mut action: Option<OmniAction> = None;
+        let mut saved_search_root = None;
+        let mut edit_saved_search = false;
         let cancel = escape_requested;
         let width = (ctx.content_rect().width() - 32.0).clamp(280.0, 640.0);
         let mut input_id = None;
@@ -827,21 +1144,54 @@ impl App {
                         }
                     }
                     if resp.changed() {
-                        if matches!(OmnibarMode::parse(&state.input),OmnibarMode::Tabs(_)) || matches!(mode,OmnibarMode::Tabs(_)) {rows.clear();}
-                        let now_favorites=matches!(OmnibarMode::parse(&state.input),OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_));
-                        if now_favorites || matches!(mode,OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_)) {
-                            state.list_submit=(now_favorites && enter).then(|| state.input.clone());
-                            enter=false;
+                        folder_tab_activation = None;
+                        if matches!(mode, OmnibarMode::Path(_)) {
+                            state.pending_go = None;
+                            enter = false;
+                        }
+                        let next_mode = OmnibarMode::parse(&state.input);
+                        if matches!(next_mode, OmnibarMode::Tabs(_) | OmnibarMode::SavedSearches(_))
+                            || matches!(mode, OmnibarMode::Tabs(_) | OmnibarMode::SavedSearches(_))
+                        {
+                            rows.clear();
+                        }
+                        let next_list = matches!(next_mode, OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_) | OmnibarMode::SavedSearches(_));
+                        if next_list || matches!(mode, OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_) | OmnibarMode::SavedSearches(_)) {
+                            state.list_submit = (next_list && enter).then(|| state.input.clone());
+                            enter = false;
                         }
                         state.selected = 0;
                         selected = 0;
                         reveal_selected = selection_reveal_requested(up, down, true);
                     }
                 });
+                if matches!(mode, OmnibarMode::SavedSearches(_)) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Search in");
+                        ui.selectable_value(&mut state.saved_search_pane, None, "Saved folder");
+                        for (side, label, root) in [
+                            (ActivePanel::Left, "Left pane", &self.ws.left.current_path),
+                            (ActivePanel::Right, "Right pane", &self.ws.right.current_path),
+                        ] {
+                            ui.selectable_value(&mut state.saved_search_pane, Some(side), label)
+                                .on_hover_text(root.display().to_string());
+                        }
+                    });
+                    let edit = ui.checkbox(&mut state.edit_saved_search, "Edit query before searching");
+                    if edit.changed() {
+                        enter = false;
+                        state.list_submit = None;
+                    }
+                    edit_saved_search = state.edit_saved_search;
+                    saved_search_root = state.saved_search_pane.map(|side| match side {
+                        ActivePanel::Left => self.ws.left.current_path.clone(),
+                        ActivePanel::Right => self.ws.right.current_path.clone(),
+                    });
+                }
                 if let OmnibarMode::Favorites(query)=mode {
-                    let mode_changed = favorite_mode_controls(ui, &mut state.favorite_mode);
-                    let case_changed = favorite_case_controls(ui, &mut state.favorite_case);
-                    let scope_changed = favorite_scope_controls(ui, &mut state.favorite_scope);
+                    let mode_changed = search_mode_controls(ui, &mut state.favorite_mode, "favorite-picker-mode");
+                    let case_changed = search_case_controls(ui, &mut state.favorite_case, "favorite-picker-case");
+                    let scope_changed = search_field_controls(ui, &mut state.favorite_scope, "favorite-picker-scope");
                     if mode_changed || case_changed || scope_changed {
                         // Rows were ranked before drawing controls. Retire them until
                         // the next frame; Enter must never open an old-mode match.
@@ -870,15 +1220,347 @@ impl App {
                     if state.favorite_cache.matches.total>rows.len() {ui.small("Showing the first 100 results; type a name or path to narrow the full list.");}
                     if query.chars().take(129).count()>128 {ui.small("Favorites search is limited to 128 characters.");}
                 }
-                if matches!(mode,OmnibarMode::Tabs(_)) {
-                    if tab_scope_controls(ui, &mut state.tab_scope) {
-                        // Current rows and any queued Enter belong to the old pane scope.
+                if let OmnibarMode::Tabs(query) = mode {
+                    let previous_options = state.tab_options;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small("Tab status:");
+                        for status in crate::tab_search::Status::ALL {
+                            let response = ui.selectable_value(&mut state.tab_options.status, status, status.label());
+                            if status == crate::tab_search::Status::DuplicateFolder {
+                                response.on_hover_text("Show tabs sharing the same folder path in one pane, even if the other tab is filtered out.");
+                            }
+                        }
+                    });
+                    tab_scope_controls(ui, &mut state.tab_options.scope, opening_panel);
+                    ui.horizontal_wrapped(|ui| {
+                        for activity in crate::tab_search::Activity::ALL {
+                            ui.selectable_value(&mut state.tab_options.activity, activity, activity.label());
+                        }
+                    });
+                    search_case_controls(ui, &mut state.tab_options.case, "tab-picker-case");
+                    search_field_controls(ui, &mut state.tab_options.field, "tab-picker-field");
+                    search_mode_controls(ui, &mut state.tab_options.mode, "tab-picker-mode");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled(
+                            !query.is_empty(),
+                            egui::Checkbox::new(&mut state.tab_options.exclude_matches, "Exclude matches"),
+                        ).on_hover_text("Keep tabs whose names or paths do not match the query. Pane and status filters still apply.");
+                        ui.checkbox(&mut state.tab_options.keep_pane_order, "Keep pane order")
+                            .on_hover_text("Show matches in tab order, left pane first, without changing the tab bars.");
+                        ui.checkbox(&mut state.tab_options.include_pinned_paths, "Also search pinned paths")
+                            .on_hover_text("Include the folder a pinned tab returns to when activated.");
+                        ui.checkbox(&mut state.tab_options.include_return_points, "Also search return points");
+                        ui.add_enabled(
+                            crate::tab_search::supports_word_matching(state.tab_options.mode),
+                            egui::Checkbox::new(&mut state.tab_options.match_all_words, "Match all words"),
+                        ).on_hover_text("In Fuzzy or Literal mode, require every word in the same name or path, in any order.");
+                    });
+                    let mut clear_folder = false;
+                    if let Some(folder) = &state.tab_folder {
+                        clear_folder = ui.button("Clear folder filter")
+                            .on_hover_text(folder.display().to_string())
+                            .clicked();
+                        if clear_folder {
+                            state.tab_folder = None;
+                        }
+                    }
+                    if state.tab_options != previous_options || clear_folder {
+                        // Current rows and any queued Enter belong to the old search options.
                         rows.clear(); state.selected=0; selected=0; state.list_submit=None; enter=false;
                         ui.ctx().request_repaint();
                     }
-                    ui.small(format!("{} of {} open tabs · search names or current full paths",rows.len(),state.tabs.len()));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!("{} of {} open tabs",rows.len(),state.tabs.len()));
+                        ui.add_enabled_ui(!rows.is_empty(), |ui| {
+                            ui.menu_button("Copy shown paths", |ui| {
+                                enter = false;
+                                state.list_submit = None;
+                                for (label, urls) in [("Folder paths", false), ("File URLs", true)] {
+                                    if ui.button(label).clicked() {
+                                        action = Some(OmniAction::CopyShownTabPaths(rows.iter().filter_map(|row| {
+                                            if let OmniRow::Tab(entry) = row { Some(entry.clone()) } else { None }
+                                        }).collect(), urls));
+                                        ui.close();
+                                    }
+                                }
+                            }).response.on_hover_text("Copy one folder path or link per line in the order shown.");
+                        });
+                        let has_room = [ActivePanel::Left, ActivePanel::Right].into_iter().all(|side| {
+                            let incoming = rows.iter().filter(|row| matches!(row, OmniRow::Tab(entry) if entry.side == side.other())).count();
+                            let open = state.tabs.iter().filter(|tab| tab.side == side).count();
+                            incoming + open <= crate::workspace::tabs::MAX_TABS
+                        });
+                        if ui.add_enabled(!rows.is_empty() && has_room, egui::Button::new("Copy shown tabs to other pane"))
+                            .on_hover_text("Copy each result to the opposite pane in the background, in the order shown.")
+                            .on_disabled_hover_text("Both panes need room for all incoming tabs.")
+                            .clicked()
+                        {
+                            action = Some(OmniAction::CopyShownTabsToOtherPane(rows.iter().filter_map(|row| {
+                                if let OmniRow::Tab(entry) = row { Some(entry.clone()) } else { None }
+                            }).collect()));
+                        }
+                        let can_close = rows.iter().any(|row| {
+                            matches!(row, OmniRow::Tab(entry) if !entry.protected
+                                && state.tabs.iter().any(|tab| tab.side == entry.side && tab.index != entry.index))
+                        });
+                        use crate::workspace::tabs::TabBatchEdit;
+                        ui.menu_button("Edit shown tabs", |ui| {
+                            enter = false;
+                            state.list_submit = None;
+                            for (label, edit) in [
+                                ("Pin current folders of shown tabs", TabBatchEdit::PinCurrentFolder),
+                                ("Unpin shown tabs", TabBatchEdit::Unpin),
+                                ("Protect shown tabs from closing", TabBatchEdit::SetCloseProtection(true)),
+                                ("Remove close protection from shown tabs", TabBatchEdit::SetCloseProtection(false)),
+                            ] {
+                                let targets = || rows.iter().filter_map(|row| match row {
+                                    OmniRow::Tab(entry) if edit.applies_to(entry) => Some(entry),
+                                    _ => None,
+                                });
+                                if ui.add_enabled(targets().next().is_some(), egui::Button::new(label)).clicked() {
+                                    action = Some(OmniAction::EditTabs(targets().cloned().collect(), edit));
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if state.tab_options.status == crate::tab_search::Status::DuplicateFolder {
+                            let removals = [ActivePanel::Left, ActivePanel::Right]
+                                .map(|side| self.ws.duplicate_tab_indices(side));
+                            let targets = || rows.iter().filter_map(|row| {
+                                let OmniRow::Tab(entry) = row else { return None };
+                                let pane = usize::from(entry.side == ActivePanel::Right);
+                                (entry.revision == tab_revision && removals[pane].contains(&entry.index))
+                                    .then_some(entry)
+                            });
+                            let count = targets().count();
+                            if ui.add_enabled(count > 0, egui::Button::new(format!("Close shown duplicates ({count})")))
+                                .on_hover_text("Close only matching tabs that the duplicate cleanup would remove. Protected tabs and the preferred copy stay open.")
+                                .clicked()
+                            {
+                                action = Some(OmniAction::CloseTabs(targets().cloned().collect()));
+                            }
+                        } else if ui.add_enabled(can_close, egui::Button::new("Close shown tabs"))
+                            .on_hover_text("Close matching tabs. Protected tabs and at least one tab per pane stay open.")
+                            .clicked()
+                        {
+                            action = Some(OmniAction::CloseTabs(rows.iter().filter_map(|row| {
+                                if let OmniRow::Tab(entry) = row { Some(entry.clone()) } else { None }
+                            }).collect()));
+                        }
+                        use crate::workspace::tabs::TabSort;
+                        for (side, label) in [
+                            (ActivePanel::Left, "Sort left pane tabs"),
+                            (ActivePanel::Right, "Sort right pane tabs"),
+                        ] {
+                            let mut pane_tabs = state.tabs.iter().filter(|tab| tab.side == side);
+                            let first = pane_tabs.next();
+                            ui.add_enabled_ui(pane_tabs.next().is_some(), |ui| {
+                                ui.menu_button(label, |ui| {
+                                    enter = false;
+                                    state.list_submit = None;
+                                    for (label, sort) in [
+                                        ("By title", TabSort::Title),
+                                        ("By full path", TabSort::Path),
+                                        ("Protected first", TabSort::ProtectedFirst),
+                                    ] {
+                                        if ui.button(label).clicked() && let Some(first) = first {
+                                            action = Some(OmniAction::SortTabs(side, sort, first.revision));
+                                            ui.close();
+                                        }
+                                    }
+                                }).response.on_hover_text("Reorder all tabs in this pane, including tabs hidden by the search.");
+                            });
+                        }
+                        let import = ui.button("Open path list");
+                        egui::Popup::menu(&import)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                enter = false;
+                                state.list_submit = None;
+                                egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                                    ui.add(egui::TextEdit::multiline(&mut state.tab_import)
+                                        .desired_rows(4).desired_width(300.0)
+                                        .hint_text("One absolute path or local file URL per line"));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut state.tab_import_pane, ActivePanel::Left, "Left pane");
+                                    ui.selectable_value(&mut state.tab_import_pane, ActivePanel::Right, "Right pane");
+                                });
+                                ui.checkbox(&mut state.tab_import_reveal, "Reveal each item in its parent folder");
+                                if state.tab_import_reveal {
+                                    ui.checkbox(&mut state.tab_import_grouped, "Group items by parent folder");
+                                }
+                                ui.add_enabled(!state.tab_import_reveal, egui::Checkbox::new(
+                                    &mut state.tab_import_skip_open, "Skip already open folders and repeats",
+                                ));
+                                let side = state.tab_import_pane;
+                                let snapshot = self.ws.tab_snapshot(side);
+                                let free = crate::workspace::tabs::MAX_TABS.saturating_sub(snapshot.entries.len());
+                                let skip_open = state.tab_import_skip_open && !state.tab_import_reveal;
+                                let open = skip_open.then(|| snapshot.entries.iter().map(|tab| tab.path.clone()));
+                                let grouped = state.tab_import_reveal && state.tab_import_grouped;
+                                let paths = super::tabs::folder_tab_paths(&state.tab_import, if grouped { usize::MAX } else { free }, open)
+                                    .and_then(|paths| {
+                                        if grouped {
+                                            let parents = paths.iter().map(|path| path.parent().filter(|_| path.file_name().is_some()))
+                                                .collect::<Option<std::collections::HashSet<_>>>()
+                                                .ok_or("Every item to reveal needs a parent folder")?;
+                                            if parents.len() > free {
+                                                return Err("Free enough tab slots for all parent folders");
+                                            }
+                                        } else if state.tab_import_reveal && paths.iter().any(|path| path.file_name().and_then(|name| name.to_str()).is_none()) {
+                                            return Err("Every item to reveal needs a UTF-8 name and a parent folder");
+                                        }
+                                        Ok(paths)
+                                    });
+                                if let Err(error) = &paths {
+                                    ui.colored_label(t.accent_red, *error);
+                                } else if skip_open && state.tab_import.lines().any(|line| !line.is_empty())
+                                    && paths.as_ref().is_ok_and(Vec::is_empty)
+                                {
+                                    ui.weak("All listed folders are already open");
+                                }
+                                if ui.add_enabled(paths.as_ref().is_ok_and(|paths| !paths.is_empty()), egui::Button::new("Open in background"))
+                                    .clicked() && let Ok(paths) = paths
+                                {
+                                    let mode = if grouped { TabImportMode::Grouped }
+                                        else if state.tab_import_reveal { TabImportMode::Reveal }
+                                        else { TabImportMode::Folders };
+                                    action = Some(OmniAction::ImportTabPaths(side, paths, mode, tab_revision));
+                                    ui.close();
+                                }
+                            });
+                        if has_closed_tabs {
+                            let history_label = if state.tab_folder.is_some() {
+                                "Recently closed for this folder"
+                            } else {
+                                "Recently closed tabs"
+                            };
+                            let response = ui.button(history_label)
+                                .on_hover_text("Reopen a closed tab in the background at its saved position.");
+                            egui::Popup::menu(&response)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                enter = false;
+                                state.list_submit = None;
+                                ui.set_width(300.0);
+                                ui.add(egui::TextEdit::singleline(&mut state.closed_tab_query)
+                                    .hint_text("Filter by title or path").char_limit(128));
+                                let query = state.closed_tab_query.trim().to_lowercase();
+                                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                                    let mut any_match = false;
+                                    for (side, label) in [
+                                        (ActivePanel::Left, "Left pane"),
+                                        (ActivePanel::Right, "Right pane"),
+                                    ] {
+                                        if self.ws.closed_tab_count(side) == 0 {
+                                            continue;
+                                        }
+                                        let snapshot = self.ws.tab_snapshot(side);
+                                        let matches: Vec<_> = super::tabs::matching_closed_tabs(
+                                            &snapshot, &query, state.tab_folder.as_deref(),
+                                        ).collect();
+                                        if matches.is_empty() {
+                                            continue;
+                                        }
+                                        any_match = true;
+                                        ui.strong(label);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (label, urls) in [("Copy paths", false), ("Copy links", true)] {
+                                                if ui.button(label).on_hover_text("Copy the matching history entries from this pane, newest first.").clicked() {
+                                                    action = Some(OmniAction::CopyRecentTabPaths(
+                                                        matches.iter().map(|(_, closed)| closed.tab.path.clone()).collect(),
+                                                        urls,
+                                                        tab_revision,
+                                                    ));
+                                                }
+                                            }
+                                        });
+                                        let has_room = snapshot.entries.len() < crate::workspace::tabs::MAX_TABS;
+                                        let other_has_room = self.ws.tab_count(side.other()) < crate::workspace::tabs::MAX_TABS;
+                                        if matches.len() > 1 {
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (destination, label) in [
+                                                    (side, format!("Reopen all {}", matches.len())),
+                                                    (side.other(), "Reopen all in other pane".to_owned()),
+                                                ] {
+                                                    let free = crate::workspace::tabs::MAX_TABS - self.ws.tab_count(destination);
+                                                    if ui.add_enabled(matches.len() <= free, egui::Button::new(label))
+                                                        .on_disabled_hover_text("The destination pane needs room for every matching tab.")
+                                                        .clicked()
+                                                    {
+                                                        action = Some(OmniAction::ReopenRecentTabs(
+                                                            side, destination, matches.iter().map(|(index, _)| *index).collect(), tab_revision,
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                }
+                                                if ui.button(format!("Forget {} shown", matches.len()))
+                                                    .on_hover_text("Remove matching records from this pane's closed tab history.")
+                                                    .clicked()
+                                                {
+                                                    action = Some(OmniAction::ForgetRecentTabs(
+                                                        side, matches.iter().map(|(index, _)| *index).collect(), tab_revision,
+                                                    ));
+                                                }
+                                            });
+                                        }
+                                        for (index, closed) in matches {
+                                            ui.push_id((label, index), |ui| ui.horizontal(|ui| {
+                                                let title = closed.tab.display_title().escape_debug().to_string();
+                                                if ui.add_enabled_ui(has_room, |ui| {
+                                                    ui.add_sized([150.0, 0.0], egui::Button::new(&title).truncate())
+                                                }).inner
+                                                    .on_hover_text(closed.tab.path.to_string_lossy().escape_debug().to_string())
+                                                    .on_disabled_hover_text("This pane has no free tab slots.")
+                                                    .clicked()
+                                                {
+                                                    action = Some(OmniAction::ReopenRecentTabs(side, side, vec![index], tab_revision));
+                                                    ui.close();
+                                                }
+                                                if ui.add_enabled(other_has_room, egui::Button::new("Other pane"))
+                                                    .on_hover_text(format!("Reopen {title} in the other pane"))
+                                                    .on_disabled_hover_text("The other pane has no free tab slots.")
+                                                    .clicked()
+                                                {
+                                                    action = Some(OmniAction::ReopenRecentTabs(side, side.other(), vec![index], tab_revision));
+                                                    ui.close();
+                                                }
+                                                if ui.button("Forget")
+                                                    .on_hover_text(format!("Remove {title} from the closed tab history"))
+                                                    .clicked()
+                                                {
+                                                    action = Some(OmniAction::ForgetRecentTabs(side, vec![index], tab_revision));
+                                                }
+                                            }));
+                                        }
+                                    }
+                                    if !any_match {
+                                        ui.weak("No matching closed tabs");
+                                    }
+                                });
+                            });
+                        }
+                        if let Some((entry, revision)) = &state.last_tab_close
+                            && *revision == tab_revision
+                            && ui.button("Undo close")
+                                .on_hover_text(format!("Reopen {} in the {} pane",entry.name.escape_debug(),entry.side_label()))
+                                .clicked()
+                        {
+                            action = Some(OmniAction::UndoTabClose);
+                        }
+                        if let Some((counts, revision)) = state.last_tab_group_close
+                            && revision == tab_revision
+                            && ui.button(format!("Reopen {} closed tabs", counts.iter().sum::<usize>()))
+                                .on_hover_text("Restore the last group in its original order, in the background.")
+                                .clicked()
+                        {
+                            action = Some(OmniAction::UndoTabGroupClose);
+                        }
+                    });
+                    if let Some(error) = &state.tab_search.error { ui.colored_label(t.accent_red,error); }
                     if state.tab_search.too_long {ui.colored_label(t.accent_red,"Tab search is limited to 128 characters");}
-                    ui.small("Choose a row to focus its pane and activate that tab. Reopen to refresh the list.");
+                    ui.small("Choose a tab to activate it. Right-click for tab actions.");
                 }
                 ui.add_space(4.0);
                 ui.separator();
@@ -887,7 +1569,8 @@ impl App {
                     OmnibarMode::Path(_) => {
                         if let Some((message, status)) = &probe_status {
                             let color = match status {
-                                crate::path_probe::ProbeStatus::Valid => t.accent,
+                                crate::path_probe::ProbeStatus::Valid
+                                | crate::path_probe::ProbeStatus::ValidEntry => t.accent,
                                 crate::path_probe::ProbeStatus::Error(_)
                                 | crate::path_probe::ProbeStatus::WorkerFailed(_) => t.accent_red,
                                 _ => t.text_muted,
@@ -903,14 +1586,141 @@ impl App {
                                 node.set_live(egui::accesskit::Live::Polite);
                             });
                         }
-                        if let Some(path) = path_submit(
-                            enter,
+                        let mut destination = folder_tab_activation
+                            .map(|activate| PathDestination::Tab { activate })
+                            .or(enter.then_some(PathDestination::Current));
+                        let input_matches = OmnibarMode::parse(&state.input) == mode;
+                        let ready = validated_path.is_some() && input_matches;
+                        let entry_ready = validated_entry.is_some() && input_matches;
+                        let has_room = self.ws.tab_count(opening_panel) < crate::workspace::tabs::MAX_TABS;
+                        let mut location_interaction = false;
+                        ui.horizontal_wrapped(|ui| {
+                            for (open_label, reveal_label, shortcut, activate) in [
+                                ("Open in new tab", "Show in new tab", "Cmd+Shift+Enter", true),
+                                ("Open in background", "Show in background tab", "Cmd+Enter", false),
+                            ] {
+                                let label = if entry_ready { reveal_label } else { open_label };
+                                if ui
+                                    .add_enabled(
+                                        (ready || entry_ready) && has_room,
+                                        egui::Button::new(label)
+                                            .shortcut_text(super::toolbar::platform_shortcut(shortcut)),
+                                    )
+                                    .on_disabled_hover_text(if ready || entry_ready {
+                                        "This pane has no free tab slots."
+                                    } else {
+                                        "Enter a valid folder or file path first."
+                                    })
+                                    .clicked()
+                                {
+                                    destination = Some(PathDestination::Tab { activate });
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    ready || entry_ready,
+                                    egui::Button::new(if entry_ready {
+                                        "Show in other pane"
+                                    } else {
+                                        "Open in other pane"
+                                    }),
+                                )
+                                .on_disabled_hover_text("Enter a valid folder or file path first.")
+                                .clicked()
+                            {
+                                destination = Some(PathDestination::OtherPane);
+                            }
+                            if let Some(path) = validated_entry.as_ref().filter(|_| entry_ready) {
+                                use crate::clipboard::PathStyle;
+
+                                let open = ui.button("Open file");
+                                location_interaction = open.has_focus()
+                                    || open.lost_focus()
+                                    || open.clicked();
+                                if open.clicked() {
+                                    action = Some(OmniAction::OpenTypedFile(path.clone()));
+                                }
+
+                                let preview = ui.button("Preview file");
+                                location_interaction |= preview.has_focus()
+                                    || preview.lost_focus()
+                                    || preview.clicked();
+                                if preview.clicked() {
+                                    action = Some(OmniAction::PreviewTypedFile(path.clone()));
+                                }
+
+                                let menu = ui.menu_button("Copy location", |ui| {
+                                    for (label, style) in [
+                                        ("Copy file path", PathStyle::FullPath),
+                                        ("Copy file name", PathStyle::NameOnly),
+                                        ("Copy name without extension", PathStyle::NameWithoutExtension),
+                                        ("Copy containing folder path", PathStyle::ParentPath),
+                                        ("Copy file link", PathStyle::FileUrl),
+                                        ("Copy containing folder link", PathStyle::ParentFileUrl),
+                                    ] {
+                                        if ui.button(label).clicked() {
+                                            action = Some(OmniAction::CopyEntryLocation(path.clone(), style));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                location_interaction |= menu.inner.is_some()
+                                    || menu.response.has_focus()
+                                    || menu.response.lost_focus()
+                                    || menu.response.clicked();
+                            }
+                            if let Some(path) = validated_path.as_ref().filter(|_| ready) {
+                                let menu = ui.menu_button("Copy location", |ui| {
+                                    for (label, url) in [("Copy folder path", false), ("Copy folder link", true)] {
+                                        if ui.button(label).clicked() {
+                                            action = Some(OmniAction::CopyFolderLocation(path.clone(), url));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                location_interaction = menu.inner.is_some()
+                                    || menu.response.has_focus()
+                                    || menu.response.lost_focus()
+                                    || menu.response.clicked();
+                                let bookmarked = self.ws.bookmarks.contains(path);
+                                let bookmark = ui.add_enabled(
+                                    !bookmarked,
+                                    egui::Button::new(if bookmarked { "In Favorites" } else { "Add to Favorites" }),
+                                );
+                                location_interaction |= bookmark.has_focus()
+                                    || bookmark.lost_focus()
+                                    || bookmark.clicked();
+                                if bookmark.clicked() {
+                                    action = Some(OmniAction::BookmarkFolderLocation(path.clone()));
+                                }
+                                let find = ui.button("Search in this folder");
+                                location_interaction |= find.has_focus()
+                                    || find.lost_focus()
+                                    || find.clicked();
+                                if find.clicked() {
+                                    action = Some(OmniAction::FindAt(path.clone()));
+                                }
+                                let return_point = ui.button("Set as return point");
+                                location_interaction |= return_point.has_focus()
+                                    || return_point.lost_focus()
+                                    || return_point.clicked();
+                                if return_point.clicked() {
+                                    action = Some(OmniAction::SetFolderReturnPoint(path.clone()));
+                                }
+                            }
+                        });
+                        if location_interaction {
+                            state.pending_go = None;
+                        }
+                        let ready_entry = validated_entry.as_deref().filter(|_| entry_ready);
+                        if !cancel && !location_interaction && let Some((path, destination)) = path_submit(
+                            destination,
                             &mut state.pending_go,
                             probe_input.as_deref().unwrap_or_default(),
                             probe_status.as_ref().map(|(_, status)| status),
-                            validated_path.as_deref(),
+                            validated_path.as_deref().filter(|_| ready).or(ready_entry),
                         ) {
-                            action = Some(OmniAction::Go(path));
+                            action = Some(typed_path_action(path, destination, opening_panel, ready_entry.is_some()));
                         }
                     }
                     OmnibarMode::Search(q) => {
@@ -939,7 +1749,7 @@ impl App {
                             action = Some(OmniAction::Shell(line.to_string()));
                         }
                     }
-                    OmnibarMode::Jump(_) | OmnibarMode::Command(_) | OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_) => {
+                    OmnibarMode::Jump(_) | OmnibarMode::Command(_) | OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_) | OmnibarMode::SavedSearches(_) => {
                         if let OmnibarMode::Jump(query) = mode {
                             let (scope_interaction, scope) = recent_scope_control(ui,recent_scoped,&recent_base);
                             requested_recent_scope = scope;
@@ -949,8 +1759,15 @@ impl App {
                             let (order_interaction, requested) = recent_order_controls(ui, self.recent_order);
                             requested_recent_order = requested;
                             let (forget_interaction, forgotten) = recent_forget_control(ui, rows.get(selected));
-                            forget_recent = forgotten;
+                            forget_recent = forgotten.map(|path| (path, selected));
                             recent_interaction = scope_interaction || match_interaction || order_interaction || forget_interaction;
+                        }
+                        if matches!(mode, OmnibarMode::Jump(_) | OmnibarMode::Favorites(_)) {
+                            Self::omnibar_hint(ui, t, &format!(
+                                "{} opens in background · {} opens in a new tab",
+                                super::toolbar::platform_shortcut("Cmd+Enter"),
+                                super::toolbar::platform_shortcut("Cmd+Shift+Enter"),
+                            ));
                         }
                         if rows.is_empty() {
                             Self::omnibar_hint(ui, t, "No matches");
@@ -1003,6 +1820,19 @@ impl App {
                                                         let target=format!("Returns to {} on activation",pin.to_string_lossy().escape_debug());
                                                         ui.add(egui::Label::new(egui::RichText::new(&target).small()).truncate()).on_hover_text(target);
                                                     }
+                                                    if state.tab_options.include_return_points
+                                                        && let Some(point) = &entry.return_point
+                                                    {
+                                                        let target = format!("Return point: {}", point.to_string_lossy().escape_debug());
+                                                        ui.add(egui::Label::new(egui::RichText::new(&target).small()).truncate()).on_hover_text(target);
+                                                    }
+                                                }
+                                                OmniRow::SavedSearch { name, root, pinned } => {
+                                                    let verb = if edit_saved_search { "Edit" } else { "Run" };
+                                                    let pin = if *pinned { "Pinned · " } else { "" };
+                                                    ui.label(format!("{pin}{verb} saved search: {name}"));
+                                                    let root = saved_search_root.as_ref().unwrap_or(root);
+                                                    ui.add(egui::Label::new(Self::palette_path_label(root)).truncate());
                                                 }
                                                 OmniRow::Favorite {path,name,slot} => {
                                                     ui.horizontal(|ui| {
@@ -1055,7 +1885,7 @@ impl App {
                                                 OmniRow::Command(i) => {
                                                     let m = &matches[*i];
                                                     let availability = availabilities[*i];
-                                                    #[cfg(feature="visual-qa")]ui.ctx().data_mut(|d|{let id=egui::Id::new("palette-visible-command-labels");let mut rows=d.get_temp::<Vec<String>>(id).unwrap_or_default();rows.push(m.label.into());d.insert_temp(id,rows);});
+                                                    #[cfg(feature="visual-qa")]ui.ctx().data_mut(|d|{let id=egui::Id::new("palette-visible-command-labels");let mut rows=d.get_temp::<Vec<String>>(id).unwrap_or_default();rows.push(m.display_label().into());d.insert_temp(id,rows);});
                                                     #[cfg(feature="visual-qa")]ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("palette-effective-shortcut",m.label)),shortcut_hints[*i].clone()));
                                                     ui.horizontal(|ui| {
                                                         ui.add(egui::Label::new(
@@ -1145,11 +1975,20 @@ impl App {
                                     if is_selected && reveal_selected {
                                         response.scroll_to_me(None);
                                     }
-                                    let response = response.interact(if enabled {
-                                        Sense::click()
-                                    } else {
-                                        Sense::hover()
-                                    });
+                                    let sense = if enabled { Sense::click() } else { Sense::hover() };
+                                    let response = match row {
+                                        OmniRow::Folder { path, .. } | OmniRow::Favorite { path, .. } => ui.interact(
+                                            response.rect,
+                                            ui.make_persistent_id(("omnibar-folder", path)),
+                                            sense,
+                                        ),
+                                        OmniRow::Tab(entry) => ui.interact(
+                                            response.rect,
+                                            ui.make_persistent_id(("omnibar-tab", entry.side_label(), entry.index, entry.revision, &entry.path)),
+                                            sense,
+                                        ),
+                                        _ => response.interact(sense),
+                                    };
                                     // The arrow-selected row gets the file
                                     // list's cursor outline, a Tab-focused
                                     // row its double focus ring.
@@ -1182,10 +2021,16 @@ impl App {
                                     let row_label = match row {
                                         OmniRow::Tab(entry)=>entry.accessible_label(),
                                         OmniRow::Favorite {path,name,..}=>format!("{name}, {}",path.display()),
+                                        OmniRow::SavedSearch { name, root, pinned } => {
+                                            let root = saved_search_root.as_ref().unwrap_or(root);
+                                            let verb = if edit_saved_search { "Edit" } else { "Run" };
+                                            let pin = if *pinned { "Pinned. " } else { "" };
+                                            format!("{pin}{verb} saved search {name}, {}", root.display())
+                                        }
                                         OmniRow::Folder { path, .. } => {
                                             Self::palette_path_label(path)
                                         }
-                                        OmniRow::Command(i) => matches[*i].label.to_string(),
+                                        OmniRow::Command(i) => matches[*i].display_label().to_string(),
                                         OmniRow::QuickSlot { slot, name, .. } => {
                                             format!("Jump to slot {slot}: {name}")
                                         }
@@ -1204,18 +2049,250 @@ impl App {
                                             &row_label,
                                         )
                                     });
-                                    if enabled && response.clicked() {
-                                        action = Some(row_action(row, &matches));
+                                    if enabled && !response.context_menu_opened() {
+                                        if super::background_tab_clicked(&response)
+                                            && let Some(background) = folder_tab_action(row, opening_panel, false)
+                                        {
+                                            action = Some(background);
+                                        } else if response.clicked() {
+                                            action = Some(row_action(row, &matches));
+                                        }
+                                    }
+                                    if let OmniRow::Tab(entry) = row && enabled {
+                                        let title_id = response.id.with("title-draft");
+                                        if response.secondary_clicked() {
+                                            ui.ctx().data_mut(|data| data.remove::<String>(title_id));
+                                        }
+                                        if response.context_menu(|ui| {
+                                            let mut title = ui.ctx().data(|data| data.get_temp::<String>(title_id))
+                                                .unwrap_or_else(|| if entry.custom_title { entry.name.clone() } else { String::new() });
+                                            ui.label("Tab title");
+                                            let title_edit = ui.add(egui::TextEdit::singleline(&mut title).char_limit(64)
+                                                .hint_text("Use folder name").desired_width(200.0));
+                                            if title_edit.changed() {
+                                                ui.ctx().data_mut(|data| data.insert_temp(title_id, title.clone()));
+                                            }
+                                            ui.horizontal(|ui| {
+                                                let valid = crate::workspace::tabs::valid_tab_title(&title)
+                                                    && title.trim() != if entry.custom_title { entry.name.as_str() } else { "" };
+                                                let save = ui.add_enabled(valid, egui::Button::new("Save title"));
+                                                let reset = ui.add_enabled(entry.custom_title, egui::Button::new("Use folder name"));
+                                                if reset.clicked() || save.clicked()
+                                                    || (valid && title_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                                {
+                                                    if reset.clicked() {
+                                                        title.clear();
+                                                    }
+                                                    action = Some(OmniAction::EditTab(entry.clone(), TabEdit::Title(title)));
+                                                    ui.ctx().data_mut(|data| data.remove::<String>(title_id));
+                                                    ui.close();
+                                                }
+                                            });
+                                            ui.separator();
+                                            if ui.button("Find tabs for this folder").clicked() {
+                                                action = Some(OmniAction::ShowTabsForFolder(entry.clone()));
+                                                ui.close();
+                                            }
+                                            if ui.button("Copy folder path").clicked() {
+                                                action = Some(OmniAction::CopyTabPath(entry.clone()));
+                                                ui.close();
+                                            }
+                                            if let Some(point) = &entry.return_point {
+                                                if ui.button("Copy return point path").clicked() {
+                                                    action = Some(OmniAction::CopyTabReturnPoint(entry.clone()));
+                                                    ui.close();
+                                                }
+                                                let has_room = self.ws.tab_count(entry.side)
+                                                    < crate::workspace::tabs::MAX_TABS;
+                                                if ui
+                                                    .add_enabled(has_room, egui::Button::new("Open return point in background"))
+                                                    .on_hover_text(point.display().to_string())
+                                                    .on_disabled_hover_text("This pane has no free tab slots.")
+                                                    .clicked()
+                                                {
+                                                    action = Some(OmniAction::EditTab(
+                                                        entry.clone(),
+                                                        TabEdit::OpenReturnPointInBackground,
+                                                    ));
+                                                    ui.close();
+                                                }
+                                            }
+                                            let protection_label = if entry.protected {
+                                                "Remove close protection"
+                                            } else {
+                                                "Protect from closing"
+                                            };
+                                            if ui.button(protection_label).clicked() {
+                                                action = Some(OmniAction::EditTab(entry.clone(), TabEdit::CloseProtection));
+                                                ui.close();
+                                            }
+                                            let pin_label = if entry.pin.is_some() {
+                                                "Unpin folder"
+                                            } else {
+                                                "Pin current folder"
+                                            };
+                                            if ui.button(pin_label).on_hover_text("A pinned tab returns to this folder when activated.").clicked() {
+                                                action = Some(OmniAction::EditTab(entry.clone(), TabEdit::PinnedFolder));
+                                                ui.close();
+                                            }
+                                            let path_label = if entry.full_path_label {
+                                                "Show tab name"
+                                            } else {
+                                                "Show full path on tab"
+                                            };
+                                            if ui.button(path_label).clicked() {
+                                                action = Some(OmniAction::EditTab(entry.clone(), TabEdit::FullPathLabel));
+                                                ui.close();
+                                            }
+                                            for (side, label, edit) in [
+                                                (entry.side, "Duplicate tab", TabEdit::Duplicate),
+                                                (entry.side.other(), "Copy tab to other pane", TabEdit::CopyToOtherPane),
+                                            ] {
+                                                let has_room = state.tabs.iter().filter(|tab| tab.side == side).count() < crate::workspace::tabs::MAX_TABS;
+                                                if ui.add_enabled(has_room, egui::Button::new(label))
+                                                    .on_disabled_hover_text("The destination pane has no free tab slots.")
+                                                    .clicked()
+                                                {
+                                                    action = Some(OmniAction::EditTab(entry.clone(), edit));
+                                                    ui.close();
+                                                }
+                                            }
+                                            let has_other_tab = state.tabs.iter().any(|tab| tab.side == entry.side && tab.index != entry.index);
+                                            ui.horizontal(|ui| {
+                                                let has_next = state.tabs.iter().any(|tab| tab.side == entry.side && tab.index == entry.index + 1);
+                                                for (available, target, label) in [
+                                                    (entry.index > 0, entry.index.saturating_sub(1), "Move left"),
+                                                    (has_next, entry.index + 1, "Move right"),
+                                                ] {
+                                                    if ui.add_enabled(available, egui::Button::new(label)).clicked() {
+                                                        action = Some(OmniAction::EditTab(entry.clone(), TabEdit::Reorder(target)));
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                            let destination_has_room = state.tabs.iter().filter(|tab| tab.side == entry.side.other()).count() < crate::workspace::tabs::MAX_TABS;
+                                            if ui.add_enabled(has_other_tab && destination_has_room, egui::Button::new("Move tab to other pane"))
+                                                .on_disabled_hover_text("The source must keep one tab and the destination must have a free slot.")
+                                                .clicked()
+                                            {
+                                                action = Some(OmniAction::EditTab(entry.clone(), TabEdit::MoveToOtherPane));
+                                                ui.close();
+                                            }
+                                            let close = ui.add_enabled(
+                                                !entry.protected && has_other_tab,
+                                                egui::Button::new("Close tab"),
+                                            ).on_disabled_hover_text("Protected tabs and the last tab in a pane stay open.");
+                                            if close.clicked() {
+                                                action = Some(OmniAction::CloseTab(entry.clone()));
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            let duplicates = || state.tabs.iter().filter(|tab| {
+                                                tab.side == entry.side
+                                                    && tab.index != entry.index
+                                                    && tab.path == entry.path
+                                                    && !tab.protected
+                                            });
+                                            let count = duplicates().count();
+                                            if ui.add_enabled(count > 0, egui::Button::new(format!("Close other copies of this folder ({count})")))
+                                                .on_hover_text("Keep this tab and every protected tab. Includes copies hidden by the search.")
+                                                .clicked()
+                                            {
+                                                action = Some(OmniAction::CloseTabs(duplicates().cloned().collect()));
+                                                ui.close();
+                                            }
+                                            for (label, direction) in [
+                                                ("Close other tabs in this pane", None),
+                                                ("Close tabs to the left", Some(std::cmp::Ordering::Less)),
+                                                ("Close tabs to the right", Some(std::cmp::Ordering::Greater)),
+                                            ] {
+                                                let targets = || state.tabs.iter().filter(|tab| {
+                                                    tab.side == entry.side
+                                                        && tab.index != entry.index
+                                                        && !tab.protected
+                                                        && direction.is_none_or(|direction| tab.index.cmp(&entry.index) == direction)
+                                                });
+                                                if ui.add_enabled(targets().next().is_some(), egui::Button::new(label))
+                                                    .on_disabled_hover_text("No unprotected tabs to close.")
+                                                    .clicked()
+                                                {
+                                                    action = Some(OmniAction::CloseTabs(targets().cloned().collect()));
+                                                    ui.close();
+                                                }
+                                            }
+                                        }).is_some() {
+                                            enter = false;
+                                            state.list_submit = None;
+                                        }
+                                    }
+                                    if enabled
+                                        && let OmniRow::Folder { path, .. } | OmniRow::Favorite { path, .. } = row
+                                    {
+                                        let recent_path = match row {
+                                            OmniRow::Folder { path, pinned: false } => Some(path),
+                                            _ => None,
+                                        };
+                                        let response = response.on_hover_text(if recent_path.is_some() {
+                                            "Middle-click for a background tab. Shift+Delete forgets this recent folder when the row has keyboard focus."
+                                        } else {
+                                            "Middle-click for a background tab. Right-click for tab actions."
+                                        });
+                                        if response.context_menu(|ui| {
+                                            for (label, url) in [("Copy folder path", false), ("Copy folder link", true)] {
+                                                if ui.button(label).clicked() {
+                                                    action = Some(OmniAction::CopyFolderLocation(path.clone(), url));
+                                                    ui.close();
+                                                }
+                                            }
+                                            ui.separator();
+                                            for (label, side, activate) in [
+                                                ("Open in new tab", opening_panel, true),
+                                                ("Open in background tab", opening_panel, false),
+                                                ("Open in new tab in other pane", opening_panel.other(), true),
+                                                ("Open in background tab in other pane", opening_panel.other(), false),
+                                            ] {
+                                                let has_room = self.ws.tab_count(side) < crate::workspace::tabs::MAX_TABS;
+                                                if ui
+                                                    .add_enabled(has_room, egui::Button::new(label))
+                                                    .on_disabled_hover_text("This pane has no free tab slots.")
+                                                    .clicked()
+                                                {
+                                                    action = folder_tab_action(row, side, activate);
+                                                    ui.close();
+                                                }
+                                            }
+                                            if let Some(path) = recent_path
+                                                && ui.button("Forget recent folder").clicked()
+                                            {
+                                                forget_recent = Some((path.clone(), index));
+                                                ui.close();
+                                            }
+                                        }).is_some() {
+                                            folder_tab_activation = None;
+                                        } else if let Some(path) = recent_path
+                                            && response.has_focus()
+                                            && ui.input_mut(|input| input.consume_key(
+                                                egui::Modifiers::SHIFT, egui::Key::Delete,
+                                            ))
+                                        {
+                                            forget_recent = Some((path.clone(), index));
+                                        }
                                     }
                                 }
                             });
                         if action.is_none()
                             && !recent_interaction
-                            && enter
+                            && (enter || folder_tab_activation.is_some())
                             && let Some(index) = enter_target(selected, focused_row, &enabled)
                             && let Some(row) = rows.get(index)
                         {
-                            action = Some(row_action(row, &matches));
+                            if let Some(activate) = folder_tab_activation {
+                                if focused_row.is_some() || ctx.memory(|memory| memory.focused()) == input_id {
+                                    action = folder_tab_action(row, opening_panel, activate);
+                                }
+                            } else {
+                                action = Some(row_action(row, &matches));
+                            }
                         }
                         if input.trim().is_empty() {
                             ui.add_space(4.0);
@@ -1287,11 +2364,12 @@ impl App {
             }
             ctx.request_repaint();
         }
-        if let Some(path) = forget_recent {
+        if let Some((path, index)) = forget_recent && !cancel {
             action = None;
             if crate::panel::forget_visit(&path) {
                 if let Some(state) = self.ui.modals.palette_input.as_mut() {
-                    state.selected = 0;
+                    // The next projection clamps the cursor if this was the last row.
+                    state.selected = index;
                 }
                 self.persist_recent_change(
                     ctx,
@@ -1312,9 +2390,37 @@ impl App {
             .map(|state| state.favorite_target)
             .unwrap_or(crate::workspace::FavoriteTarget::CurrentPanel);
         if cancel
-            || action
-                .as_ref()
-                .is_some_and(|action| !matches!(action, OmniAction::ChooseSlot))
+            || action.as_ref().is_some_and(|action| {
+                !matches!(
+                    action,
+                    OmniAction::ChooseSlot
+                        | OmniAction::CloseTab(_)
+                        | OmniAction::UndoTabClose
+                        | OmniAction::UndoTabGroupClose
+                        | OmniAction::ReopenRecentTabs(..)
+                        | OmniAction::ForgetRecentTabs(..)
+                        | OmniAction::CopyRecentTabPaths(..)
+                        | OmniAction::ImportTabPaths(..)
+                        | OmniAction::SortTabs(..)
+                        | OmniAction::EditTab(..)
+                        | OmniAction::CopyShownTabPaths(..)
+                        | OmniAction::CopyTabReturnPoint(_)
+                        | OmniAction::ShowTabsForFolder(_)
+                        | OmniAction::CopyShownTabsToOtherPane(_)
+                        | OmniAction::CloseTabs(_)
+                        | OmniAction::EditTabs(..)
+                        | OmniAction::OpenFolderTab { .. }
+                        | OmniAction::RevealPathInTab { .. }
+                        | OmniAction::RevealPath { .. }
+                        | OmniAction::OpenFolderInOtherPane(_)
+                        | OmniAction::CopyFolderLocation(..)
+                        | OmniAction::CopyEntryLocation(..)
+                        | OmniAction::OpenTypedFile(_)
+                        | OmniAction::PreviewTypedFile(_)
+                        | OmniAction::BookmarkFolderLocation(_)
+                        | OmniAction::SetFolderReturnPoint(_)
+                )
+            })
         {
             self.ui.modals.palette_input = None;
         }
@@ -1328,6 +2434,453 @@ impl App {
                 }
                 if let Some(input_id) = input_id {
                     ctx.memory_mut(|memory| memory.request_focus(input_id));
+                }
+            }
+            Some(OmniAction::EditTab(entry, edit)) if !cancel => {
+                let changed = match edit {
+                    TabEdit::CloseProtection => self.ws.toggle_captured_tab_protection(&entry),
+                    TabEdit::PinnedFolder => self.ws.toggle_captured_tab_pin(&entry),
+                    TabEdit::FullPathLabel => self.ws.toggle_captured_tab_path_label(&entry),
+                    TabEdit::Title(ref title) => self.ws.set_captured_tab_title(&entry, title),
+                    TabEdit::Duplicate => self.ws.copy_tab_captured(&entry, false),
+                    TabEdit::OpenReturnPointInBackground => {
+                        entry.return_point.as_ref().is_some_and(|point| {
+                            self.ws.open_tab_return_point_in_background(
+                                entry.side,
+                                entry.index,
+                                entry.revision,
+                                &entry.path,
+                                point.clone(),
+                            )
+                        })
+                    }
+                    TabEdit::CopyToOtherPane => self.ws.copy_tab_captured(&entry, true),
+                    TabEdit::MoveToOtherPane => self.ws.transfer_tab_captured(
+                        entry.side,
+                        entry.index,
+                        self.ws.active_tab_index(entry.side.other()) + 1,
+                        entry.revision,
+                        &entry.path,
+                    ),
+                    TabEdit::Reorder(target) => self.ws.move_tab_captured(
+                        entry.side,
+                        entry.index,
+                        target,
+                        entry.revision,
+                        &entry.path,
+                    ),
+                };
+                if changed {
+                    if matches!(edit, TabEdit::MoveToOtherPane) && entry.current {
+                        if super::update::pane_tool_covers(&self.ui.tools, entry.side) {
+                            self.ui.tools = super::ui_state::PaneTools::default();
+                        }
+                        if self.ws.active == entry.side {
+                            self.ui.type_ahead = None;
+                            self.ui.chord = None;
+                        }
+                        self.ui.cancel_context_menu();
+                        self.compare_cache = None;
+                    }
+                    if let Some(state) = self.ui.modals.palette_input.as_mut() {
+                        state.tabs = self.ws.tab_choices();
+                        state.tab_search = Default::default();
+                        state.list_submit = None;
+                        if let Some((_, revision)) = &mut state.last_tab_close
+                            && *revision == entry.revision
+                            && matches!(
+                                edit,
+                                TabEdit::CloseProtection
+                                    | TabEdit::PinnedFolder
+                                    | TabEdit::FullPathLabel
+                                    | TabEdit::Title(_)
+                            )
+                        {
+                            *revision = self.ws.tab_revision();
+                        }
+                    }
+                    ctx.request_repaint();
+                } else {
+                    self.toast(
+                        ctx,
+                        crate::toasts::ToastKind::Info,
+                        "Tab changed or the action is blocked",
+                        false,
+                    );
+                }
+                if let Some(input_id) = input_id {
+                    ctx.memory_mut(|memory| memory.request_focus(input_id));
+                }
+            }
+            Some(OmniAction::EditTab(..)) => {}
+            Some(OmniAction::CloseTab(entry)) => {
+                if !cancel && self.ws.close_tab_captured(&entry) {
+                    if entry.current && super::update::pane_tool_covers(&self.ui.tools, entry.side)
+                    {
+                        self.ui.tools = super::ui_state::PaneTools::default();
+                    }
+                    if entry.current && self.ws.active == entry.side {
+                        self.ui.type_ahead = None;
+                        self.ui.chord = None;
+                    }
+                    self.ui.cancel_context_menu();
+                    self.compare_cache = None;
+                    if let Some(state) = self.ui.modals.palette_input.as_mut() {
+                        state.tabs = self.ws.tab_choices();
+                        state.tab_search = Default::default();
+                        state.list_submit = None;
+                        state.last_tab_close = Some((entry, self.ws.tab_revision()));
+                    }
+                    ctx.request_repaint();
+                } else if !cancel {
+                    self.toast(
+                        ctx,
+                        crate::toasts::ToastKind::Info,
+                        "Tab changed or closing is blocked",
+                        false,
+                    );
+                }
+                if !cancel && let Some(input_id) = input_id {
+                    ctx.memory_mut(|memory| memory.request_focus(input_id));
+                }
+            }
+            Some(OmniAction::SortTabs(side, sort, revision)) => {
+                if !cancel {
+                    if self.ws.tab_revision() != revision {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "Tabs changed; reopen the tab list",
+                            false,
+                        );
+                    } else if self.ws.sort_tabs(side, sort)
+                        && let Some(state) = self.ui.modals.palette_input.as_mut()
+                    {
+                        state.tabs = self.ws.tab_choices();
+                        state.tab_search = Default::default();
+                        state.list_submit = None;
+                        state.selected = 0;
+                        ctx.request_repaint();
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::ImportTabPaths(side, paths, mode, revision)) => {
+                if !cancel {
+                    let opened = self.ws.tab_revision() == revision
+                        && match mode {
+                            TabImportMode::Folders => self.ws.open_background_folders(side, paths),
+                            TabImportMode::Reveal => self.ws.reveal_in_background_tabs(side, paths),
+                            TabImportMode::Grouped => {
+                                self.ws.reveal_grouped_in_background_tabs(side, paths)
+                            }
+                        };
+                    if opened {
+                        if let Some(state) = self.ui.modals.palette_input.as_mut() {
+                            state.tabs = self.ws.tab_choices();
+                            state.tab_search = Default::default();
+                            state.list_submit = None;
+                            state.tab_import.clear();
+                        }
+                        ctx.request_repaint();
+                    } else {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "The path list could not be opened",
+                            false,
+                        );
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::CopyRecentTabPaths(paths, urls, revision)) => {
+                if !cancel {
+                    if self.ws.tab_revision() == revision {
+                        self.copy_folder_tab_path_list(&paths, urls, ctx);
+                    } else {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "Closed tab history changed",
+                            false,
+                        );
+                    }
+                }
+            }
+            Some(OmniAction::ForgetRecentTabs(side, indices, revision)) => {
+                if !cancel {
+                    if self.ws.tab_revision() == revision
+                        && self.ws.forget_closed_tabs_at(side, &indices)
+                    {
+                        if let Some(state) = self.ui.modals.palette_input.as_mut() {
+                            state.tabs = self.ws.tab_choices();
+                            state.tab_search = Default::default();
+                            state.list_submit = None;
+                            state.last_tab_close = None;
+                        }
+                        ctx.request_repaint();
+                    } else {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "The selected history entries could not be removed",
+                            false,
+                        );
+                    }
+                }
+            }
+            Some(OmniAction::ReopenRecentTabs(source, destination, indices, revision)) => {
+                if !cancel {
+                    if self.ws.tab_revision() == revision
+                        && self
+                            .ws
+                            .reopen_closed_tabs_in_background(source, destination, indices)
+                    {
+                        if let Some(state) = self.ui.modals.palette_input.as_mut() {
+                            state.tabs = self.ws.tab_choices();
+                            state.tab_search = Default::default();
+                            state.list_submit = None;
+                            state.last_tab_close = None;
+                        }
+                        ctx.request_repaint();
+                    } else {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "The selected tabs could not be reopened",
+                            false,
+                        );
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::UndoTabClose) => {
+                if let Some(state) = self.ui.modals.palette_input.as_mut()
+                    && let Some((entry, revision)) = &state.last_tab_close
+                {
+                    if self.ws.undo_captured_tab_close(entry, *revision) {
+                        state.tabs = self.ws.tab_choices();
+                        state.tab_search = Default::default();
+                        state.list_submit = None;
+                        state.last_tab_close = None;
+                        self.compare_cache = None;
+                        ctx.request_repaint();
+                    } else {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "The tab could not be reopened",
+                            false,
+                        );
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::UndoTabGroupClose) => {
+                if !cancel && let Some(state) = self.ui.modals.palette_input.as_mut() {
+                    if let Some((counts, revision)) = state.last_tab_group_close
+                        && self.ws.reopen_last_closed_tab_group(counts, revision)
+                    {
+                        state.tabs = self.ws.tab_choices();
+                        state.tab_search = Default::default();
+                        state.list_submit = None;
+                        state.last_tab_group_close = None;
+                        ctx.request_repaint();
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::EditTabs(entries, edit)) => {
+                if !cancel {
+                    if self.ws.edit_captured_tabs(&entries, edit) {
+                        if let Some(state) = self.ui.modals.palette_input.as_mut() {
+                            state.tabs = self.ws.tab_choices();
+                            state.tab_search = Default::default();
+                            state.list_submit = None;
+                        }
+                        ctx.request_repaint();
+                    } else {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "Tabs changed or editing is blocked",
+                            false,
+                        );
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::CloseTabs(entries)) => {
+                if !cancel {
+                    if let Some((counts, changed)) = self.ws.close_captured_tabs(&entries) {
+                        for (side, changed) in [ActivePanel::Left, ActivePanel::Right]
+                            .into_iter()
+                            .zip(changed)
+                        {
+                            if changed && super::update::pane_tool_covers(&self.ui.tools, side) {
+                                self.ui.tools = super::ui_state::PaneTools::default();
+                            }
+                            if changed && self.ws.active == side {
+                                self.ui.type_ahead = None;
+                                self.ui.chord = None;
+                            }
+                        }
+                        self.compare_cache = None;
+                        if let Some(state) = self.ui.modals.palette_input.as_mut() {
+                            state.tabs = self.ws.tab_choices();
+                            state.tab_search = Default::default();
+                            state.list_submit = None;
+                            if counts != [0; 2] {
+                                state.last_tab_group_close = Some((counts, self.ws.tab_revision()));
+                            }
+                        }
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            format!("Closed {} tabs", counts.iter().sum::<usize>()),
+                            false,
+                        );
+                        ctx.request_repaint();
+                    } else {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "Tabs changed or closing is blocked",
+                            false,
+                        );
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::CopyShownTabsToOtherPane(entries)) => {
+                if !cancel {
+                    if self.ws.copy_captured_tabs_to_other(&entries) {
+                        if let Some(state) = self.ui.modals.palette_input.as_mut() {
+                            state.tabs = self.ws.tab_choices();
+                            state.tab_search = Default::default();
+                            state.list_submit = None;
+                        }
+                        ctx.request_repaint();
+                    } else {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "Tabs changed or the copies cannot fit",
+                            false,
+                        );
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::CopyShownTabPaths(entries, urls)) => {
+                if !cancel {
+                    if entries.iter().any(|entry| {
+                        !self.ws.tab_capture_matches(
+                            entry.side,
+                            entry.index,
+                            entry.revision,
+                            &entry.path,
+                        )
+                    }) {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "Tabs changed; reopen the tab list",
+                            false,
+                        );
+                    } else {
+                        let paths: Vec<_> = entries.into_iter().map(|entry| entry.path).collect();
+                        self.copy_folder_tab_path_list(&paths, urls, ctx);
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::CopyTabReturnPoint(entry)) if !cancel => {
+                if let Some(point) = entry.return_point {
+                    if self.ws.tab_return_point_capture_matches(
+                        entry.side,
+                        entry.index,
+                        entry.revision,
+                        &entry.path,
+                        &point,
+                    ) {
+                        self.copy_folder_location(point, false, ctx);
+                    } else {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "Tab changed; reopen the tab list",
+                            false,
+                        );
+                    }
+                }
+                if let Some(input_id) = input_id {
+                    ctx.memory_mut(|memory| memory.request_focus(input_id));
+                }
+            }
+            Some(OmniAction::CopyTabReturnPoint(_)) => {}
+            Some(OmniAction::ShowTabsForFolder(entry)) => {
+                if !cancel && self.ws.tab_capture_matches(
+                    entry.side,
+                    entry.index,
+                    entry.revision,
+                    &entry.path,
+                ) {
+                    if let Some(state) = self.ui.modals.palette_input.as_mut() {
+                        state.input = "#".into();
+                        state.tab_options = Default::default();
+                        state.tab_folder = Some(entry.path);
+                        state.tab_search = Default::default();
+                        state.selected = 0;
+                        state.list_submit = None;
+                        ctx.request_repaint();
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::CopyTabPath(entry)) => {
+                if !self.ws.tab_capture_matches(
+                    entry.side,
+                    entry.index,
+                    entry.revision,
+                    &entry.path,
+                ) {
+                    self.toast(
+                        ctx,
+                        crate::toasts::ToastKind::Info,
+                        "Tab changed; reopen the tab list",
+                        false,
+                    );
+                } else if let Some(path) = entry.path.to_str() {
+                    self.write_clipboard(path, "folder path", ctx);
+                } else {
+                    self.toast(
+                        ctx,
+                        crate::toasts::ToastKind::Error,
+                        "The folder path cannot be represented as UTF-8 text",
+                        false,
+                    );
                 }
             }
             Some(OmniAction::Tab(entry)) => {
@@ -1354,6 +2907,147 @@ impl App {
                     );
                 }
             }
+            Some(OmniAction::SetFolderReturnPoint(path)) => {
+                if !cancel {
+                    let current = match opening_panel {
+                        ActivePanel::Left => &self.ws.left.current_path,
+                        ActivePanel::Right => &self.ws.right.current_path,
+                    };
+                    let bound = self.ui.modals.palette_input.as_ref().is_some_and(|state| {
+                        state.opening_tab_revision == self.ws.tab_revision()
+                            && &state.recent_base == current
+                    });
+                    if !bound || !self.ws.set_folder_return_point(opening_panel, path) {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Info,
+                            "Could not set the return point for this tab",
+                            false,
+                        );
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::BookmarkFolderLocation(path)) => {
+                if !cancel {
+                    self.bookmark_folder_location(path, ctx);
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::PreviewTypedFile(path)) => {
+                if !cancel {
+                    match self.ws.preview_typed_file(opening_panel, path) {
+                        Ok(()) => {
+                            self.ui.modals.palette_input = None;
+                            if super::update::pane_tool_covers(&self.ui.tools, opening_panel.other()) {
+                                self.ui.tools = super::ui_state::PaneTools::default();
+                            }
+                            ctx.request_repaint();
+                        }
+                        Err(error) => {
+                            self.toast(ctx, crate::toasts::ToastKind::Error, error, false);
+                            if let Some(input_id) = input_id {
+                                ctx.memory_mut(|memory| memory.request_focus(input_id));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(OmniAction::OpenTypedFile(path)) => {
+                if !cancel {
+                    let description = path.display().to_string();
+                    if let Some(request) = typed_file_open_request(path) {
+                        self.ui.modals.palette_input = None;
+                        self.open_external(request, ctx);
+                    } else {
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Error,
+                            format!("File is no longer available: {description}"),
+                            false,
+                        );
+                        if let Some(input_id) = input_id {
+                            ctx.memory_mut(|memory| memory.request_focus(input_id));
+                        }
+                    }
+                }
+            }
+            Some(OmniAction::CopyEntryLocation(path, style)) => {
+                if !cancel {
+                    match format_entry_location(&path, style) {
+                        Ok(text) => self.write_clipboard(&text, crate::clipboard::style_label(style), ctx),
+                        Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
+                    }
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::CopyFolderLocation(path, url)) => {
+                if !cancel {
+                    self.copy_folder_location(path, url, ctx);
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::OpenFolderTab {
+                path,
+                side,
+                activate,
+                favorite,
+            }) if !cancel => {
+                let full = self.ws.tab_count(side) >= crate::workspace::tabs::MAX_TABS;
+                let opened = if favorite {
+                    let target = if activate {
+                        crate::workspace::FavoriteTarget::NewTab
+                    } else {
+                        crate::workspace::FavoriteTarget::BackgroundTab
+                    };
+                    self.ws.open_favorite_at(side, &path, target)
+                } else if activate {
+                    self.ws.new_tab(side, Some(path))
+                } else {
+                    self.ws.new_background_tab(side, path)
+                };
+                if opened {
+                    self.ui.modals.palette_input = None;
+                    if activate && super::update::pane_tool_covers(&self.ui.tools, side) {
+                        self.ui.tools = super::ui_state::PaneTools::default();
+                    }
+                    ctx.request_repaint();
+                } else {
+                    self.toast(
+                        ctx,
+                        crate::toasts::ToastKind::Info,
+                        if full {
+                            "This pane has no free tab slots"
+                        } else {
+                            "Could not open folder tab"
+                        },
+                        false,
+                    );
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::OpenFolderTab { .. }) => {}
+            Some(OmniAction::SavedSearch(name)) => {
+                let definition = self.smart_folders_mut().items.iter()
+                    .find(|definition| definition.name == name)
+                    .cloned();
+                if let Some(mut definition) = definition {
+                    if let Some(root) = saved_search_root {
+                        definition.root = root;
+                    }
+                    self.open_saved_search_definition(ctx, &definition, !edit_saved_search);
+                }
+            }
             Some(OmniAction::Favorite(path)) => {
                 let destination = match favorite_target {
                     crate::workspace::FavoriteTarget::CurrentPanel
@@ -1372,6 +3066,53 @@ impl App {
                     }
                 } else {
                     self.toast(ctx,crate::toasts::ToastKind::Info,"Favorite is no longer available, navigation is blocked, or the tab group is full",false);
+                }
+            }
+            Some(OmniAction::OpenFolderInOtherPane(path)) => {
+                if !cancel {
+                    if self.open_folder_in_other_pane(opening_panel, &path, ctx) {
+                        self.ui.modals.palette_input = None;
+                    } else if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::RevealPathInTab { path, activate }) => {
+                if self.ws.reveal_typed_path_in_tab(opening_panel, path, activate) {
+                    self.ui.modals.palette_input = None;
+                    if activate && super::update::pane_tool_covers(&self.ui.tools, opening_panel) {
+                        self.ui.tools = super::ui_state::PaneTools::default();
+                    }
+                    ctx.request_repaint();
+                } else {
+                    let message = if self.ws.tab_count(opening_panel) >= crate::workspace::tabs::MAX_TABS {
+                        "This pane has no free tab slots"
+                    } else {
+                        "Could not show the item in a tab"
+                    };
+                    self.toast(ctx, crate::toasts::ToastKind::Info, message, false);
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
+                }
+            }
+            Some(OmniAction::RevealPath { path, side }) => {
+                if self.ws.reveal_typed_path(side, &path) {
+                    self.ui.modals.palette_input = None;
+                    if super::update::pane_tool_covers(&self.ui.tools, side) {
+                        self.ui.tools = super::ui_state::PaneTools::default();
+                    }
+                    ctx.request_repaint();
+                } else {
+                    self.toast(
+                        ctx,
+                        crate::toasts::ToastKind::Error,
+                        format!("Could not show item: {}", path.display()),
+                        false,
+                    );
+                    if let Some(input_id) = input_id {
+                        ctx.memory_mut(|memory| memory.request_focus(input_id));
+                    }
                 }
             }
             Some(OmniAction::Go(path)) if !path.is_dir() => {
@@ -1404,6 +3145,11 @@ impl App {
                     );
                 } else {
                     self.ws.execute(cmd);
+                }
+            }
+            Some(OmniAction::FindAt(root)) => {
+                if !cancel {
+                    self.open_find_at(ctx, root);
                 }
             }
             Some(OmniAction::Search(query)) => {
@@ -1458,6 +3204,17 @@ impl App {
         match command {
             Command::RequestCopy => format!("{picked} item(s) -> {inactive_path}"),
             Command::RequestMove => format!("{picked} item(s) -> {inactive_path}"),
+            Command::DuplicateSelection => format!("Copies beside originals in {active_path}"),
+            Command::PasteStagedFiles
+            | Command::PasteStagedFilesOverwrite
+            | Command::PasteStagedFilesFollowLinks
+            | Command::LinkStagedFiles
+            | Command::RelativeLinkStagedFiles
+            | Command::HardLinkStagedFiles => self
+                .ws
+                .staged_file_entries()
+                .map(|(_, entries)| format!("{} staged item(s) -> {active_path}", entries.len()))
+                .unwrap_or_default(),
             Command::MoveIntoCursorFolder | Command::CopyIntoCursorFolder => active
                 .cursor_entry()
                 .filter(|entry| entry.is_dir)
@@ -1476,7 +3233,7 @@ impl App {
             Command::RequestDelete => format!("{picked} item(s) to Trash"),
             Command::CreateDir | Command::CreateEmptyFile => format!("in {active_path}"),
             Command::CreateDirOther => format!("in {inactive_path} · keep focus here"),
-            Command::BeginRename => active
+            Command::BeginRename | Command::BeginRenameKeepExtension => active
                 .cursor_entry()
                 .map(|e| e.name.clone())
                 .unwrap_or_else(|| "cursor item".to_string()),
@@ -1497,8 +3254,13 @@ impl App {
                 format!("{picked} item(s) · Name / Size / Modified · spreadsheet TSV")
             }
             Command::CopyPath
+            | Command::CopyPathForwardSlash
+            | Command::CopyPathBackslash
             | Command::CopyName
             | Command::CopyParentPath
+            | Command::CopyParentFileUrl
+            | Command::CopyNameWithoutExtension
+            | Command::CopyParentPathWithSeparator
             | Command::CopyFileUrl
             | Command::CopyShellPath
             | Command::CopyRelativePath => {
@@ -1526,6 +3288,7 @@ impl App {
                 format!("{} visible item(s)", active.filtered_count())
             }
             Command::SelectSameNamed => format!("against {inactive_path}"),
+            Command::SelectNewerOrUniqueBoth(_) => "replace selection in both panels".to_string(),
             Command::BeginSelectMask => "glob selection".to_string(),
             Command::ToggleHidden => {
                 if active.show_hidden() {
@@ -1576,7 +3339,7 @@ impl App {
         } else {
             (t.text_muted, t.text_muted)
         };
-        super::file_list::append_highlighted(&mut job, m.label, &m.matched, &fmt(plain), &fmt(hit));
+        super::file_list::append_highlighted(&mut job, m.display_label(), &m.matched, &fmt(plain), &fmt(hit));
         job
     }
 }
@@ -1593,7 +3356,8 @@ fn command_rows_shown(mode: &OmnibarMode<'_>) -> usize {
         | OmnibarMode::Search(_)
         | OmnibarMode::Shell(_)
         | OmnibarMode::Favorites(_)
-        | OmnibarMode::Tabs(_) => 0,
+        | OmnibarMode::Tabs(_)
+        | OmnibarMode::SavedSearches(_) => 0,
     }
 }
 
@@ -1616,6 +3380,145 @@ mod tests {
         input_accessible_label, jump_rows, list_submit_ready, path_submit, picked_count,
         row_action, saved_searches_label, selection_reveal_requested, step_selection,
     };
+
+    #[test]
+    fn typed_open_only_routes_existing_regular_files() {
+        use super::typed_file_open_request;
+        use crate::ports::OpenRequest;
+
+        let temp = crate::testutil::TempDir::new();
+        let file = temp.file("document.txt", "text");
+        assert_eq!(
+            typed_file_open_request(file.clone()),
+            Some(OpenRequest::OpenPath(file.clone()))
+        );
+        assert!(typed_file_open_request(temp.path().to_path_buf()).is_none());
+        std::fs::remove_file(&file).unwrap();
+        assert!(typed_file_open_request(file).is_none());
+    }
+
+    #[test]
+    fn copy_typed_file_location_preserves_native_text_and_encodes_file_links() {
+        use crate::clipboard::PathStyle;
+        use std::path::Path;
+        use super::format_entry_location;
+
+        #[cfg(windows)]
+        let (path, parent, url) = (
+            Path::new(r"C:\project\file #.txt"),
+            r"C:\project",
+            "file:///C:/project/file%20%23.txt",
+        );
+        #[cfg(not(windows))]
+        let (path, parent, url) = (
+            Path::new("/project/file #.txt"),
+            "/project",
+            "file:///project/file%20%23.txt",
+        );
+        assert_eq!(format_entry_location(path, PathStyle::FullPath).as_deref(), Ok(path.to_str().unwrap()));
+        assert_eq!(format_entry_location(path, PathStyle::NameOnly).as_deref(), Ok("file #.txt"));
+        assert_eq!(
+            format_entry_location(path, PathStyle::NameWithoutExtension).as_deref(),
+            Ok("file #")
+        );
+        assert_eq!(
+            format_entry_location(path, PathStyle::ParentFileUrl).as_deref(),
+            Ok(url.rsplit_once('/').unwrap().0)
+        );
+        assert_eq!(format_entry_location(path, PathStyle::ParentPath).as_deref(), Ok(parent));
+        assert_eq!(format_entry_location(path, PathStyle::FileUrl).as_deref(), Ok(url));
+        assert!(format_entry_location(Path::new("relative.txt"), PathStyle::FileUrl).is_err());
+    }
+
+    #[test]
+    fn typed_file_other_pane_routes_to_the_opposite_side() {
+        use super::{ActivePanel, OmniAction, PathDestination, typed_path_action};
+
+        let path = std::path::PathBuf::from("/typed/file.txt");
+        for (source, opposite) in [
+            (ActivePanel::Left, ActivePanel::Right),
+            (ActivePanel::Right, ActivePanel::Left),
+        ] {
+            assert!(matches!(
+                typed_path_action(path.clone(), PathDestination::OtherPane, source, true),
+                OmniAction::RevealPath { path: target, side }
+                    if target == path && side == opposite
+            ));
+            assert!(matches!(
+                typed_path_action(path.clone(), PathDestination::OtherPane, source, false),
+                OmniAction::OpenFolderInOtherPane(target) if target == path
+            ));
+        }
+    }
+
+    #[test]
+    fn folder_tab_shortcuts_consume_command_enter_only_in_folder_lists() {
+        use egui::Modifiers;
+        for (mode, modifiers, expected, ordinary_enter) in [
+            (OmnibarMode::Jump(""), Modifiers::COMMAND, Some(false), false),
+            (
+                OmnibarMode::Jump(""),
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Some(true),
+                false,
+            ),
+            (
+                OmnibarMode::Jump(""),
+                Modifiers::COMMAND | Modifiers::ALT,
+                None,
+                false,
+            ),
+            (OmnibarMode::Jump(""), Modifiers::NONE, None, true),
+            (OmnibarMode::Favorites(""), Modifiers::COMMAND, Some(false), false),
+            (OmnibarMode::Shell("echo"), Modifiers::COMMAND, None, true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut observed = None;
+            crate::testutil::discard_egui_output(ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    let ctx = ui.ctx();
+                    let activate = super::consume_folder_tab_shortcut(ctx, &mode);
+                    let enter = ctx.input(|input| input.key_pressed(egui::Key::Enter));
+                    observed = Some((activate, enter));
+                },
+            ));
+            assert_eq!(observed, Some((expected, ordinary_enter)));
+        }
+
+        let side = super::ActivePanel::Right;
+        let path = std::path::PathBuf::from("/fixture/recent");
+        let row = OmniRow::Folder {
+            path: path.clone(),
+            pinned: false,
+        };
+        for activate in [false, true] {
+            assert!(matches!(
+                super::folder_tab_action(&row, side, activate),
+                Some(OmniAction::OpenFolderTab { path: target, side: target_side, activate: actual, favorite: false })
+                    if target == path && target_side == side && actual == activate
+            ));
+        }
+        let favorite = OmniRow::Favorite {
+            path,
+            name: "Favorite".into(),
+            slot: None,
+        };
+        assert!(matches!(
+            super::folder_tab_action(&favorite, side, true),
+            Some(OmniAction::OpenFolderTab { favorite: true, activate: true, .. })
+        ));
+        assert!(super::folder_tab_action(&OmniRow::Command(0), side, false).is_none());
+    }
 
     #[test]
     fn recent_base_scope_pointer_and_keyboard_keep_form_ownership() {
@@ -1742,32 +3645,38 @@ mod tests {
         };
         let frequent = crate::panel::RecentOrder::Frecency;
         let recent = crate::panel::RecentOrder::Chronological;
-        frame(frequent, vec![]);
-        let rect = ctx.data(|data| {
-            data.get_temp::<egui::Rect>(egui::Id::new(("recent-order", "Recent first")))
-                .unwrap()
-        });
-        let click = |pressed| egui::Event::PointerButton {
-            pos: rect.center(),
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        frame(
-            frequent,
-            vec![egui::Event::PointerMoved(rect.center()), click(true)],
-        );
-        let (interaction, requested) = frame(frequent, vec![click(false)]);
-        assert!(interaction);
-        assert_eq!(requested, Some(recent));
-        frame(recent, vec![]);
+        let most_visited = crate::panel::RecentOrder::Frequency;
+        for (current, label, expected) in [
+            (frequent, "Recent first", recent),
+            (recent, "Most visited", most_visited),
+        ] {
+            frame(current, vec![]);
+            let rect = ctx.data(|data| {
+                data.get_temp::<egui::Rect>(egui::Id::new(("recent-order", label)))
+                    .unwrap()
+            });
+            let click = |pressed| egui::Event::PointerButton {
+                pos: rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(
+                current,
+                vec![egui::Event::PointerMoved(rect.center()), click(true)],
+            );
+            let (interaction, requested) = frame(current, vec![click(false)]);
+            assert!(interaction);
+            assert_eq!(requested, Some(expected));
+        }
+        frame(most_visited, vec![]);
         let id = ctx.data(|data| {
-            data.get_temp::<egui::Id>(egui::Id::new(("recent-order-id", "Recent first")))
+            data.get_temp::<egui::Id>(egui::Id::new(("recent-order-id", "Most visited")))
                 .unwrap()
         });
         ctx.memory_mut(|memory| memory.request_focus(id));
         let (interaction, requested) = frame(
-            recent,
+            most_visited,
             vec![egui::Event::Key {
                 key: egui::Key::Enter,
                 physical_key: None,
@@ -2020,30 +3929,30 @@ mod tests {
         let checking = Some(&ProbeStatus::Checking);
         let valid = Some(Path::new("/tmp"));
         assert_eq!(
-            path_submit(true, &mut pending, "/tmp", checking, None),
+            path_submit(Some(super::PathDestination::Current), &mut pending, "/tmp", checking, None),
             None
         );
-        assert_eq!(pending.as_deref(), Some("/tmp"));
+        assert_eq!(pending, Some(("/tmp".into(), super::PathDestination::Current)));
         // Next frames: no Enter, still checking, then valid.
         assert_eq!(
-            path_submit(false, &mut pending, "/tmp", checking, None),
+            path_submit(None, &mut pending, "/tmp", checking, None),
             None
         );
         assert_eq!(
             path_submit(
-                false,
+                None,
                 &mut pending,
                 "/tmp",
                 Some(&ProbeStatus::Valid),
                 valid
             ),
-            Some(Path::new("/tmp").to_path_buf())
+            Some((Path::new("/tmp").to_path_buf(), super::PathDestination::Current))
         );
         assert_eq!(pending, None);
         // Without a pending submit, a valid probe alone does nothing.
         assert_eq!(
             path_submit(
-                false,
+                None,
                 &mut pending,
                 "/tmp",
                 Some(&ProbeStatus::Valid),
@@ -2054,12 +3963,31 @@ mod tests {
     }
 
     #[test]
+    fn deferred_path_submit_keeps_the_requested_tab_destination() {
+        use super::PathDestination;
+        use crate::path_probe::ProbeStatus;
+
+        let mut pending = None;
+        let destination = PathDestination::Tab { activate: false };
+        let url = "file:///tmp";
+        assert_eq!(
+            path_submit(Some(destination), &mut pending, url, Some(&ProbeStatus::Checking), None),
+            None
+        );
+        assert_eq!(
+            path_submit(None, &mut pending, url, Some(&ProbeStatus::Valid), Some(Path::new("/tmp"))),
+            Some((Path::new("/tmp").to_path_buf(), destination))
+        );
+        assert_eq!(pending, None);
+    }
+
+    #[test]
     fn pending_path_submit_is_dropped_by_edits_and_errors() {
         use crate::path_probe::ProbeStatus;
-        let mut pending = Some("/tm".to_string());
+        let mut pending = Some(("/tm".to_string(), super::PathDestination::Tab { activate: false }));
         assert_eq!(
             path_submit(
-                false,
+                None,
                 &mut pending,
                 "/tmp",
                 Some(&ProbeStatus::Valid),
@@ -2069,10 +3997,10 @@ mod tests {
             "an edited input never goes on the old Enter"
         );
         assert_eq!(pending, None);
-        let mut pending = Some("/nope".to_string());
+        let mut pending = Some(("/nope".to_string(), super::PathDestination::Current));
         let error = ProbeStatus::WorkerFailed("gone".to_string());
         assert_eq!(
-            path_submit(false, &mut pending, "/nope", Some(&error), None),
+            path_submit(None, &mut pending, "/nope", Some(&error), None),
             None
         );
         assert_eq!(pending, None);

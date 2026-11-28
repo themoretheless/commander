@@ -66,5 +66,5 @@ fn create_dir_at(workspace: &mut Workspace, destination: ActivePanel) {
         };
         panel.focus_child(name.to_string_lossy().into_owned());
     }
-    workspace.emit_ui_request(UiRequest::Rename(path));
+    workspace.emit_ui_request(UiRequest::NameNewFolder(path));
 }

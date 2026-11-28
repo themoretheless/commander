@@ -326,6 +326,11 @@ mod tests {
         assert_eq!(p.miller_column_width(&a, 360.0), 300.0);
         assert!(p.reset_miller_column(&a));
         assert_eq!(p.miller_column_width(&a, 360.0), 360.0);
+        assert_eq!(p.miller_column_width(root.path(), 220.0), 280.0);
+        p.restore_miller_widths(Widths::default());
+        assert!(p.miller_width_snapshot().is_empty());
+        assert_eq!(p.miller_column_width(root.path(), 220.0), 220.0);
+        assert!(p.miller.reveal_current);
     }
     #[test]
     fn paths_are_lexical_rooted_bounded_and_do_not_read() {

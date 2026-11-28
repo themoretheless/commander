@@ -1,5 +1,60 @@
 //! Explicit measurement policy and loss-aware aggregation for recursive usage.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SizeUnits {
+    #[default]
+    Binary,
+    Decimal,
+    Bytes,
+    Kibibytes,
+    Kilobytes,
+}
+
+impl SizeUnits {
+    pub const ALL: [Self; 5] = [
+        Self::Binary, Self::Decimal, Self::Bytes, Self::Kibibytes, Self::Kilobytes,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Binary => "Binary (KiB, MiB)",
+            Self::Decimal => "Decimal (kB, MB)",
+            Self::Bytes => "Exact bytes",
+            Self::Kibibytes => "Fixed KiB",
+            Self::Kilobytes => "Fixed kB",
+        }
+    }
+
+    fn format(self, bytes: u64) -> String {
+        let bytes = u128::from(bytes);
+        let (base, labels) = match self {
+            Self::Binary => (1024u128, ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]),
+            Self::Decimal => (1000u128, ["kB", "MB", "GB", "TB", "PB", "EB"]),
+            Self::Bytes => return format!("{bytes} B"),
+            Self::Kibibytes => return format_scaled((bytes * 10 + 512) / 1024, 10, 1, "KiB"),
+            Self::Kilobytes => return format_scaled((bytes * 10 + 500) / 1000, 10, 1, "kB"),
+        };
+        if bytes < base {
+            return format!("{bytes} B");
+        }
+        let mut divisor = base;
+        for (index, unit) in labels.into_iter().enumerate() {
+            let decimals = if index < 2 { 1 } else { 2 };
+            let scale = 10u128.pow(decimals);
+            let rounded = (bytes * scale + divisor / 2) / divisor;
+            if rounded < base * scale || index + 1 == labels.len() {
+                return format_scaled(rounded, scale, decimals as usize, unit);
+            }
+            divisor *= base;
+        }
+        unreachable!("the final unit covers every byte value")
+    }
+}
+
+fn format_scaled(rounded: u128, scale: u128, width: usize, unit: &str) -> String {
+    format!("{}.{:0width$} {unit}", rounded / scale, rounded % scale)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Metric {
     #[default]
@@ -29,14 +84,14 @@ impl Metric {
             "bytes"
         }
     }
-    pub fn text(self, value: u64, status: Measurement) -> String {
+    pub fn text(self, value: u64, status: Measurement, units: SizeUnits) -> String {
         if self == Self::FileCount {
             format!(
                 "{}{value} entries",
                 if status.complete() { "" } else { "≥" }
             )
         } else {
-            status.text(value)
+            format!("{}{}", if status.complete() { "" } else { "≥" }, units.format(value))
         }
     }
     /// Directories are aggregate containers, never measured here. Allocation
@@ -79,17 +134,32 @@ impl Measurement {
     pub fn value(self, bytes: u64) -> Option<u64> {
         self.complete().then_some(bytes)
     }
-    pub fn text(self, bytes: u64) -> String {
-        format!(
-            "{}{}",
-            if self.complete() { "" } else { "≥" },
-            crate::panel::format_size(bytes)
-        )
-    }
+
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn byte_units_use_distinct_bases_and_preserve_incomplete_measurements() {
+        let complete = Measurement::default();
+        assert_eq!(Metric::Logical.text(1000, complete, SizeUnits::Binary), "1000 B");
+        assert_eq!(Metric::Logical.text(1000, complete, SizeUnits::Decimal), "1.0 kB");
+        assert_eq!(Metric::Logical.text(999_999, complete, SizeUnits::Decimal), "1.0 MB");
+        assert_eq!(Metric::FileAllocation.text(1024, Measurement::unknown(), SizeUnits::Binary), "≥1.0 KiB");
+        assert_eq!(Metric::FileCount.text(1024, complete, SizeUnits::Decimal), "1024 entries");
+        assert_eq!(Metric::Logical.text(u64::MAX, complete, SizeUnits::Binary), "16.00 EiB");
+    }
+
+    #[test]
+    fn exact_and_fixed_units_never_promote_large_values() {
+        let complete = Measurement::default();
+        assert_eq!(Metric::Logical.text(u64::MAX, complete, SizeUnits::Bytes), "18446744073709551615 B");
+        assert_eq!(Metric::Logical.text(1_048_576, complete, SizeUnits::Kibibytes), "1024.0 KiB");
+        assert_eq!(Metric::Logical.text(1_000_000, complete, SizeUnits::Kilobytes), "1000.0 kB");
+        assert_eq!(Metric::FileAllocation.text(1024, Measurement::unknown(), SizeUnits::Bytes), "≥1024 B");
+        assert_eq!(Metric::FileCount.text(1024, complete, SizeUnits::Kilobytes), "1024 entries");
+    }
+
     #[test]
     fn unavailable_and_overflowed_measurements_never_become_complete_zero() {
         let mut state = Measurement::default();

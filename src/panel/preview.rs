@@ -10,6 +10,7 @@ pub struct PreviewIdentity {
     pub path: PathBuf,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub(crate) search_read_options: Option<crate::search_text::ReadOptions>,
 }
 
 impl PreviewIdentity {
@@ -18,6 +19,7 @@ impl PreviewIdentity {
             path: entry.path.clone(),
             size: entry.size,
             modified: entry.modified,
+            search_read_options: None,
         }
     }
 

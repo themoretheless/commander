@@ -25,6 +25,15 @@ pub fn drop_dragged_as(
     kind: TransferKind,
     notify: impl Fn() + Send + 'static,
 ) {
+    stage_dropped_transfer(workspace, kind, false, notify);
+}
+
+pub fn stage_dropped_transfer(
+    workspace: &mut Workspace,
+    kind: TransferKind,
+    choose_kind: bool,
+    notify: impl Fn() + Send + 'static,
+) {
     if let Some(reason) = drop_refusal(workspace) {
         // Say why a real drop (released over a target) did nothing; F5/F6
         // queue instead, so the user needs to know the difference.
@@ -41,6 +50,13 @@ pub fn drop_dragged_as(
     let Some((paths, target)) = take_drop_plan(workspace) else {
         return;
     };
+    if !target.is_dir() || paths.iter().any(|source| target.starts_with(source)) {
+        workspace.emit_ui_request(UiRequest::Notice {
+            message: "The drop destination is unavailable or inside a dragged folder".to_string(),
+            error: true,
+        });
+        return;
+    }
     // Bind the dragged rows lexically, like the listing they came from: a
     // dragged link is the link (not its target), and a broken link still
     // moves.
@@ -55,7 +71,12 @@ pub fn drop_dragged_as(
         });
         return;
     }
-    workspace.stage_transfer(kind, entries, target, true, notify);
+    workspace.stage_transfer(kind, entries, target, !choose_kind, notify);
+    if choose_kind
+        && let Some(super::super::PendingOp::Transfer(transfer)) = &mut workspace.pending_op
+    {
+        transfer.choose_kind = true;
+    }
 }
 
 /// Why a drop cannot start now, or `None` when it can.

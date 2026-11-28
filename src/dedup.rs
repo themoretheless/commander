@@ -268,19 +268,18 @@ pub fn plan_action(group: &DupGroup, keep: Option<usize>, member: usize) -> &'st
     }
 }
 pub fn validate_group_order(group_count: usize, order: &[usize]) -> Result<(), String> {
-    let mut seen = vec![false; group_count];
-    if order.len() != group_count
-        || order.iter().any(|&index| {
-            if let Some(value) = seen.get_mut(index) {
-                std::mem::replace(value, true)
-            } else {
-                true
-            }
-        })
-    {
+    if order.len() != group_count || !valid_group_indices(group_count, order) {
         return Err("Duplicate group order is not a complete permutation".into());
     }
     Ok(())
+}
+
+fn valid_group_indices(group_count: usize, order: &[usize]) -> bool {
+    let mut seen = vec![false; group_count];
+    order.iter().all(|&index| {
+        seen.get_mut(index)
+            .is_some_and(|value| !std::mem::replace(value, true))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,6 +297,29 @@ pub fn plan_paths(
     list: PathList,
 ) -> Result<String, String> {
     validate_group_order(groups.len(), order)?;
+    write_plan_paths(groups, keep, order, list)
+}
+
+pub fn plan_paths_for_groups(
+    groups: &[DupGroup],
+    keep: &[Option<usize>],
+    order: &[usize],
+    list: PathList,
+) -> Result<String, String> {
+    validate_group_subset(groups.len(), order)?;
+    let output = write_plan_paths(groups, keep, order, list)?;
+    if output.is_empty() {
+        return Err("No matching paths in the shown duplicate groups".into());
+    }
+    Ok(output)
+}
+
+fn write_plan_paths(
+    groups: &[DupGroup],
+    keep: &[Option<usize>],
+    order: &[usize],
+    list: PathList,
+) -> Result<String, String> {
     let wanted = match list {
         PathList::Keepers => "keep",
         PathList::ProposedTrash => "trash",
@@ -337,6 +359,30 @@ pub fn plan_csv_in_order(
     order: &[usize],
 ) -> Result<String, String> {
     validate_group_order(groups.len(), order)?;
+    write_plan_csv(groups, keep, order)
+}
+
+pub fn plan_csv_for_groups(
+    groups: &[DupGroup],
+    keep: &[Option<usize>],
+    order: &[usize],
+) -> Result<String, String> {
+    validate_group_subset(groups.len(), order)?;
+    write_plan_csv(groups, keep, order)
+}
+
+pub fn validate_group_subset(group_count: usize, order: &[usize]) -> Result<(), String> {
+    if order.is_empty() || !valid_group_indices(group_count, order) {
+        return Err("Choose a nonempty set of distinct duplicate groups".into());
+    }
+    Ok(())
+}
+
+fn write_plan_csv(
+    groups: &[DupGroup],
+    keep: &[Option<usize>],
+    order: &[usize],
+) -> Result<String, String> {
     const MAX_BYTES: usize = 1024 * 1024;
     let mut writer = csv::WriterBuilder::new()
         .terminator(csv::Terminator::Any(b'\n'))
@@ -457,6 +503,18 @@ mod tests {
             plan_paths(&groups, &[], &[0, 1], PathList::ProposedTrash).unwrap(),
             ""
         );
+        assert_eq!(
+            plan_paths_for_groups(&groups, &keep, &[1], PathList::Keepers).unwrap(),
+            "/b/keep\n"
+        );
+        assert_eq!(
+            plan_paths_for_groups(&groups, &keep, &[0], PathList::ProposedTrash).unwrap(),
+            "/a/trash\n"
+        );
+        assert!(plan_paths_for_groups(&groups, &[None, Some(1)], &[0], PathList::Keepers).is_err());
+        for invalid in [&[][..], &[0, 0], &[2]] {
+            assert!(plan_paths_for_groups(&groups, &keep, invalid, PathList::Keepers).is_err());
+        }
         assert!(plan_paths(&groups, &keep, &[0, 0], PathList::Keepers).is_err());
         for path in ["relative", "/bad\nname", "/bad\rname", "/bad\0name"] {
             groups[1].files[1].path = path.into();
@@ -769,6 +827,14 @@ mod tests {
             );
             assert_eq!(delete_count(&groups, &keep), 1);
             assert_eq!(bytes_reclaimed(&groups, &keep), 64);
+        }
+        let shown = plan_csv_for_groups(&groups, &keep, &[1]).unwrap();
+        assert_eq!(
+            shown,
+            "group,action,path,size_bytes\n1,trash,/large1,64\n1,keep,/large2,64\n"
+        );
+        for invalid in [&[][..], &[0, 0], &[1, 2]] {
+            assert!(plan_csv_for_groups(&groups, &keep, invalid).is_err());
         }
         assert_eq!(groups, before);
         assert_eq!(keep, vec![None, Some(1)]);

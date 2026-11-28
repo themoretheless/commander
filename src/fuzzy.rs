@@ -45,33 +45,44 @@ pub fn fold_case(character: char, case_sensitive: bool) -> char {
     }
 }
 
-/// Whether `query` is a case-insensitive subsequence of `candidate`. Allocates
-/// nothing and computes no score, for the filter hot path that runs over every
-/// entry. An empty (or whitespace-only) query matches everything.
+/// Whether `query` is a case-insensitive subsequence of `candidate`. An empty
+/// (or whitespace-only) query matches everything.
+#[cfg(test)]
 pub fn is_match(query: &str, candidate: &str) -> bool {
     is_match_case(query, candidate, false)
 }
 
 pub fn is_match_case(query: &str, candidate: &str, case_sensitive: bool) -> bool {
-    let mut q = query
-        .trim()
-        .chars()
-        .map(|c| fold_case(c, case_sensitive))
-        .peekable();
-    if q.peek().is_none() {
+    is_folded_subsequence(
+        query.trim().chars().map(|c| fold_case(c, case_sensitive)),
+        candidate,
+        case_sensitive,
+    )
+}
+
+/// Whether the already case-folded `pattern` is a subsequence of `candidate`.
+/// Allocates nothing and computes no score, for filters that run over every
+/// entry.
+pub fn is_folded_subsequence(
+    pattern: impl Iterator<Item = char>,
+    candidate: &str,
+    case_sensitive: bool,
+) -> bool {
+    let mut pattern = pattern.peekable();
+    if pattern.peek().is_none() {
         return true;
     }
     for c in candidate.chars() {
-        match q.peek() {
-            Some(&qc) => {
-                if fold_case(c, case_sensitive) == qc {
-                    q.next();
+        match pattern.peek() {
+            Some(&expected) => {
+                if fold_case(c, case_sensitive) == expected {
+                    pattern.next();
                 }
             }
             None => return true,
         }
     }
-    q.peek().is_none()
+    pattern.peek().is_none()
 }
 
 /// Score `candidate` against `query` with a case-insensitive subsequence match.
@@ -271,8 +282,311 @@ fn best_alignment(q: &[char], cand: &[char], folded: &[char]) -> Vec<usize> {
     matched
 }
 
+#[derive(Clone, Copy)]
+enum ExcerptCondition {
+    Contains,
+    WholeWord,
+    Prefix,
+    Suffix,
+    Entire,
+}
+
+impl ExcerptCondition {
+    fn parse(term: &str) -> Option<(Self, &str, bool)> {
+        let exclusion = term.strip_prefix('!').filter(|value| !value.is_empty());
+        let term = exclusion.unwrap_or(term);
+        let (condition, value) = if let Some(value) = term.strip_prefix('^') {
+            match strip_excerpt_suffix(value, '$') {
+                Some(value) => (Self::Entire, value),
+                None => (Self::Prefix, value),
+            }
+        } else if let Some(value) = term.strip_prefix('\'') {
+            match strip_excerpt_suffix(value, '\'').filter(|phrase| !phrase.is_empty()) {
+                Some(phrase) => (Self::WholeWord, phrase),
+                _ => (Self::Contains, exclusion.unwrap_or(value)),
+            }
+        } else if let Some(value) = strip_excerpt_suffix(term, '$') {
+            (Self::Suffix, value)
+        } else if exclusion.is_some() {
+            (Self::Contains, term)
+        } else {
+            return None;
+        };
+        if value.is_empty() {
+            return exclusion.map(|value| (Self::Contains, value, true));
+        }
+        Some((condition, value, exclusion.is_some()))
+    }
+
+    fn matches(self, text: &str, term: &str) -> bool {
+        match self {
+            Self::Contains => text.contains(term),
+            Self::WholeWord => contains_whole_word(text, term),
+            Self::Prefix => text.starts_with(term),
+            Self::Suffix => text.ends_with(term),
+            Self::Entire => text == term,
+        }
+    }
+}
+
+fn strip_excerpt_suffix(term: &str, suffix: char) -> Option<&str> {
+    let value = term.strip_suffix(suffix)?;
+    let escapes = value
+        .bytes()
+        .rev()
+        .take_while(|&byte| byte == b'\\')
+        .count();
+    (escapes % 2 == 0).then_some(value)
+}
+
+fn contains_whole_word(text: &str, term: &str) -> bool {
+    use regex_syntax::is_word_character;
+
+    let Some(first) = term.chars().next() else {
+        return false;
+    };
+    let starts_with_word = is_word_character(first);
+    let ends_with_word = term.chars().next_back().is_some_and(is_word_character);
+    let mut offset = 0;
+    while let Some(index) = text[offset..].find(term) {
+        let start = offset + index;
+        let end = start + term.len();
+        let left_is_word = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(is_word_character);
+        let right_is_word = text[end..].chars().next().is_some_and(is_word_character);
+        if left_is_word != starts_with_word && right_is_word != ends_with_word {
+            return true;
+        }
+        // A rejected occurrence can overlap the next one.
+        offset = start + first.len_utf8();
+    }
+    false
+}
+
+fn excerpt_terms(query: &str) -> impl Iterator<Item = &str> {
+    let mut escaped = false;
+    query
+        .split(move |character: char| {
+            let separator = character.is_whitespace() && !escaped;
+            escaped = character == '\\' && !escaped;
+            separator
+        })
+        .filter(|term| !term.is_empty())
+}
+
+fn unescape_excerpt_term(term: &str) -> String {
+    let mut chars = term.chars().peekable();
+    let mut output = String::with_capacity(term.len());
+    while let Some(character) = chars.next() {
+        if character == '\\'
+            && chars.peek().is_some_and(|next| {
+                next.is_whitespace() || matches!(next, '\\' | '|' | '!' | '^' | '$' | '\'')
+            })
+        {
+            output.extend(chars.next());
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ExcerptCase {
+    Ignore,
+    #[default]
+    Smart,
+    Match,
+}
+
+impl ExcerptCase {
+    pub(crate) fn sensitive(self, term: &str) -> bool {
+        self == Self::Match || (self == Self::Smart && term.chars().any(char::is_uppercase))
+    }
+}
+
+fn excerpt_filter(query: &str, case: ExcerptCase) -> impl Fn(&str) -> bool + '_ {
+    let mut positive = Vec::new();
+    let mut conditions = Vec::new();
+    for term in excerpt_terms(query) {
+        if let Some((condition, term, inverted)) = ExcerptCondition::parse(term) {
+            let term = unescape_excerpt_term(term);
+            let sensitive = case.sensitive(&term);
+            let term = if sensitive { term } else { term.to_lowercase() };
+            conditions.push((condition, term, sensitive, inverted));
+        } else {
+            positive.push(term);
+        }
+    }
+    let positive = if conditions.is_empty() {
+        unescape_excerpt_term(query)
+    } else {
+        positive
+            .into_iter()
+            .map(unescape_excerpt_term)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let sensitive = case.sensitive(&positive);
+    let fold_excerpts = conditions.iter().any(|(_, _, sensitive, _)| !sensitive);
+    move |excerpt| {
+        if !is_match_case(&positive, excerpt, sensitive) {
+            return false;
+        }
+        let folded = fold_excerpts.then(|| excerpt.to_lowercase());
+        conditions
+            .iter()
+            .all(|(condition, term, sensitive, inverted)| {
+                let text = if *sensitive {
+                    excerpt
+                } else {
+                    folded.as_deref().unwrap_or(excerpt)
+                };
+                condition.matches(text, term) != *inverted
+            })
+    }
+}
+
+fn excerpt_alternatives(query: &str) -> Option<Vec<Vec<&str>>> {
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    let mut join_next = false;
+    let mut has_alternatives = false;
+    for term in excerpt_terms(query) {
+        if term == "|" {
+            if join_next || groups.is_empty() {
+                return None;
+            }
+            has_alternatives = true;
+            join_next = true;
+        } else if join_next {
+            groups.last_mut()?.push(term);
+            join_next = false;
+        } else {
+            groups.push(vec![term]);
+        }
+    }
+    (has_alternatives && !join_next).then_some(groups)
+}
+
+/// Compile a literal or extended filter for search-result excerpts.
+pub(crate) fn compile_excerpt_filter(
+    query: &str,
+    case: ExcerptCase,
+    literal: bool,
+) -> impl Fn(&str) -> bool + '_ {
+    let sensitive = case.sensitive(query);
+    let phrase = literal.then(|| {
+        if sensitive {
+            query.to_owned()
+        } else {
+            query.to_lowercase()
+        }
+    });
+    let groups = if literal {
+        Vec::new()
+    } else {
+        excerpt_alternatives(query).unwrap_or_else(|| vec![vec![query]])
+    };
+    let groups: Vec<Vec<_>> = groups
+        .into_iter()
+        .map(|group| {
+            group
+                .into_iter()
+                .map(|term| excerpt_filter(term, case))
+                .collect()
+        })
+        .collect();
+    move |excerpt| {
+        if let Some(phrase) = &phrase {
+            return if sensitive {
+                excerpt.contains(phrase)
+            } else {
+                excerpt.to_lowercase().contains(phrase)
+            };
+        }
+        groups
+            .iter()
+            .all(|group| group.iter().any(|filter| filter(excerpt)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    fn compile_excerpt_filter(query: &str) -> impl Fn(&str) -> bool + '_ {
+        super::compile_excerpt_filter(query, ExcerptCase::Smart, false)
+    }
+
+    #[test]
+    fn ignore_case_applies_to_fuzzy_terms_anchors_and_exclusions() {
+        let query = "ЁЖ ^START !'DRAFT'";
+        assert!(!compile_excerpt_filter(query)("start ёж"));
+        let filter = super::compile_excerpt_filter(query, ExcerptCase::Ignore, false);
+        assert!(filter("start ёж"));
+        assert!(!filter("start ёж draft"));
+        assert!(!filter("before start ёж"));
+        let strict = super::compile_excerpt_filter("^start ёж !'draft'", ExcerptCase::Match, false);
+        assert!(strict("start ёж DRAFT"));
+        assert!(!strict("start ЁЖ DRAFT"));
+        assert!(!strict("START ёж DRAFT"));
+        assert!(!strict("start ёж draft"));
+    }
+    #[test]
+    fn literal_excerpt_filter_treats_syntax_and_spaces_as_text() {
+        let filter = super::compile_excerpt_filter(r"!ЁЖ | ^path\$", ExcerptCase::Ignore, true);
+        assert!(filter(r"log: !ёж | ^path\$ failed"));
+        assert!(!filter(r"!ёж|^path\$"));
+        assert!(!filter(r"!ёж | ^path$"));
+        let strict = super::compile_excerpt_filter("error", ExcerptCase::Match, true);
+        assert!(strict("error_count"));
+        assert!(!strict("ERROR_COUNT"));
+    }
+    #[test]
+    fn escaped_excerpt_operators_match_literal_punctuation() {
+        let filter = compile_excerpt_filter(r"^\!total\$$");
+        assert!(filter("!total$"));
+        assert!(!filter("!total"));
+        assert!(!filter("!total$ more"));
+        assert!(compile_excerpt_filter(r"'name\'")("name'"));
+        assert!(!compile_excerpt_filter(r"'name\'")("name"));
+        assert!(compile_excerpt_filter(r"\!draft \^start price\$")(
+            "!draft ^start price$"
+        ));
+        assert!(!compile_excerpt_filter(r"\!draft")("draft"));
+        assert!(compile_excerpt_filter(r"path\\$")(r"a path\"));
+        assert!(!compile_excerpt_filter(r"path\\$")(r"a path\ tail"));
+    }
+
+    #[test]
+    fn whole_word_excerpt_filter_handles_unicode_and_overlapping_phrases() {
+        let word = compile_excerpt_filter("'ёж'");
+        assert!(word("(ЁЖ)"));
+        assert!(!word("_ёж ёжик ёж\u{0301}"));
+        assert!(!compile_excerpt_filter("'ЁЖ'")("ёж"));
+        let phrase = compile_excerpt_filter(r"'a\ a'");
+        assert!(phrase("xa a a"));
+        assert!(!phrase("xa a ax"));
+        assert!(compile_excerpt_filter("'ёж")("ёжик"));
+        let exclusion = compile_excerpt_filter("!'ёж'");
+        assert!(!exclusion("(ЁЖ)"));
+        assert!(exclusion("_ёж ёжик ёж\u{0301}"));
+        assert!(compile_excerpt_filter("!'ЁЖ'")("ёж"));
+        assert!(!compile_excerpt_filter(r"!'a\ a' | ^keep")("xa a a"));
+        assert!(compile_excerpt_filter(r"!'a\ a' | ^keep")("keep a a"));
+        assert!(!compile_excerpt_filter(r"!\'ёж\'")("'ёж'"));
+        assert!(compile_excerpt_filter(r"!\'ёж\'")("ёж"));
+    }
+
+    #[test]
+    fn excerpt_tokenization_keeps_escaped_spaces_and_pipes() {
+        assert_eq!(
+            excerpt_terms(r"foo\ bar \\ baz").collect::<Vec<_>>(),
+            [r"foo\ bar", r"\\", "baz"]
+        );
+        assert_eq!(unescape_excerpt_term(r"a\ b\|c\\d"), r"a b|c\d");
+    }
+
     use super::*;
 
     fn sc(q: &str, c: &str) -> i32 {

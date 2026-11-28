@@ -2,7 +2,7 @@
 //! health markers, and excessive-change circuit breakers.
 
 use crate::panel::FileEntry;
-use crate::sync::{SyncAction, SyncDirection, SyncPolicy, SyncStatus};
+use crate::sync::{CopyTotals, SyncAction, SyncDirection, SyncPolicy, SyncStatus};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -11,6 +11,8 @@ pub struct GuardPolicy {
     pub max_change_fraction: f32,
     pub minimum_changed: usize,
     pub max_actions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_planned_bytes: Option<u64>,
     pub health_marker: Option<PathBuf>,
 }
 
@@ -20,12 +22,39 @@ impl Default for GuardPolicy {
             max_change_fraction: 0.50,
             minimum_changed: 20,
             max_actions: 10_000,
+            max_planned_bytes: None,
             health_marker: None,
         }
     }
 }
 
 impl GuardPolicy {
+    pub fn set_max_planned_bytes(&mut self, input: &str) -> Result<(), &'static str> {
+        self.max_planned_bytes = if input.trim().is_empty() {
+            None
+        } else {
+            Some(crate::query::parse_bytes(input)?)
+        };
+        Ok(())
+    }
+
+    pub fn byte_limit_violation(&self, totals: &CopyTotals) -> Option<String> {
+        let limit = self.max_planned_bytes?;
+        let bytes = totals.to_left.known_file_bytes + totals.to_right.known_file_bytes;
+        if bytes > u128::from(limit) {
+            Some(format!(
+                "Planned source size is {bytes} bytes, above the {limit}-byte limit"
+            ))
+        } else if totals.to_left.unmeasured_entries != 0 || totals.to_right.unmeasured_entries != 0
+        {
+            Some(
+                "The plan contains unmeasured sources, so the byte limit cannot be verified".into(),
+            )
+        } else {
+            None
+        }
+    }
+
     pub fn set_marker(&mut self, value: &str) -> Result<(), String> {
         let trimmed = value.trim();
         if trimmed.is_empty() {
@@ -117,6 +146,7 @@ impl PlanStamp {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Assessment {
     pub planned_actions: usize,
+    pub copy_totals: CopyTotals,
     pub additions: usize,
     pub changed_existing: usize,
     pub deleted: usize,
@@ -217,10 +247,20 @@ pub fn settings_fingerprint(policy: SyncPolicy, guard: &GuardPolicy, filter: &st
         SyncPolicy::MirrorLeftToRight => 1,
         SyncPolicy::MirrorRightToLeft => 2,
         SyncPolicy::TwoWay => 3,
+        SyncPolicy::ExistingLeftToRight => 4,
+        SyncPolicy::ExistingRightToLeft => 5,
+        SyncPolicy::MissingLeftToRight => 6,
+        SyncPolicy::MissingRightToLeft => 7,
+        SyncPolicy::NewerLeftToRight => 8,
+        SyncPolicy::NewerRightToLeft => 9,
     }]);
     hash.bytes(&guard.max_change_fraction.to_bits().to_le_bytes());
     hash.bytes(&guard.minimum_changed.to_le_bytes());
     hash.bytes(&guard.max_actions.to_le_bytes());
+    if let Some(limit) = guard.max_planned_bytes {
+        hash.bytes(b"max-planned-bytes");
+        hash.bytes(&limit.to_le_bytes());
+    }
     if let Some(marker) = &guard.health_marker {
         hash.path(marker);
     }
@@ -234,6 +274,7 @@ pub fn assess(actions: &[SyncAction], guard: &GuardPolicy) -> Assessment {
         let planned = !matches!(action.direction, SyncDirection::Skip);
         if planned {
             assessment.planned_actions += 1;
+            assessment.copy_totals.record(action);
         }
         match action.status {
             SyncStatus::LeftOnly | SyncStatus::RightOnly => {
@@ -298,6 +339,41 @@ pub fn validate(plan: &GuardedPlan<'_>) -> Result<Assessment, String> {
     {
         return Err("Unverified content comparison cannot authorize a copy".into());
     }
+    if matches!(
+        plan.policy,
+        SyncPolicy::ExistingLeftToRight | SyncPolicy::ExistingRightToLeft
+    ) && plan
+        .actions
+        .iter()
+        .any(|action| !action.allows_under(action.direction, plan.policy))
+    {
+        return Err(
+            "Existing-only synchronization requires a paired file in the chosen direction.".into(),
+        );
+    }
+    if matches!(
+        plan.policy,
+        SyncPolicy::MissingLeftToRight | SyncPolicy::MissingRightToLeft
+    ) && plan
+        .actions
+        .iter()
+        .any(|action| !action.allows_under(action.direction, plan.policy))
+    {
+        return Err(
+            "Missing-only synchronization requires an unpaired entry in the chosen direction."
+                .into(),
+        );
+    }
+    if matches!(
+        plan.policy,
+        SyncPolicy::NewerLeftToRight | SyncPolicy::NewerRightToLeft
+    ) && plan
+        .actions
+        .iter()
+        .any(|action| !action.allows_under(action.direction, plan.policy))
+    {
+        return Err("Newer-or-missing synchronization requires a newer source or an unpaired entry in the chosen direction.".into());
+    }
     if settings_fingerprint(plan.policy, plan.guard, plan.stamp.filter_key())
         != plan.expected_settings
     {
@@ -329,6 +405,9 @@ pub fn validate(plan: &GuardedPlan<'_>) -> Result<Assessment, String> {
         plan.guard,
     )?;
     let assessment = assess(plan.actions, plan.guard);
+    if let Some(reason) = plan.guard.byte_limit_violation(&assessment.copy_totals) {
+        return Err(reason);
+    }
     if assessment.circuit_breaker.is_some() && !plan.allow_large_plan {
         return Err(assessment
             .circuit_breaker
@@ -594,6 +673,43 @@ mod tests {
         let third = settings_fingerprint(SyncPolicy::MirrorLeftToRight, &guard, "");
         assert_ne!(first, second);
         assert_ne!(second, third);
+    }
+
+    #[test]
+    fn plan_byte_limit_counts_both_directions_and_cannot_be_overridden() {
+        let left = crate::testutil::TempDir::new();
+        let right = crate::testutil::TempDir::new();
+        left.file("left.txt", "abc");
+        right.file("right.txt", "abcd");
+        let policy = SyncPolicy::TwoWay;
+        let (actions, stamp) = build_plan(left.path(), right.path(), false, false, policy).unwrap();
+        let check = |actions: &[SyncAction], limit| {
+            let guard = GuardPolicy {
+                max_planned_bytes: Some(limit),
+                ..Default::default()
+            };
+            validate(&GuardedPlan {
+                actions,
+                stamp: &stamp,
+                policy,
+                guard: &guard,
+                expected_settings: settings_fingerprint(policy, &guard, stamp.filter_key()),
+                allow_large_plan: true,
+            })
+        };
+        assert!(check(&actions, 6).unwrap_err().contains("7 bytes"));
+        assert!(check(&actions, 7).is_ok());
+        let guard = GuardPolicy {
+            max_planned_bytes: Some(8),
+            ..Default::default()
+        };
+        let unmeasured = [action(SyncStatus::LeftOnly, SyncDirection::ToRight)];
+        assert!(
+            guard
+                .byte_limit_violation(&assess(&unmeasured, &guard).copy_totals)
+                .unwrap()
+                .contains("unmeasured")
+        );
     }
 
     #[test]

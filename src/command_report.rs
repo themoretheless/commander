@@ -35,6 +35,14 @@ impl Format {
             Self::Json => "Copy report as JSON",
         }
     }
+    pub const fn save_name(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Stdout => ("Save stdout", "command-stdout.txt"),
+            Self::Stderr => ("Save stderr", "command-stderr.txt"),
+            Self::Text => ("Save report", "command-report.txt"),
+            Self::Json => ("Save report as JSON", "command-report.json"),
+        }
+    }
     #[cfg(any(test, feature = "visual-qa"))]
     pub const fn key(self) -> &'static str {
         match self {

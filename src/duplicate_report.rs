@@ -39,6 +39,8 @@ fn path(path: &Path) -> Result<&str, String> {
 #[derive(Serialize)]
 struct Context<'a> {
     root: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    excluded_folders: Vec<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     additional_root: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -70,7 +72,26 @@ struct Document<'a> {
     snapshot: &'static str,
     context: Context<'a>,
     summary: Summary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_filter: Option<ResultFilter<'a>>,
     groups: Groups<'a>,
+}
+#[derive(Serialize)]
+struct ResultFilter<'a> {
+    path_query: &'a str,
+    min_bytes_per_copy: &'a str,
+    max_bytes_per_copy: &'a str,
+    min_copies: &'a str,
+    max_copies: &'a str,
+    modified_since: &'a str,
+    modified_before: &'a str,
+    scanned_groups: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trash_plan: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include_subfolders: Option<bool>,
 }
 struct Groups<'a> {
     state: &'a DupState,
@@ -125,24 +146,80 @@ impl Serialize for Files<'_> {
     }
 }
 pub fn json(state: &DupState) -> Result<String, String> {
-    if state.scan.is_some() {
-        return Err("Wait for the duplicate scan to finish before copying a report".into());
-    }
-    if state.groups.iter().all(|group| group.files.is_empty()) {
-        return Err("No duplicate records to copy".into());
-    }
     let order = if state.sort == GroupSort::Scan {
         std::borrow::Cow::Owned((0..state.groups.len()).collect::<Vec<_>>())
     } else {
         std::borrow::Cow::Borrowed(state.group_order.as_slice())
     };
-    crate::dedup::validate_group_order(state.groups.len(), &order)?;
+    render_json(state, &order, None)
+}
+
+pub fn json_for_shown_groups(state: &DupState, order: &[usize]) -> Result<String, String> {
+    render_json(
+        state,
+        order,
+        Some(ResultFilter {
+            path_query: &state.result_filter,
+            min_bytes_per_copy: state.result_limits.min_size.trim(),
+            max_bytes_per_copy: state.result_limits.max_size.trim(),
+            min_copies: state.result_limits.min_copies.trim(),
+            max_copies: state.result_limits.max_copies.trim(),
+            modified_since: state.result_limits.modified_since.trim(),
+            modified_before: state.result_limits.modified_before.trim(),
+            scanned_groups: state.groups.len(),
+            trash_plan: state.result_limits.plan.report_key(),
+            folder: state.result_limits.folder.as_ref().map(|(folder, _)| path(folder)).transpose()?,
+            include_subfolders: state.result_limits.folder.as_ref().map(|(_, recursive)| *recursive),
+        }),
+    )
+}
+
+fn render_json(
+    state: &DupState,
+    order: &[usize],
+    result_filter: Option<ResultFilter<'_>>,
+) -> Result<String, String> {
+    if state.scan.is_some() {
+        return Err("Wait for the duplicate scan to finish before copying a report".into());
+    }
+    if result_filter.is_some() {
+        crate::dedup::validate_group_subset(state.groups.len(), order)?;
+    } else {
+        if state.groups.iter().all(|group| group.files.is_empty()) {
+            return Err("No duplicate records to copy".into());
+        }
+        crate::dedup::validate_group_order(state.groups.len(), order)?;
+    }
+    if order.iter().all(|&index| state.groups[index].files.is_empty()) {
+        return Err("No duplicate records to copy".into());
+    }
+    let mut summary = Summary {
+        groups: order.len(),
+        files: 0,
+        proposed_trash_files: 0,
+        proposed_trash_bytes: 0,
+        scan_issues: state.scan_issues,
+        partial: state.scan_issues > 0,
+    };
+    for &index in order {
+        let group = &state.groups[index];
+        let keep = state.keep.get(index).copied().flatten();
+        let trash = crate::dedup::delete_count(std::slice::from_ref(group), &[keep]);
+        summary.files += group.files.len();
+        summary.proposed_trash_files += trash;
+        summary.proposed_trash_bytes = summary
+            .proposed_trash_bytes
+            .saturating_add(group.size.saturating_mul(trash as u64));
+    }
     let document = Document {
         format: "commander_duplicate_report",
         version: 1,
         snapshot: "retained_duplicate_scan_proposal",
         context: Context {
             root: path(&state.root)?,
+            excluded_folders: state.excluded_folders.iter()
+                .map(|folder| path(folder))
+                .collect::<Result<_, _>>()?,
             additional_root: if state.include_other {
                 Some(path(&state.other_root)?)
             } else {
@@ -179,18 +256,9 @@ pub fn json(state: &DupState) -> Result<String, String> {
                 GroupSort::Copies => "copies",
             },
         },
-        summary: Summary {
-            groups: state.groups.len(),
-            files: state.groups.iter().map(|g| g.files.len()).sum(),
-            proposed_trash_files: crate::dedup::delete_count(&state.groups, &state.keep),
-            proposed_trash_bytes: crate::dedup::bytes_reclaimed(&state.groups, &state.keep),
-            scan_issues: state.scan_issues,
-            partial: state.scan_issues > 0,
-        },
-        groups: Groups {
-            state,
-            order: &order,
-        },
+        summary,
+        result_filter,
+        groups: Groups { state, order },
     };
     let mut output = Bounded(Vec::new());
     serde_json::to_writer_pretty(&mut output, &document).map_err(|e| e.to_string())?;
@@ -246,6 +314,9 @@ mod tests {
             policy: KeepPolicy::Newest,
             sort: GroupSort::Savings,
             group_order: vec![1, 0],
+            result_filter: String::new(),
+            result_limits: Default::default(),
+            excluded_folders: Vec::new(),
             root: "/report-root".into(),
             recursive: true,
             max_depth: Some(1),
@@ -260,6 +331,31 @@ mod tests {
             scan: None,
         }
     }
+    #[test]
+    fn shown_report_keeps_scan_context_and_limits_totals_to_exported_groups() {
+        let mut state = state();
+        state.result_filter = "d.bin".into();
+        let value: serde_json::Value =
+            serde_json::from_str(&json_for_shown_groups(&state, &[1]).unwrap()).unwrap();
+        assert_eq!(value["result_filter"]["path_query"], "d.bin");
+        assert_eq!(value["result_filter"]["scanned_groups"], 2);
+        assert_eq!(value["summary"]["groups"], 1);
+        assert_eq!(value["summary"]["files"], 2);
+        assert_eq!(value["summary"]["proposed_trash_files"], 0);
+        assert_eq!(value["summary"]["proposed_trash_bytes"], 0);
+        assert_eq!(value["summary"]["partial"], true);
+        assert_eq!(value["groups"][0]["group"], 1);
+        assert_eq!(value["groups"][0]["original_group"], 2);
+        assert_eq!(value["groups"][0]["files"][0]["action"], "skip");
+        assert_eq!(value["groups"].as_array().unwrap().len(), 1);
+        for invalid in [&[][..], &[0, 0], &[2]] {
+            assert!(json_for_shown_groups(&state, invalid).is_err());
+        }
+        let full: serde_json::Value = serde_json::from_str(&json(&state).unwrap()).unwrap();
+        assert!(full.get("result_filter").is_none());
+        assert_eq!(full["summary"]["proposed_trash_bytes"], 20);
+    }
+
     #[test]
     fn reports_bind_each_ranking_policy_to_valid_keeper_actions() {
         let mut state = state();

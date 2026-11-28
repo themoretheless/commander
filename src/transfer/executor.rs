@@ -723,7 +723,10 @@ impl<N: Fn() + Send + 'static> TransferExecutor<N> {
                             continue;
                         }
                         // Fall through; KeepBoth/OverwriteAll handled below.
-                        OverwritePolicy::OverwriteAll | OverwritePolicy::KeepBoth => {}
+                        OverwritePolicy::OverwriteAll
+                        | OverwritePolicy::KeepBoth
+                        | OverwritePolicy::OverwriteExisting
+                        | OverwritePolicy::OverwriteOlder => {}
                     }
                 }
 
@@ -747,7 +750,50 @@ impl<N: Fn() + Send + 'static> TransferExecutor<N> {
                                 PathIdentity::missing(&landing)
                             }
                         });
-                let replace_existing = expected_landing.exists;
+                if spec.policy == OverwritePolicy::OverwriteExisting
+                    && (!dest_present
+                        || !expected_landing.exists
+                        || entry.is_dir
+                        || expected_landing.kind == Some(crate::path_identity::PathKind::Directory))
+                {
+                    complete_without_copy(
+                        &progress,
+                        &mut base_bytes,
+                        this_size,
+                        &entry.name,
+                        Some(ClassifiedFailure::message(
+                            FailureClass::Blocked,
+                            Some(landing.clone()),
+                            "existing-only sync requires an existing destination file",
+                        )),
+                        Some((&spec.operation_id, &work_item.key, journal_enabled)),
+                        &notify,
+                    );
+                    continue;
+                }
+                if spec.policy == OverwritePolicy::OverwriteOlder
+                    && (dest_present || expected_landing.exists)
+                    && !(source_before.lexical.kind == Some(crate::path_identity::PathKind::File)
+                        && expected_landing.kind == Some(crate::path_identity::PathKind::File)
+                        && source_before
+                            .lexical
+                            .modified_nanos
+                            .zip(expected_landing.modified_nanos)
+                            .is_some_and(|(source, destination)| source > destination))
+                {
+                    complete_without_copy(
+                        &progress,
+                        &mut base_bytes,
+                        this_size,
+                        &entry.name,
+                        None,
+                        Some((&spec.operation_id, &work_item.key, journal_enabled)),
+                        &notify,
+                    );
+                    continue;
+                }
+                let replace_existing =
+                    expected_landing.exists && spec.policy != OverwritePolicy::SkipAll;
                 let copy_target = work_item.expectation.resume.as_ref().map_or_else(
                     || staging_path(&landing),
                     |checkpoint| checkpoint.staging.clone(),

@@ -17,6 +17,7 @@ pub enum UiModal {
     History,
     Rename,
     BatchRename,
+    BatchCreate,
     Find,
     SavedSearch,
     Collections,
@@ -32,6 +33,8 @@ pub enum UiRequest {
     Permissions(Vec<crate::permissions::Target>),
     Timestamps(Vec<crate::permissions::Target>),
     Rename(PathBuf),
+    RenameKeepExtension(PathBuf),
+    NameNewFolder(PathBuf),
     SelectMask,
     RunCommand,
     GatherIntoFolder,
@@ -41,11 +44,15 @@ pub enum UiRequest {
     Undo,
     Palette,
     BatchRename,
+    BatchCreate,
     Sync,
     FindDuplicates,
     DiffFiles,
     DiskTreemap,
     Find,
+    FindWithPaneFilter {
+        recursive: bool,
+    },
     FindIdentity {
         root: PathBuf,
         device: u64,
@@ -79,9 +86,10 @@ pub enum UiRequest {
     VerifyChecksumList(PathBuf),
     OpenFavorites,
     OpenTabs,
+    OpenClosedTabs,
     ImportFavoritesGtk,
     HexPreview(PathBuf),
-    HiddenFilesOutcome(crate::panel::ViewApplyOutcome),
+    FolderViewOutcome(crate::panel::ViewApplyOutcome),
     Redo,
 }
 
@@ -92,9 +100,12 @@ impl UiRequest {
             Self::KeyboardHelp => Some(UiModal::KeyboardHelp),
             Self::Permissions(_) | Self::Timestamps(_) => Some(UiModal::Permissions),
             Self::Undo | Self::Redo => Some(UiModal::History),
-            Self::Rename(_) => Some(UiModal::Rename),
+            Self::Rename(_) | Self::RenameKeepExtension(_) | Self::NameNewFolder(_) => Some(UiModal::Rename),
+            Self::BatchCreate => Some(UiModal::BatchCreate),
             Self::BatchRename => Some(UiModal::BatchRename),
-            Self::Find | Self::FindIdentity { .. } => Some(UiModal::Find),
+            Self::Find | Self::FindWithPaneFilter { .. } | Self::FindIdentity { .. } => {
+                Some(UiModal::Find)
+            }
             Self::SavedSearch => Some(UiModal::SavedSearch),
             Self::ProjectCollections => Some(UiModal::Collections),
             Self::SelectMask => Some(UiModal::Mask),
@@ -126,8 +137,9 @@ impl UiRequest {
             | Self::ImportFavoritesGtk
             | Self::VerifyChecksumList(_)
             | Self::HexPreview(_)
-            | Self::HiddenFilesOutcome(_)
-            | Self::FocusFilter => None,
+            | Self::FolderViewOutcome(_)
+            | Self::FocusFilter
+            | Self::OpenClosedTabs => None,
         }
     }
 
@@ -147,6 +159,7 @@ impl UiRequest {
                 | Self::Palette
                 | Self::BatchRename
                 | Self::Find
+                | Self::FindWithPaneFilter { .. }
                 | Self::FindIdentity { .. }
                 | Self::SavedSearch
                 | Self::ProjectCollections
@@ -462,7 +475,7 @@ mod tests {
             open_modal: Some(UiModal::Palette),
             ..Default::default()
         };
-        let feedback = UiRequest::HiddenFilesOutcome(crate::panel::ViewApplyOutcome::ReadRejected(
+        let feedback = UiRequest::FolderViewOutcome(crate::panel::ViewApplyOutcome::ReadRejected(
             crate::panel::DirStatus::Gone,
         ));
         queue.emit(feedback.clone());

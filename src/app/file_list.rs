@@ -124,41 +124,6 @@ fn drop_target_writable(
     writable
 }
 
-/// Selected rows in the filtered view and their total display size, in one
-/// pass, plus whether any selected folder is still being measured (it
-/// counts as 0 B until then). Skipped entirely (no hash lookups) when
-/// nothing is selected.
-fn visible_selection_summary(panel: &PanelState) -> (usize, u64, bool) {
-    if panel.selected_count() == 0 {
-        return (0, 0, false);
-    }
-    selection_summary_with(panel, &panel.size_snapshot())
-}
-
-fn selection_summary_with(
-    panel: &PanelState,
-    sizes: &crate::panel::SizeSnapshot,
-) -> (usize, u64, bool) {
-    let entries = panel.entries();
-    panel
-        .filtered_indices()
-        .iter()
-        .filter_map(|&index| entries.get(index))
-        .filter(|entry| panel.is_selected(&entry.path))
-        .fold((0, 0, false), |(count, size, pending), entry| {
-            (
-                count + 1,
-                size.saturating_add(sizes.display_size(entry)),
-                // Folder symlinks are never walked (as in folder_overview),
-                // so they count as 0 B rather than as still measuring.
-                pending
-                    || (entry.is_dir
-                        && !entry.is_symlink()
-                        && sizes.size_of(&entry.path).is_none()),
-            )
-        })
-}
-
 /// The selection's size for the footer. While a selected folder is still
 /// being measured the total is a lower bound, shown as "≥ X…" (or "…"
 /// before anything is known), like the folder total's "…". A folder the
@@ -279,6 +244,18 @@ fn compare_marker(status: crate::compare::CompareStatus) -> (&'static str, &'sta
 
 /// A row's accessible label: the shared file-row semantics plus what the
 /// row only paints, a folder's item count and its compare status.
+fn unix_access_details(mode: Option<u32>, owner: Option<u64>, group: Option<u64>) -> [String; 3] {
+    let id = |value: Option<u64>| value.map_or_else(|| "unavailable".into(), |id| id.to_string());
+    [
+        mode.map_or_else(
+            || "Unix permissions unavailable".into(),
+            |mode| format!("Unix permissions: {} (octal {mode:04o})", crate::permissions::symbolic_mode(mode)),
+        ),
+        format!("Owner ID: {}", id(owner)),
+        format!("Group ID: {}", id(group)),
+    ]
+}
+
 fn row_spoken_label(base: &str, item_count: Option<usize>, compare: Option<&str>) -> String {
     let mut label = base.to_string();
     if let Some(count) = item_count {
@@ -288,6 +265,33 @@ fn row_spoken_label(base: &str, item_count: Option<usize>, compare: Option<&str>
         label.push_str(&format!("; Compare: {compare}"));
     }
     label
+}
+
+pub(super) fn staged_transfer_label(kind: crate::transfer::TransferKind) -> &'static str {
+    match kind {
+        crate::transfer::TransferKind::Copy => "Staged for copy",
+        crate::transfer::TransferKind::Move => "Staged for move",
+    }
+}
+
+pub(super) fn paint_staged_marker(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    theme: &ThemeColors,
+    kind: crate::transfer::TransferKind,
+) {
+    let x = rect.right() - 5.0;
+    let y = rect.center().y;
+    let (color, segments): (_, &[(f32, f32)]) = match kind {
+        crate::transfer::TransferKind::Copy => (theme.accent, &[(-6.0, 6.0)]),
+        crate::transfer::TransferKind::Move => (theme.accent_warning, &[(-6.0, -1.5), (1.5, 6.0)]),
+    };
+    for &(top, bottom) in segments {
+        painter.line_segment(
+            [egui::pos2(x, y + top), egui::pos2(x, y + bottom)],
+            egui::Stroke::new(2.0, color),
+        );
+    }
 }
 
 /// Row index of a file row in the list's grid node: the ".." row, when
@@ -375,7 +379,7 @@ fn click_range(cursor: usize, clicked: usize) -> std::ops::RangeInclusive<usize>
 /// Whether a dragged set may be dropped into the folder `target`. A folder
 /// cannot take itself or one of its ancestors, so it must not light up as
 /// a target while the overlay says the move is impossible.
-fn accepts_row_drop(target: &std::path::Path, dragged: &[PathBuf]) -> bool {
+pub(super) fn accepts_row_drop(target: &std::path::Path, dragged: &[PathBuf]) -> bool {
     !dragged
         .iter()
         .any(|source| crate::fs_util::is_within_or_equal(target, source))
@@ -587,16 +591,21 @@ fn paint_cursor_marker(painter: &egui::Painter, rect: egui::Rect, t: &ThemeColor
 
 /// Keyboard focus ring: a 2px outline with an inner halo, so it reads on
 /// both the cursor fill and the plain row background.
-fn paint_focus_ring(painter: &egui::Painter, rect: egui::Rect, t: &ThemeColors) {
+pub(super) fn paint_focus_ring(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    rounding: CornerRadius,
+    t: &ThemeColors,
+) {
     painter.rect_stroke(
-        rect.shrink(2.0),
-        CornerRadius::ZERO,
+        rect,
+        rounding,
         Stroke::new(2.0, t.text_primary),
         egui::StrokeKind::Inside,
     );
     painter.rect_stroke(
-        rect.shrink(4.0),
-        CornerRadius::ZERO,
+        rect.shrink(2.0),
+        rounding,
         Stroke::new(1.0, t.bg_panel),
         egui::StrokeKind::Inside,
     );
@@ -674,6 +683,7 @@ impl App {
         panel_side: &str,
         size_bars: bool,
         compare: Option<&crate::compare::CompareMap>,
+        staged_files: Option<&crate::workspace::StagedFiles>,
         opener: &dyn Fn(crate::ports::OpenRequest),
         dragging: bool,
         dragged: &[PathBuf],
@@ -838,7 +848,7 @@ impl App {
                     }
                     if up_row.has_focus() {
                         claim_row_focus(ui, panel_side, &up_row);
-                        paint_focus_ring(ui.painter(), up_row.rect, t);
+                        paint_focus_ring(ui.painter(), up_row.rect.shrink(2.0), CornerRadius::ZERO, t);
                     }
 
                     if is_cursor_on_up && panel.scroll_to_cursor() {
@@ -892,14 +902,30 @@ impl App {
                 let filtered = panel.filtered_indices();
                 // Active filter query, for highlighting matched characters in
                 // each visible row. Trimmed to match panel filtering semantics.
-                let query = crate::name_filter::normalized_query(panel.search_query()).to_string();
+                let query = if panel.filters_paused() { String::new() } else { crate::name_filter::normalized_query(panel.search_query()).to_string() };
+                let case_query = query.strip_prefix(crate::name_filter::CASE_PREFIX);
+                let regex_highlight = case_query.unwrap_or(&query)
+                    .strip_prefix(crate::name_filter::REGEX_PREFIX)
+                    .and_then(|pattern| {
+                        let id = ui.id().with("name-filter-regex-highlight");
+                        let cached = ui.ctx().data(|data| {
+                            data.get_temp::<(String, Option<regex::Regex>)>(id)
+                        });
+                        if let Some((_, regex)) = cached.filter(|(key, _)| key == &query) {
+                            return regex;
+                        }
+                        let regex = crate::name_filter::compile_regex(pattern, case_query.is_some()).ok();
+                        ui.ctx().data_mut(|data| data.insert_temp(id, (query.clone(), regex.clone())));
+                        regex
+                    });
+
 
                 if filtered.is_empty() {
                     // Distinguish a filtered-to-nothing list, a truly empty
                     // folder, and an unreadable/vanished one.
                     let (glyph, message, action) = empty_state(
                         panel.dir_status(),
-                        crate::panel::filter_is_active(panel.search_query(), &panel.facets()),
+                        !panel.filters_paused() && crate::panel::filter_is_active(panel.search_query(), &panel.facets()),
                     );
                     ui.add_space(40.0);
                     ui.with_layout(Layout::top_down(Align::Center), |ui| {
@@ -1064,6 +1090,7 @@ impl App {
                     let row_cursor = idx + 1;
                     let is_cursor = row_cursor == cursor;
                     let is_selected = panel.is_selected(&entry.path);
+                    let staged_kind = staged_files.and_then(|staged| staged.kind_for(entry));
 
                     let zebra = if idx % 2 == 1 {
                         t.bg_card.linear_multiply(0.3)
@@ -1112,11 +1139,19 @@ impl App {
                     } else {
                         row_resp
                     };
-                    let modified_label = match entry.modified {
-                        Some(modified) => crate::reldate::relative_date(modified, now),
-                        None => entry.modified_display().to_string(),
+                    let absolute_dates = panel.view_config().absolute_dates();
+                    let modified_label = if absolute_dates {
+                        std::borrow::Cow::Borrowed(entry.modified_display())
+                    } else {
+                        entry.modified.map_or_else(
+                            || std::borrow::Cow::Borrowed(entry.modified_display()),
+                            |modified| std::borrow::Cow::Owned(crate::reldate::relative_date(modified, now)),
+                        )
                     };
-                    let time_column = panel.view_config().sort_column();
+                    let view = panel.view_config();
+                    let split_names = view.hide_name_extensions()
+                        && view.pinned_metadata() == Some(SortColumn::Extension);
+                    let time_column = view.metadata_column();
                     let (listed_time, listed_time_text) = entry.listing_time(time_column);
                     let links_display=(time_column==SortColumn::HardLinks).then(||entry.hard_link_count().map_or_else(||if entry.is_dir || entry.is_symlink(){"—".into()}else{"Unavailable".into()},|n|n.to_string()));
                     let links_hint="Listing-time regular-file hard-link count; includes names outside this folder. No count is inferred for links, directories or unavailable metadata. This is not reclaimable space.";
@@ -1138,33 +1173,76 @@ impl App {
                                 }
                             )
                         });
-                    let time_label: std::borrow::Cow<'_, str> = if let Some(links)=&links_display {std::borrow::Cow::Borrowed(links)} else if let Some(inode) = &inode_display
+                    let extension_display = (time_column == SortColumn::Extension).then(|| {
+                        if split_names && entry.is_dir {
+                            return std::borrow::Cow::Borrowed("—");
+                        }
+                        entry.path.extension()
+                            .filter(|extension| !extension.is_empty())
+                            .map_or(std::borrow::Cow::Borrowed("—"), std::ffi::OsStr::to_string_lossy)
+                    });
+                    let kind_display = (time_column == SortColumn::Kind)
+                        .then(|| crate::selection_summary::kind_of(entry).item_label());
+                    let permission_mode = (time_column == SortColumn::Permissions)
+                        .then(|| entry.lexical_unix_mode());
+                    let permission_display = permission_mode.map(|mode| {
+                        mode.map_or_else(|| "—".to_owned(), crate::permissions::symbolic_mode)
+                    });
+                    let ownership_display = match time_column {
+                        SortColumn::Owner => Some(entry.owner_uid),
+                        SortColumn::Group => Some(entry.owner_gid),
+                        _ => None,
+                    };
+                    let name_bytes = (time_column == SortColumn::NameLength)
+                        .then(|| entry.name_byte_len());
+                    let time_label: std::borrow::Cow<'_, str> = if let Some(extension) = &extension_display {
+                        std::borrow::Cow::Borrowed(extension.as_ref())
+                    } else if let Some(bytes) = name_bytes {
+                        std::borrow::Cow::Owned(bytes.to_string())
+                    } else if let Some(id) = ownership_display {
+                        id.map_or(std::borrow::Cow::Borrowed("—"), |id| std::borrow::Cow::Owned(id.to_string()))
+                    } else if let Some(mode) = &permission_display {
+                        std::borrow::Cow::Borrowed(mode)
+                    } else if let Some(kind) = kind_display {
+                        std::borrow::Cow::Borrowed(kind)
+                    } else if let Some(links)=&links_display {std::borrow::Cow::Borrowed(links)} else if let Some(inode) = &inode_display
                     {
                         std::borrow::Cow::Borrowed(inode)
                     } else if matches!(
                         time_column,
                         SortColumn::Accessed | SortColumn::Created | SortColumn::Changed
                     ) {
-                        std::borrow::Cow::Owned(listed_time.map_or_else(
-                            || listed_time_text.to_string(),
-                            |time| crate::reldate::relative_date(time, now),
-                        ))
+                        if absolute_dates {
+                            std::borrow::Cow::Borrowed(listed_time_text)
+                        } else {
+                            listed_time.map_or_else(
+                                || std::borrow::Cow::Borrowed(listed_time_text),
+                                |time| std::borrow::Cow::Owned(crate::reldate::relative_date(time, now)),
+                            )
+                        }
                     } else {
                         std::borrow::Cow::Borrowed(&modified_label)
                     };
+                    let exact_sizes = panel.view_config().exact_sizes();
+                    let display_size = |bytes| {
+                        if exact_sizes {
+                            format!("{bytes} B")
+                        } else {
+                            format_size(bytes)
+                        }
+                    };
                     let measured = if entry.is_dir {
-                        size_snapshot
-                            .size_of(&entry.path)
-                            .map(crate::panel::format_size)
+                        size_snapshot.size_of(&entry.path).map(display_size)
+                    } else if exact_sizes {
+                        Some(display_size(entry.size))
                     } else {
                         Some(entry.size_display().to_string())
                     };
-                    let allocated_display =
-                        (panel.view_config().sort_column() == SortColumn::Allocated).then(|| {
-                            entry
-                                .allocated_bytes()
-                                .map_or_else(|| "Unavailable".into(), format_size)
-                        });
+                    let allocated_display = (panel.view_config().size_column() == SortColumn::Allocated).then(|| {
+                        entry
+                            .allocated_bytes()
+                            .map_or_else(|| "Unavailable".into(), display_size)
+                    });
                     let size_text = allocated_display
                         .as_deref()
                         .unwrap_or(measured.as_deref().unwrap_or("\u{2026}"));
@@ -1189,12 +1267,27 @@ impl App {
                         &row_resp,
                         &semantics,
                         {
-                            let label = row_spoken_label(
+                            let mut label = row_spoken_label(
                                 &semantics.label,
                                 item_count,
                                 compare_status.map(|status| compare_marker(status).1),
                             );
+                            if let Some(kind) = staged_kind {
+                                label.push_str("; ");
+                                label.push_str(staged_transfer_label(kind));
+                            }
                             let label = match time_column {
+                                SortColumn::Extension => format!("{label}; Extension: {time_label}"),
+                                SortColumn::NameLength => format!("{label}; Filename length: {time_label} bytes"),
+                                SortColumn::Kind => format!("{label}; Kind: {time_label}"),
+                                SortColumn::Owner | SortColumn::Group | SortColumn::Permissions => {
+                                    let details = unix_access_details(
+                                        permission_mode.unwrap_or_else(|| entry.lexical_unix_mode()),
+                                        entry.owner_uid,
+                                        entry.owner_gid,
+                                    );
+                                    format!("{label}; {}", details.join("; "))
+                                }
                                 SortColumn::HardLinks=>format!("{label}; Hard links: {time_label}; {links_hint}"),
                                 SortColumn::Inode => format!(
                                     "{label}; Inode: {time_label}; {}",
@@ -1345,7 +1438,11 @@ impl App {
                     }
                     if row_resp.has_focus() {
                         claim_row_focus(ui, panel_side, &row_resp);
-                        paint_focus_ring(ui.painter(), full_rect, t);
+                        paint_focus_ring(ui.painter(), full_rect.shrink(2.0), CornerRadius::ZERO, t);
+                    }
+
+                    if let Some(kind) = staged_kind {
+                        paint_staged_marker(ui.painter(), full_rect, t, kind);
                     }
 
                     // Content
@@ -1474,14 +1571,21 @@ impl App {
                                 t.text_secondary
                             };
                             let responsive =
-                                crate::accessibility::file_row_layout(ui.available_width());
+                                crate::accessibility::file_row_layout(ui.available_width(), view.names_only());
                             let inline_compare =
                                 compare_status.filter(|_| !responsive.show_metadata);
                             let name_width =
                                 name_column_width(responsive, inline_compare.is_some());
                             let max_name_chars = name_char_budget(name_width, avg_glyph_width);
+                            let row_name = if view.hide_name_extensions()
+                                && (!split_names || responsive.show_metadata)
+                            {
+                                entry.name_without_extension()
+                            } else {
+                                &entry.name
+                            };
                             let display_name = crate::display_name::truncate_preserving_extension(
-                                &entry.name,
+                                row_name,
                                 max_name_chars,
                             );
                             let shortened = display_name.as_ref() != entry.name;
@@ -1494,10 +1598,22 @@ impl App {
                             } else {
                                 // Score the full name (what the filter matched) and
                                 // carry the hits through the truncation.
-                                let ranges =
-                                    crate::name_filter::matched_ranges(&query, &entry.name);
-                                let ranges = if shortened {
-                                    map_ranges_to_display(&entry.name, &display_name, &ranges)
+                                let ranges = if let Some(regex) = &regex_highlight {
+                                    crate::name_filter::regex_highlight(regex, &entry.name)
+                                } else {
+                                    crate::name_filter::matched_ranges(&query, &entry.name)
+                                };
+                                let ranges = if row_name.len() < entry.name.len() {
+                                    let end_of_name = row_name.chars().count();
+                                    ranges.into_iter()
+                                        .filter(|&(start, _)| start < end_of_name)
+                                        .map(|(start, end)| (start, end.min(end_of_name)))
+                                        .collect()
+                                } else {
+                                    ranges
+                                };
+                                let ranges = if display_name.as_ref() != row_name {
+                                    map_ranges_to_display(row_name, &display_name, &ranges)
                                 } else {
                                     ranges
                                 };
@@ -1541,12 +1657,37 @@ impl App {
                                     Layout::right_to_left(Align::Center),
                                     |ui| {
                                         ui.add_space(4.0);
-                                        let modified_resp = ui.label(
-                                            egui::RichText::new(time_label.as_ref())
-                                                .size(metrics.meta_pt)
-                                                .color(t.text_muted),
-                                        );
-                                        if links_display.is_some() {modified_resp.on_hover_text(links_hint);} else if inode_display.is_some() {
+                                        let metadata = egui::RichText::new(time_label.as_ref())
+                                            .size(metrics.meta_pt)
+                                            .color(t.text_muted);
+                                        let modified_resp = if extension_display.is_some() || kind_display.is_some() {
+                                            ui.add_sized(
+                                                egui::vec2(
+                                                    (responsive.metadata_width - 64.0).clamp(32.0, 64.0),
+                                                    row_content,
+                                                ),
+                                                egui::Label::new(metadata).truncate(),
+                                            )
+                                        } else {
+                                            ui.label(metadata)
+                                        };
+                                        if extension_display.is_some() {
+                                            modified_resp.on_hover_text(format!("Extension: {time_label}"));
+                                        } else if let Some(bytes) = name_bytes {
+                                            modified_resp.on_hover_text(format!("Full filename: {bytes} encoded bytes"));
+                                        } else if ownership_display.is_some() || permission_mode.is_some() {
+                                            modified_resp.on_hover_ui(|ui| {
+                                                for detail in unix_access_details(
+                                                    permission_mode.unwrap_or_else(|| entry.lexical_unix_mode()),
+                                                    entry.owner_uid,
+                                                    entry.owner_gid,
+                                                ) {
+                                                    ui.label(detail);
+                                                }
+                                            });
+                                        } else if let Some(kind) = kind_display {
+                                            modified_resp.on_hover_text(format!("Kind: {kind}"));
+                                        } else if links_display.is_some() {modified_resp.on_hover_text(links_hint);} else if inode_display.is_some() {
                                             modified_resp.on_hover_text(
                                                 inode_hint
                                                     .as_deref()
@@ -1556,11 +1697,15 @@ impl App {
                                             modified_resp.on_hover_text(listed_time_text);
                                         }
                                         ui.add_space(10.0);
-                                        ui.label(
-                                            egui::RichText::new(size_text)
-                                                .size(metrics.meta_pt)
-                                                .color(t.text_muted),
-                                        );
+                                        let size_label = egui::RichText::new(size_text)
+                                            .size(metrics.meta_pt)
+                                            .color(t.text_muted);
+                                        if exact_sizes {
+                                            ui.add(egui::Label::new(size_label).truncate())
+                                                .on_hover_text(size_text);
+                                        } else {
+                                            ui.label(size_label);
+                                        }
                                         if let Some(status) = compare_status {
                                             let (symbol, hint) = compare_marker(status);
                                             ui.label(
@@ -1742,13 +1887,14 @@ impl App {
                             let total = panel.entries().len();
                             let selected_total = panel.selected_count();
                             let (selected_visible, selected_bytes, selected_pending) =
-                                visible_selection_summary(panel);
+                                panel.visible_selection_summary();
                             // One pass for the folder total plus its largest/oldest entry.
                             let overview = panel.folder_overview();
-                            let filters_active = crate::panel::filter_is_active(
-                                panel.search_query(),
-                                &panel.facets(),
-                            );
+                            let filters_active = !panel.filters_paused()
+                                && crate::panel::filter_is_active(
+                                    panel.search_query(),
+                                    &panel.facets(),
+                                );
                             // Footer texts truncate (full text on hover) rather
                             // than run past a narrow pane's edge.
                             let footer = |text: String, color: Color32| {
@@ -1980,8 +2126,7 @@ mod tests {
         drop_target_writable, empty_state, filter_footer, folder_changed, folder_extremes,
         follow_cursor_focus, grid_row_index, highlight_name_job, map_ranges_to_display,
         name_char_budget, name_column_width, parent_row_label, refocus_decision, row_click_kind,
-        row_content_height, row_spoken_label, selection_footer, selection_size_label,
-        selection_summary_with, visible_rows, visible_selection_summary,
+        row_content_height, row_spoken_label, selection_footer, selection_size_label, visible_rows,
     };
 
     #[test]
@@ -2043,14 +2188,14 @@ mod tests {
         std::fs::write(temp.path().join("c.txt"), "c").expect("write c");
         let mut panel = crate::panel::PanelState::new(temp.path().to_path_buf());
         panel.refresh();
-        assert_eq!(visible_selection_summary(&panel), (0, 0, false));
+        assert_eq!(panel.visible_selection_summary(), (0, 0, false));
         panel.toggle_select(temp.path().join("a.txt"));
         panel.toggle_select(temp.path().join("b.log"));
-        assert_eq!(visible_selection_summary(&panel), (2, 8, false));
+        assert_eq!(panel.visible_selection_summary(), (2, 8, false));
         assert_eq!(panel.visible_selected_count(), 2);
         assert_eq!(panel.visible_selected_size(), 8);
         panel.set_search_query("txt");
-        assert_eq!(visible_selection_summary(&panel), (1, 3, false));
+        assert_eq!(panel.visible_selection_summary(), (1, 3, false));
         assert_eq!(panel.visible_selected_count(), 1);
     }
 
@@ -2065,7 +2210,10 @@ mod tests {
         panel.toggle_select(temp.path().join("sub"));
         // No folder measured yet.
         let unmeasured = crate::panel::SizeSnapshot::default();
-        assert_eq!(selection_summary_with(&panel, &unmeasured), (2, 3, true));
+        assert_eq!(
+            panel.visible_selection_summary_with(&unmeasured),
+            (2, 3, true)
+        );
         assert_eq!(selection_size_label(3, true), "\u{2265} 3 B\u{2026}");
         assert_eq!(selection_size_label(0, true), "\u{2026}");
         assert_eq!(selection_size_label(3, false), "3 B");
@@ -2084,7 +2232,10 @@ mod tests {
         panel.toggle_select(temp.path().join("link"));
         let unmeasured = crate::panel::SizeSnapshot::default();
         // The link is never walked, so the total is final, not pending.
-        assert_eq!(selection_summary_with(&panel, &unmeasured), (2, 3, false));
+        assert_eq!(
+            panel.visible_selection_summary_with(&unmeasured),
+            (2, 3, false)
+        );
     }
 
     #[test]
@@ -2216,6 +2367,14 @@ mod tests {
     }
 
     #[test]
+    fn unix_access_details_distinguish_zero_ids_from_missing_metadata() {
+        assert_eq!(
+            super::unix_access_details(Some(0o640), Some(0), None),
+            ["Unix permissions: rw-r----- (octal 0640)", "Owner ID: 0", "Group ID: unavailable"]
+        );
+    }
+
+    #[test]
     fn row_label_speaks_what_the_row_only_paints() {
         use crate::compare::CompareStatus;
         let base = crate::accessibility::file_row_semantics(
@@ -2269,14 +2428,14 @@ mod tests {
 
     #[test]
     fn narrow_rows_keep_room_for_the_compare_symbol() {
-        let narrow = crate::accessibility::file_row_layout(120.0);
+        let narrow = crate::accessibility::file_row_layout(120.0, false);
         assert!(!narrow.show_metadata);
         assert_eq!(
             name_column_width(narrow, true),
             narrow.name_width - INLINE_COMPARE_WIDTH
         );
         assert_eq!(name_column_width(narrow, false), narrow.name_width);
-        let wide = crate::accessibility::file_row_layout(400.0);
+        let wide = crate::accessibility::file_row_layout(400.0, false);
         assert_eq!(name_column_width(wide, true), wide.name_width);
     }
 
@@ -2470,11 +2629,13 @@ mod tests {
                 "left",
                 false,
                 None,
+                None,
                 &|_| {},
                 false,
                 &[],
                 crate::density::metrics(crate::density::Density::default()),
                 true,
+                &mut None,
                 &mut None,
             );
         });

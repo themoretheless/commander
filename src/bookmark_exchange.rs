@@ -53,7 +53,7 @@ impl Preview {
         Ok(next)
     }
 }
-fn decode_uri(uri: &str) -> Result<PathBuf, Status> {
+pub(crate) fn decode_local_file_uri_bytes(uri: &str) -> Result<Vec<u8>, Status> {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return Err(Status::Invalid("Expected a file:// URI".into()));
     };
@@ -93,8 +93,12 @@ fn decode_uri(uri: &str) -> Result<PathBuf, Status> {
             bytes.push(byte);
         }
     }
-    let decoded =
-        String::from_utf8(bytes).map_err(|_| Status::Invalid("Path is not UTF-8".into()))?;
+    Ok(bytes)
+}
+
+fn decode_uri(uri: &str) -> Result<PathBuf, Status> {
+    let decoded = String::from_utf8(decode_local_file_uri_bytes(uri)?)
+        .map_err(|_| Status::Invalid("Path is not UTF-8".into()))?;
     let path = Path::new(&decoded);
     if decoded.contains('\0')
         || !path.is_absolute()

@@ -359,6 +359,7 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum ProbeKey {
     FreeSpace(std::path::PathBuf),
+    VolumeSpace(std::path::PathBuf),
     Relation(std::path::PathBuf, std::path::PathBuf),
 }
 
@@ -462,25 +463,192 @@ fn probe_free_space(path: &Path) -> SpaceProbeOutcome {
 
 #[cfg(unix)]
 fn probe_free_space_blocking(path: &Path) -> SpaceProbeOutcome {
+    match filesystem_stats(path) {
+        Ok(stats) => classify_space_product(stats.f_bavail as u128, stats.f_frsize as u128),
+        Err(error) => SpaceProbeOutcome::Unknown(error),
+    }
+}
+
+#[cfg(unix)]
+fn filesystem_stats(path: &Path) -> Result<libc::statvfs, NativeFailure> {
     use std::os::unix::ffi::OsStrExt;
 
-    let path = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
-        Ok(path) => path,
-        Err(_) => {
-            return SpaceProbeOutcome::Unknown(NativeFailure {
-                kind: NativeFailureKind::InvalidInput,
-                message: "path contains a NUL byte".to_string(),
-            });
-        }
-    };
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| NativeFailure {
+        kind: NativeFailureKind::InvalidInput,
+        message: "path contains a NUL byte".to_string(),
+    })?;
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path is NUL-terminated and the output storage is writable.
     if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
-        return SpaceProbeOutcome::Unknown(
-            NativeFailure::from_io(&std::io::Error::last_os_error()),
-        );
+        return Err(NativeFailure::from_io(&std::io::Error::last_os_error()));
     }
-    let stats = unsafe { stats.assume_init() };
-    classify_space_product(stats.f_bavail as u128, stats.f_frsize as u128)
+    // SAFETY: statvfs initialized the output on success.
+    Ok(unsafe { stats.assume_init() })
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct VolumeSpace {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub reserved_free_bytes: u64,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[derive(Default)]
+pub(crate) struct MountedFilesystem {
+    pub name: String,
+    pub read_only: bool,
+    pub source: String,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
+fn mount_source_label(source: &[u8]) -> String {
+    let source = String::from_utf8_lossy(source);
+    let authority_start = if source.starts_with("//") {
+        Some(2)
+    } else {
+        source.find("://").map(|index| index + 3)
+    };
+    if let Some(start) = authority_start {
+        let authority = source[start..].split('/').next().unwrap_or_default();
+        if let Some(at) = authority.rfind('@') {
+            return format!("{}{}", &source[..start], &source[start + at + 1..]);
+        }
+    }
+    source.into_owned()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mounted_roots() -> std::collections::BTreeMap<std::path::PathBuf, MountedFilesystem> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut entries = Vec::<std::mem::MaybeUninit<libc::statfs>>::with_capacity(512);
+    // SAFETY: the vector has writable storage for the number of bytes passed.
+    let count = unsafe {
+        libc::getfsstat(
+            entries.as_mut_ptr().cast(),
+            (entries.capacity() * std::mem::size_of::<libc::statfs>()) as libc::c_int,
+            libc::MNT_NOWAIT,
+        )
+    };
+    let count = usize::try_from(count).unwrap_or(0).min(entries.capacity());
+    // SAFETY: getfsstat initialized the returned entries that fit in the buffer.
+    unsafe { entries.set_len(count) };
+    entries.into_iter().filter_map(|entry| {
+        // SAFETY: each returned record was initialized by getfsstat.
+        let entry = unsafe { entry.assume_init() };
+        let bytes: Vec<u8> = entry.f_mntonname.iter().take_while(|&&byte| byte != 0)
+            .map(|&byte| byte as u8).collect();
+        let path = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+        let filesystem: Vec<u8> = entry.f_fstypename.iter().take_while(|&&byte| byte != 0)
+            .map(|&byte| byte as u8).collect();
+        let source: Vec<u8> = entry.f_mntfromname.iter().take_while(|&&byte| byte != 0)
+            .map(|&byte| byte as u8).collect();
+        path.is_absolute().then(|| (
+            path.to_path_buf(), MountedFilesystem {
+                name: String::from_utf8_lossy(&filesystem).into_owned(),
+                read_only: entry.f_flags & libc::MNT_RDONLY as u32 != 0,
+                source: mount_source_label(&source),
+            },
+        ))
+    }).collect()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn mounted_roots() -> std::collections::BTreeMap<std::path::PathBuf, MountedFilesystem> {
+    use std::io::Read;
+
+    let mut contents = Vec::new();
+    if std::fs::File::open("/proc/self/mountinfo")
+        .and_then(|file| file.take(4 * 1024 * 1024).read_to_end(&mut contents)).is_err()
+    {
+        return Default::default();
+    }
+    mountinfo_roots(&contents)
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn mountinfo_roots(contents: &[u8]) -> std::collections::BTreeMap<std::path::PathBuf, MountedFilesystem> {
+    use std::os::unix::ffi::OsStrExt;
+
+    contents.split_inclusive(|&byte| byte == b'\n').filter_map(|line| {
+        let line = line.strip_suffix(b"\n")?;
+        let separator = line.windows(3).position(|bytes| bytes == b" - ")?;
+        let mut tail = line[separator + 3..].split(|&byte| byte == b' ');
+        let filesystem = tail.next()?;
+        let source = tail.next()?;
+        let source = decode_mountinfo_field(source).unwrap_or_else(|| source.to_vec());
+        let super_options = tail.next()?;
+        let mut fields = line[..separator].split(|&byte| byte == b' ');
+        let decoded = decode_mountinfo_field(fields.nth(4)?)?;
+        let options = fields.next()?;
+        let read_only = [options, super_options].into_iter()
+            .any(|options| options.split(|&byte| byte == b',').any(|option| option == b"ro"));
+        let path = Path::new(std::ffi::OsStr::from_bytes(&decoded));
+        (path.is_absolute() && !decoded.contains(&0)).then(|| (
+            path.to_path_buf(), MountedFilesystem {
+                name: String::from_utf8_lossy(filesystem).into_owned(),
+                read_only,
+                source: mount_source_label(&source),
+            },
+        ))
+    }).take(512).collect()
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn decode_mountinfo_field(mut field: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(field.len());
+    while let Some((&first, rest)) = field.split_first() {
+        if first == b'\\' {
+            let escaped = match rest.get(..3)? {
+                b"040" => b' ',
+                b"011" => b'\t',
+                b"012" => b'\n',
+                b"134" => b'\\',
+                _ => return None,
+            };
+            decoded.push(escaped);
+            field = &rest[3..];
+        } else {
+            decoded.push(first);
+            field = rest;
+        }
+    }
+    Some(decoded)
+}
+
+#[cfg(any(unix, test))]
+fn volume_space_from_blocks(total: u128, free: u128, available: u128, unit: u128) -> Option<VolumeSpace> {
+    if total == 0 || unit == 0 || available > free || free > total {
+        return None;
+    }
+    let bytes = |blocks: u128| u64::try_from(blocks.checked_mul(unit)?).ok();
+    Some(VolumeSpace {
+        total_bytes: bytes(total)?,
+        available_bytes: bytes(available)?,
+        used_bytes: bytes(total - free)?,
+        reserved_free_bytes: bytes(free - available)?,
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn probe_volume_space(path: &Path) -> Option<VolumeSpace> {
+    let path = path.to_path_buf();
+    run_bounded(ProbeKey::VolumeSpace(path.clone()), std::time::Duration::from_millis(200), move || {
+        let stats = filesystem_stats(&path).ok()?;
+        volume_space_from_blocks(
+            stats.f_blocks as u128,
+            stats.f_bfree as u128,
+            stats.f_bavail as u128,
+            u128::from(stats.f_frsize),
+        )
+    }).ok().flatten()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn probe_volume_space(_path: &Path) -> Option<VolumeSpace> {
+    None
 }
 
 #[cfg(not(unix))]
@@ -540,6 +708,44 @@ fn volume_relation(_source: &Path, _target: &Path) -> VolumeRelation {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn mountinfo_roots_decode_paths_and_deduplicate_mounts() {
+        let roots = super::mountinfo_roots(
+            b"24 1 8:1 / / rw - ext4 /dev/sda rw\n25 24 8:2 / /mnt/a\\040b rw - ext4 /dev/sdb rw\n26 24 8:2 / /mnt/a\\040b ro,nosuid - tmpfs tmpfs rw\n27 24 8:3 / /mnt/super rw - ext4 /dev/sdc ro\n28 24 8:3 / /mnt/incomplete",
+        );
+        assert_eq!(roots.len(), 3);
+        assert_eq!(roots[Path::new("/")].name, "ext4");
+        assert_eq!(roots[Path::new("/")].source, "/dev/sda");
+        assert!(!roots[Path::new("/")].read_only);
+        assert_eq!(roots[Path::new("/mnt/a b")].name, "tmpfs");
+        assert!(roots[Path::new("/mnt/a b")].read_only);
+        assert!(roots[Path::new("/mnt/super")].read_only);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_source_hides_url_userinfo_without_changing_device_paths() {
+        assert_eq!(super::mount_source_label(b"//user:secret@host/share"), "//host/share");
+        assert_eq!(super::mount_source_label(b"smb://DOMAIN;user@host/share"), "smb://host/share");
+        assert_eq!(super::mount_source_label(b"/dev/disk1"), "/dev/disk1");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn mounted_roots_lists_the_system_root() {
+        assert!(super::mounted_roots().get(std::path::Path::new("/")).is_some_and(|fs| !fs.name.is_empty()));
+    }
+    #[test]
+    fn volume_usage_excludes_reserved_free_blocks_from_used_space() {
+        let space = super::volume_space_from_blocks(100, 40, 25, 512).unwrap();
+        assert_eq!(space.total_bytes, 51_200);
+        assert_eq!(space.used_bytes, 30_720);
+        assert_eq!(space.available_bytes, 12_800);
+        assert_eq!(space.reserved_free_bytes, 7_680);
+        assert!(super::volume_space_from_blocks(100, 40, 41, 512).is_none());
+        assert!(super::volume_space_from_blocks(u128::MAX, 0, 0, 512).is_none());
+    }
     use super::*;
     use std::time::Duration;
 

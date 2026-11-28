@@ -34,7 +34,14 @@ enum FavoriteAction {
     Edit(crate::workspace::FavoriteEdit),
     Open(crate::workspace::FavoriteTarget),
     Sort(crate::bookmarks::FavoriteOrder),
+    Reorder { target: PathBuf, after: bool },
+    Copy(String, &'static str),
+    Search,
+    FindTabs,
+    Transfer(TransferKind),
 }
+
+struct FavoriteDrag(PathBuf);
 
 struct ChildLoadResult {
     key: (PathBuf, bool),
@@ -282,6 +289,110 @@ const TREE_INDENT: f32 = 16.0;
 const DISCLOSURE_WIDTH: f32 = 10.0;
 
 /// State threaded through the tree's recursive walk.
+pub(super) fn scroll_tree_during_drag(
+    ui: &egui::Ui,
+    output: &egui::scroll_area::ScrollAreaOutput<()>,
+) {
+    if egui::Popup::is_any_open(ui.ctx()) {
+        return;
+    }
+    let Some((pointer, dt)) = ui.input(|input| {
+        input
+            .pointer
+            .hover_pos()
+            .filter(|_| input.pointer.primary_down())
+            .map(|pointer| (pointer, input.stable_dt.clamp(1.0 / 120.0, 1.0 / 20.0)))
+    }) else {
+        return;
+    };
+    let viewport = output.inner_rect;
+    if !viewport.contains(pointer) {
+        return;
+    }
+    let velocity = crate::operation_view::edge_autoscroll_velocity(
+        pointer.y,
+        viewport.top(),
+        viewport.bottom(),
+        44.0,
+        640.0,
+    );
+    let mut state = output.state;
+    let bottom = (output.content_size.y - viewport.height()).max(0.0);
+    let offset = (state.offset.y - velocity * dt).clamp(0.0, bottom);
+    if velocity != 0.0 && offset != state.offset.y {
+        state.offset.y = offset;
+        state.store(ui.ctx(), output.id);
+        ui.ctx().request_repaint();
+    }
+}
+
+fn highlight_sidebar_drop(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    path: &std::path::Path,
+    dragged: &[PathBuf],
+    theme: &ThemeColors,
+) -> bool {
+    if dragged.is_empty()
+        || !response.contains_pointer()
+        || egui::Popup::is_any_open(ui.ctx())
+        || !super::file_list::accepts_row_drop(path, dragged)
+    {
+        return false;
+    }
+    ui.painter().rect_stroke(
+        response.rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, theme.accent),
+        egui::StrokeKind::Inside,
+    );
+    true
+}
+
+fn copy_folder_menu(ui: &mut egui::Ui, path: &std::path::Path) -> Option<(String, &'static str)> {
+    let text = path.to_str();
+    if ui
+        .add_enabled(text.is_some(), egui::Button::new("Copy folder path"))
+        .on_disabled_hover_text("This path cannot be represented as UTF-8.")
+        .clicked()
+        && let Some(text) = text
+    {
+        ui.close();
+        return Some((text.to_owned(), "folder path"));
+    }
+    if ui
+        .add_enabled(
+            path.is_absolute(),
+            egui::Button::new("Copy folder file URL"),
+        )
+        .clicked()
+    {
+        ui.close();
+        return Some((
+            crate::clipboard::format(
+                &[path.to_path_buf()],
+                crate::clipboard::PathStyle::FileUrl,
+                None,
+            ),
+            "folder file URL",
+        ));
+    }
+    None
+}
+
+fn transfer_here_menu(ui: &mut egui::Ui) -> Option<TransferKind> {
+    for (label, kind) in [
+        ("Copy picked items here", TransferKind::Copy),
+        ("Move picked items here", TransferKind::Move),
+    ] {
+        if ui.button(label).on_hover_text("Use the picked items from the active pane and review the transfer before it starts.").clicked() {
+            ui.close();
+            return Some(kind);
+        }
+    }
+    None
+}
+
 struct TreeWalk<'a> {
     t: &'a ThemeColors,
     active_path: &'a std::path::Path,
@@ -295,6 +406,16 @@ struct TreeWalk<'a> {
     continues: Vec<bool>,
     /// Scroll the active folder's row into view this frame.
     reveal_active: bool,
+    folder_open: Option<(PathBuf, crate::workspace::FavoriteTarget)>,
+    favorites: &'a [crate::bookmarks::RailRow],
+    bookmark_folder: Option<PathBuf>,
+    copy_folder: Option<(String, &'static str)>,
+    search_folder: Option<PathBuf>,
+    find_folder_tabs: Option<PathBuf>,
+    transfer_here: Option<(PathBuf, TransferKind)>,
+    dragged: &'a [PathBuf],
+    drop_target: Option<PathBuf>,
+    drop_target_can_expand: bool,
 }
 
 impl App {
@@ -303,6 +424,7 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         t: &ThemeColors,
+        dragged: &[PathBuf],
     ) -> Option<PathBuf> {
         let active_path = self.ws.active_panel_ref().current_path.clone();
         let show_hidden = self.ws.active_panel_ref().show_hidden();
@@ -326,9 +448,58 @@ impl App {
             &self.ws.left.current_path,
             &self.ws.right.current_path,
         );
-        let (mut nav, edit) = Self::render_favorites(ui, t, &rows);
+        let mut dragged = dragged;
+        if !dragged.is_empty()
+            && self.ws.drag_session().is_some()
+            && !egui::Popup::is_any_open(ui.ctx())
+        {
+            let target = ui.add_sized(
+                [ui.available_width(), 24.0],
+                egui::Label::new("Drop folders to add to Favorites")
+                    .truncate()
+                    .sense(Sense::hover()),
+            );
+            if target.contains_pointer() {
+                ui.painter().rect_stroke(
+                    target.rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0, t.accent),
+                    egui::StrokeKind::Inside,
+                );
+                if ui.input(|input| input.pointer.primary_released()) {
+                    self.ws.cancel_drag();
+                    let result = if dragged.iter().all(|path| path.is_dir()) {
+                        self.ws.bookmark_folders(dragged.iter().cloned())
+                    } else {
+                        Err("Only folders can be added to Favorites".into())
+                    };
+                    match result {
+                        Ok(_) => ui.ctx().request_repaint(),
+                        Err(message) => {
+                            self.toast(ui.ctx(), crate::toasts::ToastKind::Error, message, false)
+                        }
+                    }
+                    dragged = &[];
+                }
+            }
+        }
+        let mut favorite_drop = None;
+        let (mut nav, edit) = Self::render_favorites(ui, t, &rows, dragged, &mut favorite_drop);
         if let Some((path, action)) = edit {
             match action {
+                FavoriteAction::Reorder { target, after } => {
+                    match self.ws.reorder_favorite(&path, &target, after) {
+                        Ok(true) => ui.ctx().request_repaint(),
+                        Ok(false) => {}
+                        Err(message) => {
+                            self.toast(ui.ctx(), crate::toasts::ToastKind::Error, message, false)
+                        }
+                    }
+                }
+                FavoriteAction::Transfer(kind) => self.ws.request_transfer_to_folder(kind, path),
+                FavoriteAction::Search => self.open_find_at(ui.ctx(), path),
+                FavoriteAction::FindTabs => self.show_tabs_for_folder(ui.ctx(), path),
+                FavoriteAction::Copy(text, label) => self.write_clipboard(&text, label, ui.ctx()),
                 FavoriteAction::Sort(order) => {
                     let _ = self.ws.sort_favorites(order);
                 }
@@ -373,8 +544,121 @@ impl App {
             ctx: ui.ctx().clone(),
             continues: Vec::new(),
             reveal_active,
+            folder_open: None,
+            favorites: &rows,
+            bookmark_folder: None,
+            copy_folder: None,
+            search_folder: None,
+            find_folder_tabs: None,
+            transfer_here: None,
+            dragged,
+            drop_target: favorite_drop,
+            drop_target_can_expand: false,
         };
         let tree_nav = Self::render_tree_node_recursive(ui, &root, &mut walk);
+        let TreeWalk {
+            folder_open,
+            bookmark_folder,
+            copy_folder,
+            search_folder,
+            find_folder_tabs,
+            transfer_here,
+            drop_target,
+            drop_target_can_expand,
+            ..
+        } = walk;
+        if let Some((path, target)) = folder_open {
+            use crate::workspace::FavoriteTarget;
+            let side = self.ws.active;
+            if self.ws.open_folder_at(side, &path, target) {
+                let destination = match target {
+                    FavoriteTarget::OtherPanel => Some(side.other()),
+                    FavoriteTarget::CurrentPanel | FavoriteTarget::NewTab => Some(side),
+                    FavoriteTarget::BackgroundTab => None,
+                };
+                if destination
+                    .is_some_and(|side| super::update::pane_tool_covers(&self.ui.tools, side))
+                {
+                    self.ui.tools = super::ui_state::PaneTools::default();
+                }
+                ui.ctx().request_repaint();
+            } else {
+                self.toast(
+                    ui.ctx(),
+                    crate::toasts::ToastKind::Info,
+                    "Could not open folder: finish pending operations or free a tab slot",
+                    false,
+                );
+            }
+        }
+        if let Some(path) = bookmark_folder {
+            match self.ws.bookmark_folder(path) {
+                Ok(0) => {}
+                Ok(_) => ui.ctx().request_repaint(),
+                Err(message) => {
+                    self.toast(ui.ctx(), crate::toasts::ToastKind::Error, message, false)
+                }
+            }
+        }
+        if let Some((text, label)) = copy_folder {
+            self.write_clipboard(&text, label, ui.ctx());
+        }
+        if let Some(path) = find_folder_tabs {
+            self.show_tabs_for_folder(ui.ctx(), path);
+        }
+        if let Some(path) = search_folder {
+            self.open_find_at(ui.ctx(), path);
+        }
+        if let Some((path, kind)) = transfer_here {
+            self.ws.request_transfer_to_folder(kind, path);
+        }
+        let hover_id = egui::Id::new("tree-drag-expand");
+        let expanding = drop_target
+            .as_ref()
+            .filter(|_| drop_target_can_expand && ui.input(|input| input.pointer.primary_down()));
+        if let Some(path) = expanding {
+            const EXPAND_DELAY: f64 = 0.65;
+            let now = ui.input(|input| input.time);
+            let start = ui.ctx().data_mut(|data| {
+                let start = data
+                    .get_temp::<(PathBuf, f64)>(hover_id)
+                    .filter(|(previous, _)| previous == path)
+                    .map_or(now, |(_, start)| start);
+                data.insert_temp(hover_id, (path.clone(), start));
+                start
+            });
+            let remaining = EXPAND_DELAY - (now - start);
+            if remaining > 0.0 {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            } else {
+                self.tree_expanded.insert(path.clone());
+                ui.ctx().request_repaint();
+            }
+        } else {
+            ui.ctx()
+                .data_mut(|data| data.remove::<(PathBuf, f64)>(hover_id));
+        }
+
+        if let Some(path) = drop_target
+            && let Some(source) = self.ws.drag_session().map(|drag| drag.source)
+        {
+            if ui.input(|input| input.pointer.primary_released()) && !path.is_dir() {
+                self.ws.cancel_drag();
+                self.toast(
+                    ui.ctx(),
+                    crate::toasts::ToastKind::Info,
+                    "The destination folder is unavailable",
+                    false,
+                );
+            } else {
+                let panel = match source {
+                    ActivePanel::Left => &mut self.ws.left,
+                    ActivePanel::Right => &mut self.ws.right,
+                };
+                panel.drag.set_drop_target(path);
+            }
+        }
         nav = nav.or(tree_nav);
         nav
     }
@@ -386,6 +670,8 @@ impl App {
         ui: &mut egui::Ui,
         t: &ThemeColors,
         rows: &[crate::bookmarks::RailRow],
+        dragged: &[PathBuf],
+        drop_target: &mut Option<PathBuf>,
     ) -> (Option<PathBuf>, Option<(PathBuf, FavoriteAction)>) {
         if rows.is_empty() {
             return (None, None);
@@ -401,7 +687,8 @@ impl App {
         let full_w = ui.available_width();
         let last = rows.len() - 1;
         for (index, row) in rows.iter().enumerate() {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(full_w, 22.0), Sense::click());
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(full_w, 22.0), Sense::click_and_drag());
             if row.is_current {
                 ui.painter().rect_filled(
                     rect,
@@ -414,6 +701,30 @@ impl App {
                     CornerRadius::same(2),
                     t.bg_hover.linear_multiply(0.3),
                 );
+            }
+            if rows.len() > 1 && dragged.is_empty() && !egui::Popup::is_any_open(ui.ctx()) {
+                resp.dnd_set_drag_payload(FavoriteDrag(row.path.clone()));
+                if let Some(source) = resp.dnd_hover_payload::<FavoriteDrag>()
+                    && source.0 != row.path
+                    && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+                {
+                    let after = pos.y >= rect.center().y;
+                    let y = if after { rect.bottom() } else { rect.top() };
+                    ui.painter()
+                        .hline(rect.x_range(), y, Stroke::new(2.0, t.accent));
+                    if let Some(source) = resp.dnd_release_payload::<FavoriteDrag>() {
+                        edit = Some((
+                            source.0.clone(),
+                            FavoriteAction::Reorder {
+                                target: row.path.clone(),
+                                after,
+                            },
+                        ));
+                    }
+                }
+            }
+            if highlight_sidebar_drop(ui, &resp, &row.path, dragged, t) {
+                *drop_target = Some(row.path.clone());
             }
             #[cfg(any(test, feature = "visual-qa"))]
             ui.ctx().data_mut(|data| {
@@ -440,7 +751,7 @@ impl App {
             resp.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &row.name)
             });
-            if resp.clicked_by(egui::PointerButton::Middle) {
+            if super::background_tab_clicked(&resp) {
                 edit = Some((
                     row.path.clone(),
                     FavoriteAction::Open(crate::workspace::FavoriteTarget::BackgroundTab),
@@ -470,6 +781,21 @@ impl App {
                             edit = Some((row.path.clone(), FavoriteAction::Open(target)));
                             ui.close();
                         }
+                    }
+                    ui.separator();
+                    if ui.button("Search in this folder").clicked() {
+                        edit = Some((row.path.clone(), FavoriteAction::Search));
+                        ui.close();
+                    }
+                    if ui.button("Find tabs for this folder").clicked() {
+                        edit = Some((row.path.clone(), FavoriteAction::FindTabs));
+                        ui.close();
+                    }
+                    if let Some(kind) = transfer_here_menu(ui) {
+                        edit = Some((row.path.clone(), FavoriteAction::Transfer(kind)));
+                    }
+                    if let Some((text, label)) = copy_folder_menu(ui, &row.path) {
+                        edit = Some((row.path.clone(), FavoriteAction::Copy(text, label)));
                     }
                     ui.separator();
                     ui.label("Favorite name");
@@ -666,6 +992,10 @@ impl App {
                 t.bg_hover.linear_multiply(0.3),
             );
         }
+        if highlight_sidebar_drop(ui, &row_resp, path, walk.dragged, t) {
+            walk.drop_target = Some(path.to_path_buf());
+            walk.drop_target_can_expand = has_children && !is_expanded;
+        }
         paint_focus_ring(ui, &row_resp);
 
         // Tree guide lines: an ancestor's column runs on only while that
@@ -792,8 +1122,12 @@ impl App {
             }
         });
 
-        // Handle clicks
-        if row_resp.clicked() {
+        if super::background_tab_clicked(&row_resp) {
+            walk.folder_open = Some((
+                path.to_path_buf(),
+                crate::workspace::FavoriteTarget::BackgroundTab,
+            ));
+        } else if row_resp.clicked() {
             toggle_tree_node(
                 walk.expanded,
                 walk.cache,
@@ -803,7 +1137,47 @@ impl App {
             );
             nav = Some(path.to_path_buf());
         }
-        row_resp.on_hover_text(path.display().to_string());
+        row_resp
+            .on_hover_text(format!(
+                "{}\nMiddle-click to open in a background tab",
+                path.display()
+            ))
+            .context_menu(|ui| {
+                use crate::workspace::FavoriteTarget;
+                for (label, target) in [
+                    ("Open in new tab", FavoriteTarget::NewTab),
+                    ("Open in background tab", FavoriteTarget::BackgroundTab),
+                    ("Open in other panel", FavoriteTarget::OtherPanel),
+                ] {
+                    if ui.button(label).clicked() {
+                        walk.folder_open = Some((path.to_path_buf(), target));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Search in this folder").clicked() {
+                    walk.search_folder = Some(path.to_path_buf());
+                    ui.close();
+                }
+                if ui.button("Find tabs for this folder").clicked() {
+                    walk.find_folder_tabs = Some(path.to_path_buf());
+                    ui.close();
+                }
+                if let Some(kind) = transfer_here_menu(ui) {
+                    walk.transfer_here = Some((path.to_path_buf(), kind));
+                }
+                walk.copy_folder = copy_folder_menu(ui, path).or(walk.copy_folder.take());
+                ui.separator();
+                let bookmarked = walk.favorites.iter().any(|row| row.path == path);
+                if ui
+                    .add_enabled(!bookmarked, egui::Button::new("Add to Favorites"))
+                    .on_disabled_hover_text("This folder is already in Favorites.")
+                    .clicked()
+                {
+                    walk.bookmark_folder = Some(path.to_path_buf());
+                    ui.close();
+                }
+            });
 
         // Render children if expanded
         if is_expanded && let Some(subdirs) = subdirs {
@@ -859,7 +1233,8 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let (nav, edit) = App::render_favorites(ui, &ThemeColors::dark(), &rows);
+                    let (nav, edit) =
+                        App::render_favorites(ui, &ThemeColors::dark(), &rows, &[], &mut None);
                     if let Some(edit) = edit {
                         edits.borrow_mut().push(edit);
                     }
@@ -954,7 +1329,8 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let (nav, edit) = App::render_favorites(ui, &ThemeColors::dark(), &rows);
+                    let (nav, edit) =
+                        App::render_favorites(ui, &ThemeColors::dark(), &rows, &[], &mut None);
                     if let Some(edit) = edit {
                         edits.borrow_mut().push(edit);
                     }
@@ -1013,7 +1389,21 @@ mod tests {
     }
 
     #[test]
-    fn favorite_middle_click_requests_a_background_tab_without_active_navigation() {
+    fn favorite_tab_gestures_preserve_active_navigation() {
+        for (button, modifiers, opens_tab) in [
+            (egui::PointerButton::Middle, egui::Modifiers::NONE, true),
+            (egui::PointerButton::Primary, egui::Modifiers::COMMAND, true),
+            (egui::PointerButton::Primary, egui::Modifiers::NONE, false),
+        ] {
+            check_favorite_tab_gesture(button, modifiers, opens_tab);
+        }
+    }
+
+    fn check_favorite_tab_gesture(
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+        opens_tab: bool,
+    ) {
         let ctx = egui::Context::default();
         let path = PathBuf::from("/fixture/favorite");
         let rows = vec![crate::bookmarks::RailRow {
@@ -1037,7 +1427,7 @@ mod tests {
                 |ui| {
                     let (nav, action) = egui::ScrollArea::both()
                         .show(ui, |ui| {
-                            App::render_favorites(ui, &ThemeColors::dark(), &rows)
+                            App::render_favorites(ui, &ThemeColors::dark(), &rows, &[], &mut None)
                         })
                         .inner;
                     if let Some(nav) = nav {
@@ -1054,25 +1444,33 @@ mod tests {
             .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("favorite-row", &path))))
             .unwrap();
         for phase in 0..3 {
-            let mut events = vec![egui::Event::PointerMoved(rect.center())];
+            let mut events = vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(rect.center()),
+            ];
             if phase > 0 {
                 events.push(egui::Event::PointerButton {
                     pos: rect.center(),
-                    button: egui::PointerButton::Middle,
+                    button,
                     pressed: phase == 1,
-                    modifiers: Default::default(),
+                    modifiers,
                 });
             }
             frame(events);
         }
-        assert!(navs.borrow().is_empty());
-        assert_eq!(
-            *actions.borrow(),
-            vec![(
-                path,
-                FavoriteAction::Open(crate::workspace::FavoriteTarget::BackgroundTab)
-            )]
-        );
+        if opens_tab {
+            assert!(navs.borrow().is_empty());
+            assert_eq!(
+                *actions.borrow(),
+                vec![(
+                    path,
+                    FavoriteAction::Open(crate::workspace::FavoriteTarget::BackgroundTab)
+                )]
+            );
+        } else {
+            assert_eq!(*navs.borrow(), vec![path]);
+            assert!(actions.borrow().is_empty());
+        }
         assert!(!egui::Popup::is_any_open(&ctx));
     }
 
@@ -1187,6 +1585,16 @@ mod tests {
                     ctx: ui.ctx().clone(),
                     continues: Vec::new(),
                     reveal_active: false,
+                    folder_open: None,
+                    favorites: &[],
+                    bookmark_folder: None,
+                    copy_folder: None,
+                    search_folder: None,
+                    find_folder_tabs: None,
+                    transfer_here: None,
+                    dragged: &[],
+                    drop_target: None,
+                    drop_target_can_expand: false,
                 };
                 App::render_tree_node_recursive(ui, &root, &mut walk);
             });
@@ -1364,6 +1772,16 @@ mod tests {
                     ctx: ui.ctx().clone(),
                     continues: Vec::new(),
                     reveal_active: false,
+                    folder_open: None,
+                    favorites: &[],
+                    bookmark_folder: None,
+                    copy_folder: None,
+                    search_folder: None,
+                    find_folder_tabs: None,
+                    transfer_here: None,
+                    dragged: &[],
+                    drop_target: None,
+                    drop_target_can_expand: false,
                 };
                 App::render_tree_node_recursive(ui, &root, &mut walk);
             }));

@@ -58,6 +58,8 @@ pub enum MenuItemId {
     Duplicate,
     Compress,
     CopyPath,
+    SearchFolder,
+    FindFolderTabs,
     Share,
     ShareService(String),
     Reveal,
@@ -80,6 +82,8 @@ impl MenuItemId {
             Self::Duplicate => "duplicate".to_string(),
             Self::Compress => "compress".to_string(),
             Self::CopyPath => "copy_path".to_string(),
+            Self::SearchFolder => "search_folder".to_string(),
+            Self::FindFolderTabs => "find_folder_tabs".to_string(),
             Self::Share => "share".to_string(),
             Self::ShareService(identity) => format!("share.service.{identity}"),
             Self::Reveal => "reveal".to_string(),
@@ -116,6 +120,8 @@ pub enum MenuIntent {
     Duplicate,
     Compress,
     CopyPath,
+    SearchFolder,
+    FindFolderTabs,
     Share { service: String },
     Reveal,
     MoveToTrash,
@@ -360,7 +366,7 @@ pub fn build_invocation(
     let duplicate_title = format!("Duplicate \"{}\"", clipped_name(display_name, 42));
     let duplicate_accessible_label = format!("Duplicate \"{display_name}\"");
 
-    let tree = vec![
+    let mut tree = vec![
         MenuNode::Item(
             MenuItem::action(MenuItemId::Open, "Open", target_available, MenuIntent::Open)
                 .with_key_equivalent("o", true),
@@ -446,6 +452,27 @@ pub fn build_invocation(
         )),
     ];
 
+    if target.expected.kind == Some(crate::path_identity::PathKind::Directory) {
+        tree.insert(
+            1,
+            MenuNode::Item(MenuItem::action(
+                MenuItemId::SearchFolder,
+                "Search in This Folder",
+                target_available,
+                MenuIntent::SearchFolder,
+            )),
+        );
+        tree.insert(
+            2,
+            MenuNode::Item(MenuItem::action(
+                MenuItemId::FindFolderTabs,
+                "Find Tabs for This Folder",
+                target_available,
+                MenuIntent::FindFolderTabs,
+            )),
+        );
+    }
+
     MenuInvocation {
         id,
         bound_target: target,
@@ -525,6 +552,8 @@ pub fn selection_result(
             ContextMenuResult::DeferredActionRequested(ContextMenuAction::Compress(target))
         }
         MenuIntent::CopyPath => ContextMenuResult::CopyPathRequested,
+        MenuIntent::SearchFolder => ContextMenuResult::SearchFolderRequested,
+        MenuIntent::FindFolderTabs => ContextMenuResult::FindFolderTabsRequested,
         MenuIntent::Share { service } => {
             ContextMenuResult::DeferredActionRequested(ContextMenuAction::Share { target, service })
         }
@@ -595,6 +624,8 @@ mod tests {
             top_level,
             [
                 "Open",
+                "Search in This Folder",
+                "Find Tabs for This Folder",
                 "Open With",
                 "Quick Look",
                 "-",
@@ -890,17 +921,26 @@ mod tests {
     }
 
     #[test]
-    fn rename_item_requests_the_rename_dialog_for_the_bound_target() {
+    fn rename_and_search_items_act_on_the_bound_target() {
         let invocation = fixture();
-        let selected = MenuSelection {
-            invocation_id: invocation.id,
-            bound_target: invocation.bound_target.path.clone(),
-            item_id: MenuItemId::Rename,
-        };
-        assert_eq!(
-            selection_result(&invocation, Some(selected)),
-            ContextMenuResult::RenameRequested
-        );
+        for (item_id, expected) in [
+            (MenuItemId::Rename, ContextMenuResult::RenameRequested),
+            (
+                MenuItemId::SearchFolder,
+                ContextMenuResult::SearchFolderRequested,
+            ),
+            (
+                MenuItemId::FindFolderTabs,
+                ContextMenuResult::FindFolderTabsRequested,
+            ),
+        ] {
+            let selected = MenuSelection {
+                invocation_id: invocation.id,
+                bound_target: invocation.bound_target.path.clone(),
+                item_id,
+            };
+            assert_eq!(selection_result(&invocation, Some(selected)), expected);
+        }
     }
 
     #[test]

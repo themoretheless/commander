@@ -129,26 +129,84 @@ struct View {
     first_heading: bool,
     numeric_sort: bool,
     sort: Option<(usize, bool)>,
+    secondary_sort: Option<(usize, bool)>,
     filter: RowFilter,
     filter_error: Option<String>,
     order_ready: bool,
     order: Arc<Vec<usize>>,
+    hidden_columns: std::collections::BTreeSet<usize>,
+    column_order: Vec<usize>,
+}
+
+impl View {
+    fn column_at(&self, position: usize) -> usize {
+        self.column_order.get(position).copied().unwrap_or(position)
+    }
+
+    fn visible_columns(&self, count: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..count)
+            .map(|position| self.column_at(position))
+            .filter(|column| !self.hidden_columns.contains(column))
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CellMatch {
+    #[default]
+    Contains,
+    StartsWith,
+    EndsWith,
+    EntireCell,
+}
+
+impl CellMatch {
+    const OPTIONS: [Self; 4] = [
+        Self::Contains,
+        Self::StartsWith,
+        Self::EndsWith,
+        Self::EntireCell,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Contains => "Contains",
+            Self::StartsWith => "Starts with",
+            Self::EndsWith => "Ends with",
+            Self::EntireCell => "Entire cell",
+        }
+    }
+
+    fn matches(self, cell: &str, query: &str) -> bool {
+        match self {
+            Self::Contains => cell.contains(query),
+            Self::StartsWith => cell.starts_with(query),
+            Self::EndsWith => cell.ends_with(query),
+            Self::EntireCell => cell == query,
+        }
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct RowFilter {
     query: String,
+    cell_match: CellMatch,
     fuzzy: bool,
     regex: bool,
     whole_words: bool,
     match_case: bool,
     smart_case: bool,
     column: Option<usize>,
+    visible_only: bool,
     exclude: bool,
 }
 
 impl RowFilter {
-    fn retain(&self, table: &Table, order: &mut Vec<usize>) -> Result<(), String> {
+    fn retain(
+        &self,
+        table: &Table,
+        order: &mut Vec<usize>,
+        hidden: Option<&std::collections::BTreeSet<usize>>,
+    ) -> Result<(), String> {
         // UI and non-UI callers share the query bound; overlong input fails closed.
         if self.query.chars().take(257).count() > 256 {
             order.clear();
@@ -186,14 +244,17 @@ impl RowFilter {
                 if self.column.is_some_and(|chosen| chosen != column) {
                     return false;
                 }
+                if self.visible_only && hidden.is_some_and(|hidden| hidden.contains(&column)) {
+                    return false;
+                }
                 if let Some(pattern) = &pattern {
                     pattern.is_match(cell)
                 } else if self.fuzzy {
                     crate::fuzzy::is_match_case(query, cell, sensitive)
                 } else if let Some(query) = &lower {
-                    cell.to_lowercase().contains(query)
+                    self.cell_match.matches(&cell.to_lowercase(), query)
                 } else {
-                    cell.contains(query)
+                    self.cell_match.matches(cell, query)
                 }
             });
             matched != self.exclude
@@ -313,49 +374,93 @@ impl DecimalKey {
 fn ordered_rows(table: &Table, heading: bool, sort: Option<(usize, bool)>) -> Vec<usize> {
     ordered_rows_with_policy(table, heading, sort, false)
 }
+#[cfg(test)]
 fn ordered_rows_with_policy(
     table: &Table,
     heading: bool,
     sort: Option<(usize, bool)>,
     numeric: bool,
 ) -> Vec<usize> {
+    ordered_rows_by_keys(table, heading, sort, None, numeric)
+}
+
+fn ordered_rows_by_keys(
+    table: &Table,
+    heading: bool,
+    primary: Option<(usize, bool)>,
+    secondary: Option<(usize, bool)>,
+    numeric: bool,
+) -> Vec<usize> {
     use std::cmp::Ordering;
     let mut order: Vec<_> =
         (usize::from(heading && !table.rows.is_empty())..table.rows.len()).collect();
-    if let Some((column, descending)) = sort.filter(|(column, _)| *column < table.columns) {
-        let numbers: Vec<_> = if numeric {
-            table
-                .rows
-                .iter()
-                .map(|row| row.get(column).and_then(|cell| DecimalKey::parse(cell)))
-                .collect()
-        } else {
-            Vec::new()
-        };
+    if let Some(primary) = primary.filter(|(column, _)| *column < table.columns) {
+        let keys: Vec<_> = std::iter::once(primary)
+            .chain(secondary.filter(|(column, _)| *column < table.columns && *column != primary.0))
+            .map(|(column, descending)| {
+                let numbers: Vec<_> = if numeric {
+                    table
+                        .rows
+                        .iter()
+                        .map(|row| row.get(column).and_then(|cell| DecimalKey::parse(cell)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (column, descending, numbers)
+            })
+            .collect();
         order.sort_by(|&a, &b| {
-            let comparison = if numeric {
-                match (&numbers[a], &numbers[b]) {
-                    (Some(a), Some(b)) => {
-                        let cmp = a.compare(b);
-                        if descending { cmp.reverse() } else { cmp }
+            for (column, descending, numbers) in &keys {
+                let comparison = if numeric {
+                    match (&numbers[a], &numbers[b]) {
+                        (Some(a), Some(b)) => {
+                            let cmp = a.compare(b);
+                            if *descending { cmp.reverse() } else { cmp }
+                        }
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        (None, None) => Ordering::Equal,
                     }
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => Ordering::Equal,
+                } else {
+                    let value =
+                        |row: usize| table.rows[row].get(*column).map_or("", String::as_str);
+                    let cmp = crate::natural_sort::compare(value(a), value(b));
+                    if *descending { cmp.reverse() } else { cmp }
+                };
+                if comparison != Ordering::Equal {
+                    return comparison;
                 }
-            } else {
-                let value = |row: usize| table.rows[row].get(column).map_or("", String::as_str);
-                let cmp = crate::natural_sort::compare(value(a), value(b));
-                if descending { cmp.reverse() } else { cmp }
-            };
-            comparison.then_with(|| a.cmp(&b))
+            }
+            a.cmp(&b)
         });
     }
     order
 }
 
 fn choose_column(view: &mut View, column: usize) {
+    if view.sort.is_none_or(|(primary, _)| primary != column) {
+        view.secondary_sort = None;
+    }
     view.sort = match view.sort {
+        Some((current, false)) if current == column => Some((column, true)),
+        Some((current, true)) if current == column => None,
+        _ => Some((column, false)),
+    };
+    if view.sort.is_none() {
+        view.secondary_sort = None;
+    }
+}
+
+fn choose_secondary_column(view: &mut View, column: usize) {
+    let Some((primary, _)) = view.sort else {
+        choose_column(view, column);
+        return;
+    };
+    if primary == column {
+        return;
+    }
+    view.secondary_sort = match view.secondary_sort {
         Some((current, false)) if current == column => Some((column, true)),
         Some((current, true)) if current == column => None,
         _ => Some((column, false)),
@@ -371,6 +476,17 @@ pub fn shown_order(ctx: &egui::Context, side: &str) -> Option<(bool, Vec<usize>)
 /// Serialize exactly the current loaded records, with optional headings.
 /// CSV quoting preserves cell contents; this exports records, not source bytes.
 fn export_rows(table: &Table, view: &View, delimiter: u8) -> Result<String, String> {
+    let columns = (!view.hidden_columns.is_empty() || !view.column_order.is_empty())
+        .then(|| view.visible_columns(table.columns).collect::<Vec<_>>());
+    export_records(table, view, delimiter, columns.as_deref())
+}
+
+fn export_records(
+    table: &Table,
+    view: &View,
+    delimiter: u8,
+    columns: Option<&[usize]>,
+) -> Result<String, String> {
     const MAX_EXPORT_BYTES: usize = 1024 * 1024;
     if !matches!(delimiter, b',' | b'\t' | b';' | b'|') {
         return Err("Choose comma, tab, semicolon or pipe for table export".into());
@@ -392,9 +508,15 @@ fn export_rows(table: &Table, view: &View, delimiter: u8) -> Result<String, Stri
         if view.first_heading && row == 0 && view.order.contains(&0) {
             return Err("Heading cannot also be a visible data record".into());
         }
-        writer
-            .write_record(cells)
-            .map_err(|error| error.to_string())?;
+        match columns {
+            Some(columns) => writer.write_record(
+                columns
+                    .iter()
+                    .map(|&column| cells.get(column).map_or("", String::as_str)),
+            ),
+            None => writer.write_record(cells),
+        }
+        .map_err(|error| error.to_string())?;
         if writer.get_ref().len() > MAX_EXPORT_BYTES {
             return Err("Table export exceeds 1 MiB".into());
         }
@@ -510,9 +632,11 @@ pub fn render(
     let before = (
         view.first_heading,
         view.sort,
+        view.secondary_sort,
         view.numeric_sort,
         view.filter.clone(),
     );
+    let previous_hidden = view.hidden_columns.clone();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let heading = ui.checkbox(&mut view.first_heading, "First row is headings")
@@ -528,7 +652,54 @@ pub fn render(
         let _=numeric;
         if ui.add_enabled(view.sort.is_some(), egui::Button::new("Original order")).clicked() {
             view.sort = None;
+            view.secondary_sort = None;
         }
+        let columns = ui.button("Visible columns")
+            .on_hover_text("Choose and reorder columns to display and copy. Row filters keep their existing column scope.");
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| data.insert_temp(id.with("visible-columns"), columns.rect));
+        egui::Popup::menu(&columns).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            if ui.add_enabled(!view.hidden_columns.is_empty(), egui::Button::new("Show all columns")).clicked() {
+                view.hidden_columns.clear();
+            }
+            if ui.add_enabled(!view.column_order.is_empty(), egui::Button::new("Original column order")).clicked() {
+                view.column_order.clear();
+            }
+            let mut swap = None;
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for position in 0..table.columns {
+                    let column = view.column_at(position);
+                    ui.horizontal(|ui| {
+                    let mut shown = !view.hidden_columns.contains(&column);
+                    let enabled = !shown || table.columns - view.hidden_columns.len() > 1;
+                    let heading = view.first_heading.then(|| table.rows[0].get(column)).flatten().filter(|heading| !heading.is_empty());
+                    let label = heading.map_or_else(|| format!("Column {}", column + 1), |heading| format!("{} · {heading}", column + 1));
+                    let choice = ui.add_enabled(enabled, egui::Checkbox::new(&mut shown, label));
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|data| data.insert_temp(id.with(("visible-column-option", column)), choice.rect));
+                    if choice.changed() {
+                        if shown { view.hidden_columns.remove(&column); }
+                        else { view.hidden_columns.insert(column); }
+                    }
+                    let left = ui.add_enabled(position > 0, egui::Button::new("←")).on_hover_text("Move column left");
+                    let right = ui.add_enabled(position + 1 < table.columns, egui::Button::new("→")).on_hover_text("Move column right");
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|data| data.insert_temp(id.with(("move-column-left", column)), left.rect));
+                    if left.clicked() { swap = Some((position, position - 1)); }
+                    if right.clicked() { swap = Some((position, position + 1)); }
+                    });
+                }
+            });
+            if let Some((from, to)) = swap {
+                if view.column_order.is_empty() {
+                    view.column_order.extend(0..table.columns);
+                }
+                view.column_order.swap(from, to);
+                if view.column_order.iter().copied().eq(0..table.columns) {
+                    view.column_order.clear();
+                }
+            }
+        });
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -568,16 +739,29 @@ pub fn render(
     ui.horizontal_wrapped(|ui| {
         ui.label("Search in");
         let scope = egui::ComboBox::from_id_salt(id.with("filter-column"))
-            .selected_text(view.filter.column.map_or_else(|| "All columns".to_owned(), |column| format!("Column {}", column + 1)))
+            .selected_text(if view.filter.visible_only { "Visible columns".to_owned() } else { view.filter.column.map_or_else(|| "All columns".to_owned(), |column| format!("Column {}", column + 1)) })
             .show_ui(ui, |ui| {
-                let all = ui.selectable_value(&mut view.filter.column, None, "All columns");
+                let all = ui.selectable_label(!view.filter.visible_only && view.filter.column.is_none(), "All columns");
+                if all.clicked() {
+                    view.filter.column = None;
+                    view.filter.visible_only = false;
+                }
                 #[cfg(any(test, feature = "visual-qa"))]
                 ui.ctx().data_mut(|data| data.insert_temp(id.with("filter-all"), all.rect));
-                #[cfg(not(any(test, feature = "visual-qa")))]
-                let _ = all;
+                let visible = ui.selectable_label(view.filter.visible_only, "Visible columns");
+                #[cfg(test)]
+                ui.ctx().data_mut(|data| data.insert_temp(id.with("filter-visible-columns"), visible.rect));
+                if visible.clicked() {
+                    view.filter.column = None;
+                    view.filter.visible_only = true;
+                }
                 for column in 0..table.columns {
                     let label = format!("Column {}", column + 1);
-                    let response = ui.selectable_value(&mut view.filter.column, Some(column), label);
+                    let response = ui.selectable_label(!view.filter.visible_only && view.filter.column == Some(column), label);
+                    if response.clicked() {
+                        view.filter.column = Some(column);
+                        view.filter.visible_only = false;
+                    }
                     #[cfg(any(test, feature = "visual-qa"))]
                     ui.ctx().data_mut(|data| data.insert_temp(id.with(("filter-column-option", column)), response.rect));
                     if view.first_heading {
@@ -589,6 +773,17 @@ pub fn render(
         ui.ctx().data_mut(|data| data.insert_temp(id.with("filter-scope"), scope.response.rect));
         #[cfg(not(any(test, feature = "visual-qa")))]
         let _ = scope;
+        ui.add_enabled_ui(!view.filter.fuzzy && !view.filter.regex && !view.filter.whole_words, |ui| {
+            egui::ComboBox::from_id_salt(id.with("cell-match"))
+                .selected_text(view.filter.cell_match.label())
+                .show_ui(ui, |ui| {
+                    for mode in CellMatch::OPTIONS {
+                        ui.selectable_value(&mut view.filter.cell_match, mode, mode.label());
+                    }
+                })
+                .response
+                .on_hover_text("Choose where literal text must match within a cell.");
+        });
         let exclude = ui.checkbox(&mut view.filter.exclude, "Exclude matches")
             .on_hover_text("Hide rows matching the nonempty query in the selected columns. Missing cells do not match. An empty query shows all rows.");
         #[cfg(any(test, feature = "visual-qa"))]
@@ -602,12 +797,15 @@ pub fn render(
         "Click a column: ascending, descending, original. Natural, case-sensitive text order; only loaded rows."
     });
     let mut copy = None;
+    let visible_columns: Vec<_> = view.visible_columns(table.columns).collect();
     let mut export_error = None;
     let mut rebuild = changed
+        || (view.filter.visible_only && previous_hidden != view.hidden_columns)
         || before
             != (
                 view.first_heading,
                 view.sort,
+                view.secondary_sort,
                 view.numeric_sort,
                 view.filter.clone(),
             );
@@ -616,7 +814,7 @@ pub fn render(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_sized([40.0, 22.0], egui::Label::new("Row"));
-                for column in 0..table.columns {
+                for &column in &visible_columns {
                     let label = if view.first_heading {
                         table.rows[0]
                             .get(column)
@@ -628,7 +826,11 @@ pub fn render(
                     let arrow = match view.sort {
                         Some((current, false)) if current == column => " [asc]",
                         Some((current, true)) if current == column => " [desc]",
-                        _ => "",
+                        _ => match view.secondary_sort {
+                            Some((current, false)) if current == column => " [2 asc]",
+                            Some((current, true)) if current == column => " [2 desc]",
+                            _ => "",
+                        },
                     };
                     let button = ui
                         .add_sized(
@@ -639,7 +841,7 @@ pub fn render(
                             .truncate(),
                         )
                         .on_hover_text(format!(
-                            "Column {}: {label}\nSort ascending / descending / original order",
+                            "Column {}: {label}\nSort ascending / descending / original order. Shift-click to set a second sort column.",
                             column + 1
                         ));
                     #[cfg(any(test, feature = "visual-qa"))]
@@ -647,14 +849,18 @@ pub fn render(
                         data.insert_temp(id.with(("column", column)), button.rect)
                     });
                     if button.clicked() {
-                        choose_column(&mut view, column);
+                        if ui.input(|input| input.modifiers.shift) {
+                            choose_secondary_column(&mut view, column);
+                        } else {
+                            choose_column(&mut view, column);
+                        }
                         rebuild = true;
                     }
                 }
             });
             if rebuild || !view.order_ready {
-                let mut order = ordered_rows_with_policy(&table, view.first_heading, view.sort, view.numeric_sort);
-                view.filter_error = view.filter.retain(&table, &mut order).err();
+                let mut order = ordered_rows_by_keys(&table, view.first_heading, view.sort, view.secondary_sort, view.numeric_sort);
+                view.filter_error = view.filter.retain(&table, &mut order, Some(&view.hidden_columns)).err();
                 view.order = Arc::new(order);
                 view.order_ready = true;
             }
@@ -673,6 +879,28 @@ pub fn render(
                         Err(error) => export_error = Some(error),
                     }
                 }
+                let columns = ui.add_enabled(!view.order.is_empty(), egui::Button::new("Copy column"))
+                    .on_hover_text("Copy one column of the shown records in the displayed order. Missing cells become empty records.");
+                #[cfg(test)]
+                ui.ctx().data_mut(|data| data.insert_temp(id.with("copy-column"), columns.rect));
+                egui::Popup::menu(&columns).show(|ui| {
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        for &column in &visible_columns {
+                            let heading = view.first_heading.then(|| table.rows[0].get(column)).flatten().filter(|heading| !heading.is_empty());
+                            let label = heading.map_or_else(|| format!("Column {}", column + 1), |heading| format!("{} · {heading}", column + 1));
+                            let choice = ui.button(label);
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|data| data.insert_temp(id.with(("copy-column-option", column)), choice.rect));
+                            if choice.clicked() {
+                                match export_records(&table, &view, delimiter, Some(&[column])) {
+                                    Ok(text) => copy = Some(text),
+                                    Err(error) => export_error = Some(error),
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+                });
             });
             if let Some(error) = &export_error { ui.colored_label(ui.visuals().error_fg_color, error); }
             if view.order.is_empty() {
@@ -693,7 +921,7 @@ pub fn render(
                                 [40.0, 22.0],
                                 egui::Label::new(egui::RichText::new((row + 1).to_string()).weak()),
                             );
-                            for column in 0..table.columns {
+                            for &column in &visible_columns {
                                 let value = table.rows[row]
                                     .get(column)
                                     .map(String::as_str)
@@ -1186,7 +1414,11 @@ mod tests {
         let ctx = egui::Context::default();
         let content: Arc<str> = Arc::from("Name,Count\nfile10,2\nfile2,10\nfile2,1\nёж,3\n");
         let original = content.to_string();
-        let frame = |content: &Arc<str>, side: &str, events: Vec<egui::Event>| {
+        let frame = |content: &Arc<str>,
+                     side: &str,
+                     mut events: Vec<egui::Event>,
+                     modifiers: egui::Modifiers| {
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1200,17 +1432,48 @@ mod tests {
             });
             output.textures_delta.clear();
         };
-        frame(&content, "right", vec![]);
+        frame(&content, "right", vec![], egui::Modifiers::NONE);
         assert_eq!(
             shown_order(&ctx, "right"),
             Some((false, vec![0, 1, 2, 3, 4]))
         );
         let id = egui::Id::new(("table_preview", "right"));
-        for (key, expected) in [
-            (id.with("heading"), (true, vec![1, 2, 3, 4])),
-            (id.with(("column", 0usize)), (true, vec![2, 3, 1, 4])),
-            (id.with(("column", 0usize)), (true, vec![4, 1, 2, 3])),
-            (id.with(("column", 0usize)), (true, vec![1, 2, 3, 4])),
+        for (key, modifiers, expected) in [
+            (
+                id.with("heading"),
+                egui::Modifiers::NONE,
+                (true, vec![1, 2, 3, 4]),
+            ),
+            (
+                id.with(("column", 0usize)),
+                egui::Modifiers::NONE,
+                (true, vec![2, 3, 1, 4]),
+            ),
+            (
+                id.with(("column", 1usize)),
+                egui::Modifiers::SHIFT,
+                (true, vec![3, 2, 1, 4]),
+            ),
+            (
+                id.with(("column", 1usize)),
+                egui::Modifiers::SHIFT,
+                (true, vec![2, 3, 1, 4]),
+            ),
+            (
+                id.with(("column", 1usize)),
+                egui::Modifiers::SHIFT,
+                (true, vec![2, 3, 1, 4]),
+            ),
+            (
+                id.with(("column", 0usize)),
+                egui::Modifiers::NONE,
+                (true, vec![4, 1, 2, 3]),
+            ),
+            (
+                id.with(("column", 0usize)),
+                egui::Modifiers::NONE,
+                (true, vec![1, 2, 3, 4]),
+            ),
         ] {
             let pos = ctx
                 .data(|data| data.get_temp::<egui::Rect>(key))
@@ -1223,28 +1486,58 @@ mod tests {
                         pos,
                         button: egui::PointerButton::Primary,
                         pressed: phase == 1,
-                        modifiers: Default::default(),
+                        modifiers,
                     });
                 }
-                frame(&content, "right", events);
+                frame(&content, "right", events, modifiers);
             }
             assert_eq!(shown_order(&ctx, "right"), Some(expected));
         }
-        frame(&content, "left", vec![]);
+        frame(&content, "left", vec![], egui::Modifiers::NONE);
         assert_eq!(
             shown_order(&ctx, "left"),
             Some((false, vec![0, 1, 2, 3, 4]))
         );
         assert_eq!(shown_order(&ctx, "right"), Some((true, vec![1, 2, 3, 4])));
         let reloaded: Arc<str> = Arc::from(content.as_ref());
-        frame(&reloaded, "right", vec![]);
+        frame(&reloaded, "right", vec![], egui::Modifiers::NONE);
         assert_eq!(
             shown_order(&ctx, "right"),
             Some((false, vec![0, 1, 2, 3, 4]))
         );
-        frame(&Arc::from(""), "right", vec![]);
+        frame(&Arc::from(""), "right", vec![], egui::Modifiers::NONE);
         assert!(shown_order(&ctx, "right").is_none());
         assert_eq!(content.as_ref(), original);
+    }
+
+    #[test]
+    fn literal_cell_positions_preserve_scope_case_and_row_order() {
+        let table = parse(
+            "Name,Code\nÉtage,other\nSousÉtage,other\nétage,other\nother,étage\nother\n",
+            b',',
+        );
+        let mut filter = RowFilter {
+            query: "étage".into(),
+            column: Some(0),
+            ..Default::default()
+        };
+        let run = |filter: &RowFilter| {
+            let mut order = vec![5, 4, 3, 2, 1];
+            filter.retain(&table, &mut order, None).unwrap();
+            order
+        };
+        assert_eq!(run(&filter), vec![3, 2, 1]);
+        filter.cell_match = CellMatch::StartsWith;
+        assert_eq!(run(&filter), vec![3, 1]);
+        filter.cell_match = CellMatch::EndsWith;
+        assert_eq!(run(&filter), vec![3, 2, 1]);
+        filter.cell_match = CellMatch::EntireCell;
+        filter.match_case = true;
+        assert_eq!(run(&filter), vec![3]);
+        filter.exclude = true;
+        assert_eq!(run(&filter), vec![5, 4, 2, 1]);
+        filter.query.clear();
+        assert_eq!(run(&filter), vec![5, 4, 3, 2, 1]);
     }
 
     #[test]
@@ -1255,7 +1548,7 @@ mod tests {
         );
         let filtered = |filter: RowFilter, heading| {
             let mut rows = ordered_rows(&table, heading, Some((0, false)));
-            let _ = filter.retain(&table, &mut rows);
+            let _ = filter.retain(&table, &mut rows, None);
             rows
         };
         let query = |text: &str| RowFilter {
@@ -1333,7 +1626,7 @@ mod tests {
         );
         let run = |filter: RowFilter| {
             let mut rows = ordered_rows(&table, true, None);
-            let result = filter.retain(&table, &mut rows);
+            let result = filter.retain(&table, &mut rows, None);
             (rows, result)
         };
         let words = RowFilter {
@@ -1413,7 +1706,7 @@ mod tests {
         let update = |view: &mut View| {
             let mut order =
                 ordered_rows_with_policy(&table, view.first_heading, view.sort, view.numeric_sort);
-            view.filter_error = view.filter.retain(&table, &mut order).err();
+            view.filter_error = view.filter.retain(&table, &mut order, None).err();
             view.order = Arc::new(order);
             view.order_ready = true;
         };
@@ -1679,9 +1972,9 @@ mod tests {
             )
         });
         frame(vec![]);
-        let click = || {
+        let click = |control| {
             let pos = ctx
-                .data(|data| data.get_temp::<egui::Rect>(id.with("copy-records")))
+                .data(|data| data.get_temp::<egui::Rect>(control))
                 .unwrap()
                 .center();
             for phase in 0..3 {
@@ -1697,8 +1990,53 @@ mod tests {
                 frame(events);
             }
         };
-        click();
+        click(id.with("copy-records"));
         assert_eq!(*requests.borrow(), ["Name,Count\nfile2,10\nfile2,1\n"]);
+        click(id.with("copy-column"));
+        frame(vec![]);
+        click(id.with(("copy-column-option", 1usize)));
+        assert_eq!(
+            *requests.borrow(),
+            ["Name,Count\nfile2,10\nfile2,1\n", "Count\n10\n1\n"]
+        );
+        click(id.with("visible-columns"));
+        frame(vec![]);
+        click(id.with(("move-column-left", 1usize)));
+        let view = ctx
+            .data(|data| data.get_temp::<View>(id.with("view")))
+            .unwrap();
+        assert_eq!(view.column_order, [1, 0]);
+        click(id.with("visible-columns"));
+        frame(vec![]);
+        click(id.with("copy-records"));
+        assert_eq!(
+            requests.borrow().last().map(String::as_str),
+            Some("Count,Name\n10,file2\n1,file2\n")
+        );
+        click(id.with("visible-columns"));
+        frame(vec![]);
+        click(id.with(("visible-column-option", 0usize)));
+        let view = ctx
+            .data(|data| data.get_temp::<View>(id.with("view")))
+            .unwrap();
+        assert!(view.hidden_columns.contains(&0));
+        click(id.with("visible-columns"));
+        frame(vec![]);
+        click(id.with("copy-records"));
+        assert_eq!(
+            requests.borrow().last().map(String::as_str),
+            Some("Count\n10\n1\n")
+        );
+        click(id.with("filter-scope"));
+        frame(vec![]);
+        click(id.with("filter-visible-columns"));
+        assert_eq!(shown_order(&ctx, "right"), Some((true, vec![])));
+        click(id.with("visible-columns"));
+        frame(vec![]);
+        click(id.with(("visible-column-option", 0usize)));
+        assert_eq!(shown_order(&ctx, "right"), Some((true, vec![2, 3])));
+        click(id.with("visible-columns"));
+        frame(vec![]);
         let mut empty = ctx
             .data(|data| data.get_temp::<View>(id.with("view")))
             .unwrap();
@@ -1706,8 +2044,8 @@ mod tests {
         empty.order_ready = false;
         ctx.data_mut(|data| data.insert_temp(id.with("view"), empty));
         frame(vec![]);
-        click();
-        assert_eq!(requests.borrow().len(), 1);
+        click(id.with("copy-records"));
+        assert_eq!(requests.borrow().len(), 4);
         assert_eq!(shown_order(&ctx, "right"), Some((true, vec![])));
         assert_eq!(
             content.as_ref(),

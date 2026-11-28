@@ -118,12 +118,39 @@ pub fn batch_rename_context(workspace: &Workspace) -> Option<BatchRenameContext>
         .iter()
         .filter_map(|entry| entry.modified.map(|time| (entry.name.clone(), time)))
         .collect();
+    let created = entries
+        .iter()
+        .filter_map(|entry| entry.created.map(|time| (entry.name.clone(), time)))
+        .collect();
+    let accessed = entries
+        .iter()
+        .filter_map(|entry| entry.accessed.map(|time| (entry.name.clone(), time)))
+        .collect();
+    let snapshot = panel.size_snapshot();
+    let sizes = entries
+        .iter()
+        .filter_map(|entry| {
+            let bytes = if entry.is_dir {
+                snapshot.size_of(&entry.path)?
+            } else {
+                entry.size
+            };
+            Some((entry.name.clone(), bytes))
+        })
+        .collect();
     let targets: Vec<String> = entries.into_iter().map(|e| e.name).collect();
     if targets.is_empty() {
         return None;
     }
     Some(BatchRenameContext {
+        opened_at: std::time::SystemTime::now(),
+        photo_dates: Default::default(),
+        camera_models: Default::default(),
+        photo_bindings: Default::default(),
         modified,
+        created,
+        accessed,
+        sizes,
         panel: workspace.active,
         dir: panel.current_path.clone(),
         folding: crate::rename_order::NameFolding::from_case_sensitive(
@@ -149,6 +176,9 @@ pub fn apply_batch_rename_in(
     if context.targets.is_empty() {
         return Err("Nothing selected to rename".into());
     }
+    if let Some(error) = rule.batch_label.as_ref().and_then(crate::rename::BatchLabel::error) {
+        return Err(error.into());
+    }
     if let Some(error) = crate::rename::name_list_error(rule, context.targets.len()) {
         return Err(error);
     }
@@ -166,15 +196,25 @@ pub fn apply_batch_rename_in(
             "\"{name}\" is not valid UTF-8 and cannot be batch renamed; rename it on its own first"
         ));
     }
-    let plans = crate::rename::plan_batch_rename_in_folder(
-        &context.targets,
-        &existing,
-        rule,
-        &context.dirs,
-        context.folding,
-        &context.modified,
-        Some(&context.dir),
-    );
+    if rule.date_stamp.as_ref().is_some_and(|stamp| stamp.source == crate::rename::DateSource::Photographed)
+        && context.targets.iter().any(|name| {
+            !context.photo_bindings.get(name).is_some_and(crate::image_metadata::Identity::still_matches)
+        })
+    {
+        return Err("Photo dates are missing or stale; read them again before renaming".into());
+    }
+    if context.camera_counter_needs_metadata(rule) {
+        return Err("Read photo metadata to count by camera model".into());
+    }
+    if rule.numbering.is_some() && rule.number_by_camera
+        && context.targets.iter().any(|name| {
+            context.camera_models.contains_key(name)
+                && !context.photo_bindings.get(name).is_some_and(crate::image_metadata::Identity::still_matches)
+        })
+    {
+        return Err("Camera models are stale; read photo metadata again before renaming".into());
+    }
+    let plans = context.plan(&existing, rule);
     if plans
         .iter()
         .any(|plan| plan.status == crate::rename::PlanStatus::ExpansionLimit)
@@ -194,7 +234,7 @@ pub fn apply_batch_rename_in(
         .any(|p| p.status == crate::rename::PlanStatus::DateUnavailable)
     {
         return Err(
-            "Date format or captured modification times are unavailable; no names were changed"
+            "Date format or the chosen timestamps are unavailable; no names were changed"
                 .into(),
         );
     }

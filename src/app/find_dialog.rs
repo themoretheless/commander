@@ -1,37 +1,358 @@
 //! Streaming recursive search sheet. Query parsing and matching live in
 //! `crate::query` and `crate::search`; this module owns only interaction state.
 
+use super::archive_dialog::InitialArchiveView;
 use super::*;
 use crate::panel::format_size;
 use std::time::SystemTime;
+
+use super::report_export as export;
+mod index_panel;
+pub(super) mod name_import;
+mod results;
+mod result_template;
+mod state;
+pub(crate) use state::{RESULT_MASK_PRESET_LIMIT, RESULT_MASK_PRESET_NAME_LIMIT, ResultMaskPreset};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ContentBoundary {
+    #[default]
+    Word,
+    Line,
+    NonMatchingLine,
+    AcrossLines,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MatchingLineCount {
+    #[default]
+    Minimum,
+    Maximum,
+    Range,
+}
+
+#[derive(Default)]
+pub(super) struct ContentConditionDraft {
+    boundary: ContentBoundary,
+    pattern: String,
+    regex: bool,
+    exclude: bool,
+    min_lines: Option<usize>,
+    max_lines: Option<usize>,
+    line_count: MatchingLineCount,
+    error: Option<String>,
+}
+
+impl ContentConditionDraft {
+    fn predicate(&self) -> crate::query::Predicate {
+        use crate::query::Predicate;
+        let pattern = self.pattern.clone();
+        match (self.boundary, self.regex, self.exclude) {
+            (ContentBoundary::NonMatchingLine, regex, _) => Predicate::ContentLineMismatch {
+                value: pattern,
+                regex,
+            },
+            (ContentBoundary::AcrossLines, _, false) => Predicate::ContentRegex(pattern),
+            (ContentBoundary::AcrossLines, _, true) => Predicate::ContentRegexExcludes(pattern),
+            (ContentBoundary::Word, false, false) => Predicate::ContentWord(pattern),
+            (ContentBoundary::Word, false, true) => Predicate::ContentWordExcludes(pattern),
+            (ContentBoundary::Word, true, false) => Predicate::ContentWordRegex(pattern),
+            (ContentBoundary::Word, true, true) => Predicate::ContentWordRegexExcludes(pattern),
+            (ContentBoundary::Line, false, false) => Predicate::ContentLine(pattern),
+            (ContentBoundary::Line, false, true) => Predicate::ContentLineExcludes(pattern),
+            (ContentBoundary::Line, true, false) if self.line_count == MatchingLineCount::Range => {
+                Predicate::MatchingLineRange {
+                    minimum: self.min_lines.unwrap_or(1),
+                    maximum: self.max_lines.unwrap_or(1),
+                    pattern,
+                }
+            }
+            (ContentBoundary::Line, true, false) if self.line_count == MatchingLineCount::Maximum => Predicate::MaxMatchingLines {
+                maximum: self.max_lines.unwrap_or(1),
+                pattern,
+            },
+            (ContentBoundary::Line, true, false) => match self.min_lines {
+                Some(minimum) if minimum > 1 => Predicate::MinMatchingLines { minimum, pattern },
+                _ => Predicate::ContentLineRegex(pattern),
+            },
+            (ContentBoundary::Line, true, true) => Predicate::ContentLineRegexExcludes(pattern),
+        }
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let word = ui.selectable_value(&mut self.boundary, ContentBoundary::Word, "Whole word");
+        let line = ui.selectable_value(&mut self.boundary, ContentBoundary::Line, "Whole line");
+        let mismatch = ui.selectable_value(
+            &mut self.boundary, ContentBoundary::NonMatchingLine, "Any nonmatching line",
+        );
+        let across = ui.selectable_value(&mut self.boundary, ContentBoundary::AcrossLines, "Across lines (regex)");
+        let regex_changed = self.boundary != ContentBoundary::AcrossLines
+            && ui.checkbox(&mut self.regex, "Regular expression").changed();
+        let exclude = ui.add_enabled(
+            self.boundary != ContentBoundary::NonMatchingLine,
+            egui::Checkbox::new(&mut self.exclude, "Exclude files with a match"),
+        );
+        let count_changed = if self.boundary == ContentBoundary::Line && self.regex && !self.exclude {
+            let mut changed = false;
+            for (label, mode) in [
+                ("At least", MatchingLineCount::Minimum),
+                ("At most", MatchingLineCount::Maximum),
+                ("Between", MatchingLineCount::Range),
+            ] {
+                changed |= ui.selectable_value(&mut self.line_count, mode, label).changed();
+            }
+            if self.line_count != MatchingLineCount::Maximum {
+                let lower = usize::from(self.line_count == MatchingLineCount::Minimum);
+                let label = ui.label("Minimum matching lines");
+                changed |= ui.add(egui::DragValue::new(self.min_lines.get_or_insert(1)).range(lower..=usize::MAX))
+                    .labelled_by(label.id).changed();
+            }
+            if self.line_count != MatchingLineCount::Minimum {
+                let label = ui.label("Maximum matching lines");
+                changed |= ui.add(egui::DragValue::new(self.max_lines.get_or_insert(1)).range(0..=usize::MAX))
+                    .labelled_by(label.id).changed();
+            }
+            changed
+        } else {
+            false
+        };
+        let label = ui.label(if self.regex || self.boundary == ContentBoundary::AcrossLines { "Pattern" } else { "Text" });
+        let input = ui.add(egui::TextEdit::singleline(&mut self.pattern).desired_width(220.0))
+            .labelled_by(label.id);
+        if count_changed || word.changed() || line.changed() || mismatch.changed() || across.changed() || regex_changed || exclude.changed() || input.changed() {
+            self.error = None;
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        let can_add = !self.pattern.is_empty()
+            || (!self.regex && matches!(self.boundary, ContentBoundary::Line | ContentBoundary::NonMatchingLine));
+        ui.add_enabled(can_add, egui::Button::new("Add condition")).clicked()
+    }
+}
+
+const ENTRY_TYPE_CHOICES: &[(&str, crate::query::TypeCondition)] = {
+    use crate::query::{SpecialFileType, TypeCondition};
+    use crate::selection_summary::Kind;
+
+    &[
+        ("Files", TypeCondition::File),
+        ("Regular files", TypeCondition::Regular),
+        ("Folders", TypeCondition::Kind(Kind::Folder)),
+        ("Symbolic links", TypeCondition::Symlink),
+        ("Broken symbolic links", TypeCondition::BrokenSymlink),
+        ("Empty files and folders", TypeCondition::Empty),
+        ("Executable files", TypeCondition::Executable),
+        ("Named pipes (FIFOs)", TypeCondition::Special(SpecialFileType::Fifo)),
+        ("Sockets", TypeCondition::Special(SpecialFileType::Socket)),
+        ("Block devices", TypeCondition::Special(SpecialFileType::BlockDevice)),
+        ("Character devices", TypeCondition::Special(SpecialFileType::CharDevice)),
+    ]
+};
 
 impl FindCopyFormat {
     fn label(self) -> &'static str {
         match self {
             Self::Paths => "Full paths",
             Self::Names => "Names",
+            Self::ExactNameList => "Exact name list",
             Self::ShellArguments => "Shell arguments",
             Self::DetailsCsv => "Details (CSV)",
+            Self::DetailsTsv => "Details (TSV)",
+            Self::DetailsMarkdown => "Details (Markdown)",
             Self::DetailsJson => "Report (JSON)",
+            Self::DetailsJsonLines => "Report (JSON Lines)",
             Self::FileUrls => "File URLs",
+            Self::MarkdownLinks => "Markdown links",
             Self::NamesWithoutExtension => "Names (no extension)",
             Self::ParentFolders => "Parent folders",
             Self::RelativePaths => "Relative paths",
+            Self::MatchLocations => "Match locations",
+            Self::MatchExcerpts => "Match excerpts",
+            Self::MatchText => "Matched text",
+            Self::UniqueMatchText => "Unique matched text",
+            Self::MatchTextCounts => "Matched text counts (CSV)",
+            Self::MatchDetailsCsv => "Match details (CSV)",
+            Self::MatchOccurrencesCsv => "Match occurrences (CSV)",
+            Self::VimQuickfix => "Vim quickfix (JSON)",
+            Self::CustomTemplate => "Custom template",
         }
     }
+    fn suggested_filename(self) -> &'static str {
+        match self {
+            Self::DetailsCsv => "search-results.csv",
+            Self::DetailsTsv => "search-results.tsv",
+            Self::DetailsMarkdown => "search-results.md",
+            Self::MarkdownLinks => "search-links.md",
+            Self::DetailsJson => "search-results.json",
+            Self::DetailsJsonLines => "search-results.jsonl",
+            Self::VimQuickfix => "search-quickfix.json",
+            Self::MatchExcerpts => "search-excerpts.txt",
+            Self::MatchText => "search-matches.txt",
+            Self::UniqueMatchText => "unique-search-matches.txt",
+            Self::MatchTextCounts => "search-match-counts.csv",
+            Self::MatchDetailsCsv => "search-match-details.csv",
+            Self::MatchOccurrencesCsv => "search-occurrences.csv",
+            _ => "search-results.txt",
+        }
+    }
+
     fn noun(self) -> &'static str {
         match self {
             Self::Paths => "paths",
-            Self::Names => "names",
+            Self::Names | Self::ExactNameList => "names",
             Self::ShellArguments => "shell arguments",
             Self::DetailsCsv => "CSV rows",
+            Self::DetailsTsv => "TSV rows",
+            Self::DetailsMarkdown => "Markdown table",
             Self::DetailsJson => "JSON report",
+            Self::DetailsJsonLines => "JSON Lines report",
             Self::FileUrls => "file URLs",
+            Self::MarkdownLinks => "Markdown links",
             Self::NamesWithoutExtension => "names",
             Self::ParentFolders => "folders",
             Self::RelativePaths => "relative paths",
+            Self::MatchLocations => "match locations",
+            Self::MatchExcerpts => "match excerpts",
+            Self::MatchText => "matched text snippets",
+            Self::UniqueMatchText => "unique matched text snippets",
+            Self::MatchTextCounts => "matched text count rows",
+            Self::MatchDetailsCsv => "match detail rows",
+            Self::MatchOccurrencesCsv => "match occurrences",
+            Self::VimQuickfix => "quickfix entries",
+            Self::CustomTemplate => "formatted results",
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchDate {
+    Modified,
+    Created,
+    Accessed,
+    Changed,
+}
+
+impl SearchDate {
+    fn fields(self, query: &crate::query::Query) -> (String, String) {
+        use crate::query::Predicate;
+
+        let mut after = None;
+        let mut before = None;
+        for predicate in &query.predicates {
+            let (is_after, value) = match (self, predicate) {
+                (Self::Modified, Predicate::ModifiedAfter(value))
+                | (Self::Created, Predicate::CreatedAfter(value))
+                | (Self::Accessed, Predicate::AccessedAfter(value))
+                | (Self::Changed, Predicate::ChangedAfter(value)) => (true, value),
+                (Self::Modified, Predicate::ModifiedBefore(value))
+                | (Self::Created, Predicate::CreatedBefore(value))
+                | (Self::Accessed, Predicate::AccessedBefore(value))
+                | (Self::Changed, Predicate::ChangedBefore(value)) => (false, value),
+                _ => continue,
+            };
+            let Ok(time) = crate::query::parse_search_time(value) else {
+                continue;
+            };
+            if is_after {
+                if after.as_ref().is_none_or(|(previous, _)| time > *previous) {
+                    after = Some((time, value.clone()));
+                }
+            } else if before.as_ref().is_none_or(|(previous, _)| time < *previous) {
+                before = Some((time, value.clone()));
+            }
+        }
+        (
+            after.map_or_else(String::new, |(_, value)| value),
+            before.map_or_else(String::new, |(_, value)| value),
+        )
+    }
+
+    fn predicate(self, after: bool, value: String) -> crate::query::Predicate {
+        use crate::query::Predicate;
+
+        match (self, after) {
+            (Self::Modified, true) => Predicate::ModifiedAfter(value),
+            (Self::Modified, false) => Predicate::ModifiedBefore(value),
+            (Self::Created, true) => Predicate::CreatedAfter(value),
+            (Self::Created, false) => Predicate::CreatedBefore(value),
+            (Self::Accessed, true) => Predicate::AccessedAfter(value),
+            (Self::Accessed, false) => Predicate::AccessedBefore(value),
+            (Self::Changed, true) => Predicate::ChangedAfter(value),
+            (Self::Changed, false) => Predicate::ChangedBefore(value),
+        }
+    }
+}
+
+fn date_bounds(
+    field: SearchDate,
+    after: &str,
+    before: &str,
+) -> Result<Vec<crate::query::Predicate>, String> {
+    use crate::query::parse_search_time;
+
+    let after = after.trim();
+    let before = before.trim();
+    let mut bounds = Vec::new();
+    let mut start = None;
+    if !after.is_empty() {
+        start = Some(parse_search_time(after).map_err(|error| error.to_string())?);
+        bounds.push(field.predicate(true, after.to_owned()));
+    }
+    if !before.is_empty() {
+        let end = parse_search_time(before).map_err(|error| error.to_string())?;
+        if start.is_some_and(|start| start >= end) {
+            return Err("The after date must be earlier than the before date".into());
+        }
+        bounds.push(field.predicate(false, before.to_owned()));
+    }
+    Ok(bounds)
+}
+
+fn name_masks(include: &str, exclude: &str) -> Result<Vec<crate::query::Predicate>, String> {
+    use crate::query::{MatchMode, Predicate, Query};
+
+    let mut predicates = Vec::new();
+    predicates.extend(
+        include
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| Predicate::NameGlob(line.to_owned())),
+    );
+    predicates.extend(
+        exclude
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| Predicate::ExcludeFileGlob(line.to_owned())),
+    );
+    Query {
+        predicates: predicates.clone(),
+        mode: MatchMode::Exact,
+    }
+    .validate()
+    .map_err(|error| error.to_string())?;
+    Ok(predicates)
+}
+
+fn parse_exact_search_names(input: &str) -> Result<Vec<String>, String> {
+    let names = crate::name_list::parse(input)?;
+    if names.len() > crate::query::MAX_ALTERNATIVE_TERMS {
+        return Err("Enter at most 64 distinct names".into());
+    }
+    let mut names: Vec<_> = names.into_iter().map(str::to_owned).collect();
+    names.sort_unstable();
+    Ok(names)
+}
+
+fn directory_masks(input: &str) -> Result<Vec<crate::query::Predicate>, String> {
+    input
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            crate::query::compile_directory_mask(line, false).map_err(|error| error.to_string())?;
+            Ok(crate::query::Predicate::ExcludeDirGlob(line.to_owned()))
+        })
+        .collect()
 }
 
 const AUTO_RUN_DELAY: f64 = 0.25;
@@ -248,6 +569,7 @@ impl App {
         String,
         crate::query::MatchMode,
         PathBuf,
+        Option<usize>,
         crate::search::SearchSummary,
     )> {
         let (events, disconnected) = self
@@ -295,8 +617,12 @@ impl App {
                         state.matched = summary.matched;
                         state.elapsed = summary.elapsed;
                         state.truncated = summary.truncated;
+                        state.stopped_early = summary.stopped_early;
                         state.content_skipped = summary.content_skipped;
                         state.archive_error = summary.archive_error.clone();
+                        state.ignore_error = summary.ignore_error.clone();
+                        state.ignored_path_examples = summary.ignored_path_examples.clone();
+                        state.filesystem_errors = summary.filesystem_errors.clone();
                         state.result_complete = !summary.cancelled;
                         state.run = None;
                         if !summary.cancelled {
@@ -305,7 +631,8 @@ impl App {
                                 state.mode,
                                 state.root.clone(),
                             ));
-                            history_record = Some((expression, mode, root, summary));
+                            history_record =
+                                Some((expression, mode, root, state.applied_result_limit, summary));
                         }
                     }
                     _ => {}
@@ -324,6 +651,9 @@ impl App {
         let Some(state) = self.ui.modals.find.as_ref() else {
             return;
         };
+        let limit = state
+            .result_limit
+            .clamp(1, crate::search::DEFAULT_RESULT_CAP);
         let query = match state.build_query() {
             Ok(query) => query,
             Err(error) => {
@@ -341,19 +671,24 @@ impl App {
                 // The old hits, counters and status belong to a different
                 // root; showing them next to this error would contradict it.
                 state.results.clear();
-                state.hidden_results.clear();
+                state.restore_hidden_results();
                 state.clear_result_selection();
                 state.result_action_error = None;
                 state.stable_order.clear();
                 state.last_query = None;
+                state.applied_result_limit = None;
                 state.ran = false;
                 state.result_complete = false;
                 state.scanned = 0;
                 state.matched = 0;
                 state.elapsed = std::time::Duration::ZERO;
                 state.truncated = false;
+                state.stopped_early = false;
                 state.content_skipped = 0;
                 state.archive_error = None;
+                state.ignore_error = None;
+                state.ignored_path_examples.clear();
+                state.filesystem_errors = Default::default();
                 state.explanation_open = None;
                 state.error = Some(error);
                 state.pending_rerun = false;
@@ -370,11 +705,16 @@ impl App {
         } else {
             Vec::new()
         };
+        let use_index = !query.requires_live_search();
+        if !use_index && let Some(state) = self.ui.modals.find.as_mut() {
+            state.index_rerun_after_build = false;
+        }
         let index_status = self.content_index.status(&root);
         // A refused index build is reported even though the search still runs
         // (as a plain walk), so starting the search must not hide it.
         let mut index_refusal = None;
-        if index_status.enabled
+        if use_index
+            && index_status.enabled
             && matches!(
                 index_status.phase,
                 crate::content_index::IndexPhase::Missing | crate::content_index::IndexPhase::Error
@@ -391,9 +731,7 @@ impl App {
                 ));
             }
         }
-        let index = self
-            .content_index
-            .is_enabled(&root)
+        let index = (use_index && index_status.enabled)
             .then(|| self.content_index.snapshot(&root))
             .flatten();
         let repaint = ctx.clone();
@@ -407,32 +745,20 @@ impl App {
             Some(std::mem::take(&mut state.archive_password))
         });
         let run_result = match (index, password) {
-            (Some(index), Some(password)) => {
-                self.search_engine.start_indexed_with_archive_password(
-                    index,
-                    query,
-                    crate::search::DEFAULT_RESULT_CAP,
-                    notify,
-                    Some(password),
-                )
-            }
+            (Some(index), Some(password)) => self
+                .search_engine
+                .start_indexed_with_archive_password(index, query, limit, notify, Some(password)),
             (None, Some(password)) => self.search_engine.start_with_archive_password(
                 root,
                 query,
-                crate::search::DEFAULT_RESULT_CAP,
+                limit,
                 notify,
                 Some(password),
             ),
-            (Some(index), None) => self.search_engine.start_indexed(
-                index,
-                query,
-                crate::search::DEFAULT_RESULT_CAP,
-                notify,
-            ),
-            (None, None) => {
-                self.search_engine
-                    .start(root, query, crate::search::DEFAULT_RESULT_CAP, notify)
-            }
+            (Some(index), None) => self
+                .search_engine
+                .start_indexed(index, query, limit, notify),
+            (None, None) => self.search_engine.start(root, query, limit, notify),
         };
         let run = match run_result {
             Ok(run) => run,
@@ -452,19 +778,24 @@ impl App {
             state.run = Some(run);
             state.search_source = search_source;
             state.results.clear();
-            state.hidden_results.clear();
+            state.restore_hidden_results();
             state.clear_result_selection();
             state.result_action_error = None;
             state.stable_order = previous;
             state.last_query = Some(query_key);
+            state.applied_result_limit = Some(limit);
             state.ran = true;
             state.result_complete = false;
             state.scanned = 0;
             state.matched = 0;
             state.elapsed = std::time::Duration::ZERO;
             state.truncated = false;
+            state.stopped_early = false;
             state.content_skipped = 0;
             state.archive_error = None;
+            state.ignore_error = None;
+            state.ignored_path_examples.clear();
+            state.filesystem_errors = Default::default();
             state.error = index_refusal;
             state.pending_rerun = false;
             state.explanation_open = None;
@@ -480,7 +811,7 @@ impl App {
                 state.result_complete = false;
             }
             state.run = None;
-            state.pending_rerun = true;
+            state.pending_rerun = state.auto_search;
             state.last_edit_at = ctx.input(|input| input.time);
             state.error = None;
             state.highlighted_result = None;
@@ -490,8 +821,12 @@ impl App {
     }
 
     pub(crate) fn open_find(&mut self, ctx: &egui::Context) {
-        self.search_engine.cancel();
         let root = self.ws.active_panel_ref().current_path.clone();
+        self.open_find_at(ctx, root);
+    }
+
+    pub(super) fn open_find_at(&mut self, ctx: &egui::Context, root: PathBuf) {
+        self.search_engine.cancel();
         let index_exclusions =
             format_index_exclusions(&root, &self.content_index.exclusions(&root));
         self.ui.modals.find = Some(FindState {
@@ -500,6 +835,33 @@ impl App {
             ..Default::default()
         });
         Self::mark_modal_opened(ctx, UiModal::Find);
+    }
+
+    pub(crate) fn find_with_active_filter(&mut self, ctx: &egui::Context, recursive: bool) {
+        let panel = self.ws.active_panel_ref();
+        let mut query = crate::query::from_panel_filter(panel.search_query(), &panel.facets());
+        if query.predicates.is_empty() {
+            return;
+        }
+        query
+            .predicates
+            .push(crate::query::Predicate::Hidden(if panel.show_hidden() {
+                crate::query::HiddenMode::Include
+            } else {
+                crate::query::HiddenMode::Exclude
+            }));
+        if !recursive {
+            query.predicates.push(crate::query::Predicate::MaxDepth(1));
+            query
+                .predicates
+                .push(crate::query::Predicate::SearchArchives(false));
+        }
+        self.open_find(ctx);
+        if let Some(state) = self.ui.modals.find.as_mut() {
+            state.mode = query.mode;
+            state.expression = query.to_expression();
+        }
+        self.begin_find_search(ctx);
     }
 
     pub(crate) fn open_identity_find(
@@ -519,7 +881,44 @@ impl App {
         self.begin_find_search(ctx);
     }
 
+    fn poll_find_export(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(receiver) = &self.find_export_receiver else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("The report writer stopped unexpectedly".into()),
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+        };
+        self.find_export_receiver = None;
+        match result {
+            Ok((path, count)) => {
+                if self.ui.modals.find.is_none() {
+                    self.toast(
+                        ctx,
+                        crate::toasts::ToastKind::Info,
+                        format!("Saved {count} entries to {}", path.display()),
+                        false,
+                    );
+                }
+                self.last_find_export = Some((path, count));
+            }
+            Err(error) => {
+                if let Some(state) = self.ui.modals.find.as_mut() {
+                    state.result_action_error = Some(error);
+                } else {
+                    self.toast(ctx, crate::toasts::ToastKind::Error, error, false);
+                }
+            }
+        }
+    }
+
     pub(crate) fn show_find_dialog(&mut self, ctx: &egui::Context) {
+        self.poll_find_export(ctx);
         let escape_requested = self.take_modal_escape(crate::accessibility::ModalSurface::Find);
         if self.ui.modals.find.is_none() {
             return;
@@ -550,6 +949,7 @@ impl App {
         }
 
         let t = self.colors;
+        let workload = &self.workload;
         let history = self.search_history.entries.clone();
         let index_root = self.ui.modals.find.as_ref().unwrap().root.clone();
         let index_status = self.content_index.status(&index_root);
@@ -576,20 +976,20 @@ impl App {
         let mut run_now = rerun_on_fresh_index;
         let mut edited = false;
         let mut save = false;
-        let mut reveal = None;
-        let mut open_path = None;
-        let mut open_tab = None;
-        let mut open_selected_tabs = None;
-        let mut copy_result_paths = None;
         let tab_side = self.ws.active;
+        let mut result_actions = results::ResultActions::default();
+        let mut result_mask_preset_changed = false;
+        let mut save_results = None;
+        let mut copy_report_path = None;
+        let mut copy_applied_query = None;
+        let mut copy_filesystem_errors = None;
+        let mut reveal_ignore_file = None;
+        let mut copy_ignore_location = None;
+        let mut restore_applied_search = false;
         let mut replay = None;
+        let mut edit_history_only = false;
         let mut remove_predicate = None;
         let mut root_change = None;
-        let mut explanation_change = None;
-        let mut hide_result = None;
-        let mut hide_selected_results = false;
-        let mut select_result = None;
-        let mut context_select_only = None;
         let mut index_enabled_change = None;
         let mut index_rebuild = false;
         let mut index_apply_exclusions = false;
@@ -660,7 +1060,7 @@ impl App {
                             .desired_width(f32::INFINITY)
                             .hint_text("Search files...")
                             .margin(egui::vec2(8.0, 7.0)),
-                    ).on_hover_text("Use case:sensitive to distinguish letter case. Find empty files: type:file size:=0. Find links with missing targets: type:broken-link. Numeric ownership: uid:501 gid:!20. Filesystem identity: device:16777230 inode:12345. Immediate parent: parent:\"/absolute/folder\"\nMetadata/status change time (Unix ctime): changed-after:2026-01-01 changed-before:2026-02-01. Creation time: created-after:2026-01-01 created-before:2026-02-01. Access time: accessed-after:2026-01-01 accessed-before:2026-02-01 (strict boundaries; UTC dates or RFC 3339 with offset). Hard-link counts: links:>1 or links:2..4 (regular files only). Allocated disk space: allocated:>1MB. Combine conditions: glob:report-*.pdf ext:pdf archives:off exclude:*.bak depth:<=2 path:reports content:revenue notcontent:draft. glob: matches the whole name using * and ?; quote values containing spaces.");
+                    ).on_hover_text("Use case:sensitive to distinguish letter case. Find empty files: type:file size:=0. Find links with missing targets: type:broken-link. Ownership: owner:alice:staff, owner::staff, uid:501 gid:!20. Filesystem identity: device:16777230 inode:12345. Immediate parent: parent:\"/absolute/folder\"\nMetadata/status change time (Unix ctime): changed-after:2026-01-01 changed-before:2026-02-01. Creation time: created-after:2026-01-01 created-before:2026-02-01. Access time: accessed-after:2026-01-01 accessed-before:2026-02-01 (strict boundaries; UTC dates or RFC 3339 with offset). Hard-link counts: links:>1 or links:2..4 (regular files only). Allocated disk space: allocated:>1MB. Combine conditions: glob:report-*.pdf ext:pdf archives:off exclude:*.bak depth:<=2 path:reports content:revenue notcontent:draft. Whole-line regex: contentlineregex:ERROR-[0-9]+. Across lines: contentregex:(?s)BEGIN.*END. Whole-word regex: contentwordregex:ERR[0-9]+ or notcontentwordregex:ERR[0-9]+. glob: matches the whole name using * and ?. Skip folders containing a marker with ignore-contain:.nosearch. Use pathglob:src/**/*.rs for paths relative to the search folder and notpathglob:**/test_*.rs to exclude paths. Use pathexact:\"src/main.rs\" for an exact path. Use fullpath: or notfullpath: to match the absolute path, including the search folder. Use fullpathglob:**/Projects/**/*.rs for an absolute-path mask. Quote values containing spaces.");
                     #[cfg(feature = "visual-qa")]
                     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("find-query-input"), response.rect));
                     #[cfg(feature = "visual-qa")]
@@ -706,18 +1106,29 @@ impl App {
                         response.request_focus();
                         ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
                     }
+                    let (group, pivot) = state.result_group.resolve(state.time_pivot, state.result_sort.field);
+                    if response.has_focus()
+                        && (group != crate::search_order::Group::None || pivot != crate::search::TimePivot::None)
+                    {
+                        for (key, forward) in [(egui::Key::PageUp, false), (egui::Key::PageDown, true)] {
+                            if ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, key)) {
+                                state.jump_to_adjacent_result_group(SystemTime::now(), forward);
+                                response.request_focus();
+                            }
+                        }
+                    }
                     let background_enter = response.has_focus()
                         && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
                     if background_enter {
                         if let Some(path) = state.highlighted_result_target(SystemTime::now()) {
-                            open_tab = Some((tab_side, path));
+                            result_actions.open_tab = Some((tab_side, path));
                         }
                         response.request_focus();
                     } else if response.lost_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter))
                     {
                         if state.highlighted_result.is_some() {
-                            reveal = state.highlighted_result_target(SystemTime::now());
+                            result_actions.reveal = state.highlighted_result_target(SystemTime::now());
                         } else {
                             run_now = true;
                         }
@@ -733,6 +1144,16 @@ impl App {
                                 .changed();
                         }
                         ui.separator();
+                        if ui.checkbox(&mut state.auto_search, "Auto search")
+                            .on_hover_text("Search automatically after editing the query")
+                            .changed()
+                        {
+                            if state.auto_search {
+                                edited = true;
+                            } else {
+                                state.pending_rerun = false;
+                            }
+                        }
                         if ui.selectable_label(state.history_open, "History").clicked() {
                             state.history_open = !state.history_open;
                         }
@@ -773,6 +1194,813 @@ impl App {
                                 run_now = true;
                             }
                         });
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!state.expression.is_empty(), egui::Button::new("Clear query"))
+                            .on_hover_text("Remove all query terms and filters")
+                            .clicked()
+                        {
+                            state.expression.clear();
+                            edited = true;
+                            ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                        }
+                        for (label, exclude) in [("Exact names", false), ("Exclude exact names", true)] {
+                            ui.menu_button(label, |ui| {
+                                let id = ui.id().with(("exact-search-names", exclude));
+                                let mut input = match state.exact_search_names_text(exclude) {
+                                    Ok(current) => ui.ctx().data(|data| data.get_temp::<String>(id)).unwrap_or(current),
+                                    Err(error) => {
+                                        ui.colored_label(t.accent_red, error);
+                                        return;
+                                    }
+                                };
+                                if let Some(loaded) = state.exact_name_imports[usize::from(exclude)]
+                                    .controls(ui, workload, &state.root)
+                                {
+                                    input = loaded;
+                                }
+                                ui.label("Paste one filename per line");
+                                ui.add(egui::TextEdit::multiline(&mut input).desired_rows(4));
+                                let parsed = parse_exact_search_names(&input);
+                                if let Err(error) = &parsed {
+                                    ui.colored_label(t.accent_red, error);
+                                }
+                                let destination = state.exact_name_imports[usize::from(exclude)].save_destination(exclude);
+                                if ui.add_enabled(
+                                    parsed.as_ref().is_ok_and(|names| !names.is_empty())
+                                        && destination.is_some()
+                                        && self.find_export_receiver.is_none()
+                                        && save_results.is_none(),
+                                    egui::Button::new("Save name list"),
+                                )
+                                .on_hover_text("Save to the file path above. Leave it blank to create a new list in the search folder.")
+                                .clicked()
+                                    && let (Some((path, numbered)), Ok(names)) = (destination, &parsed)
+                                {
+                                    state.result_action_error = None;
+                                    save_results = Some((path, names.join("\n").into_bytes(), names.len(), numbered));
+                                }
+                                if ui.add_enabled(parsed.is_ok(), egui::Button::new("Apply exact names")).clicked()
+                                    && let Ok(names) = parsed
+                                {
+                                    match state.set_exact_search_names(names, exclude) {
+                                        Ok(changed) => {
+                                            edited |= changed;
+                                            state.result_action_error = None;
+                                            ui.ctx().data_mut(|data| data.remove::<String>(id));
+                                            ui.close();
+                                            return;
+                                        }
+                                        Err(error) => state.result_action_error = Some(error),
+                                    }
+                                }
+                                ui.ctx().data_mut(|data| data.insert_temp(id, input));
+                            });
+                        }
+                        for (label, exclude) in [("Exact paths", false), ("Exclude exact paths", true)] {
+                            ui.menu_button(label, |ui| {
+                                let id = ui.id().with(("exact-search-paths", exclude, &state.root, &state.expression));
+                                let current = match state.exact_search_paths_text(exclude) {
+                                    Ok(text) => text,
+                                    Err(error) => {
+                                        ui.colored_label(t.accent_red, error);
+                                        return;
+                                    }
+                                };
+                                type Draft = (String, Option<String>);
+                                let mut draft = ui.ctx().data(|data| data.get_temp::<Draft>(id))
+                                    .unwrap_or((current, None));
+                                let label = ui.label("One exact path per line");
+                                let input = ui.add(egui::TextEdit::multiline(&mut draft.0)
+                                    .desired_rows(4).hint_text("Folder/report.txt")).labelled_by(label.id);
+                                if input.changed() {
+                                    draft.1 = None;
+                                }
+                                if ui.button("Apply exact paths")
+                                    .on_hover_text("Use / between path components. Relative paths start at the search folder. Clear the field to remove this list.")
+                                    .clicked()
+                                {
+                                    match state.set_exact_search_paths_text(&draft.0, exclude) {
+                                        Ok(changed) => {
+                                            edited |= changed;
+                                            ui.ctx().data_mut(|data| data.remove::<Draft>(id));
+                                            ui.close();
+                                            return;
+                                        }
+                                        Err(error) => draft.1 = Some(error),
+                                    }
+                                }
+                                if let Some(error) = &draft.1 {
+                                    ui.colored_label(t.accent_red, error);
+                                }
+                                if input.changed() || draft.1.is_some() {
+                                    ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                                }
+                            });
+                        }
+                        ui.menu_button("Match file contents", |ui| {
+                            if state.content_condition.controls(ui) {
+                                let condition = state.content_condition.predicate();
+                                match state.add_content_condition(condition) {
+                                    Ok(changed) => {
+                                        edited |= changed;
+                                        state.content_condition.pattern.clear();
+                                        state.content_condition.error = None;
+                                        ui.close();
+                                    }
+                                    Err(error) => state.content_condition.error = Some(error),
+                                }
+                            }
+                        });
+                        ui.menu_button("Name and folder masks", |ui| {
+                            let id = ui.id().with("name-masks");
+                            let Ok(current) = state.name_mask_fields() else {
+                                ui.label("Edit masks containing line breaks in the query field");
+                                return;
+                            };
+                            let mut masks = ui.ctx().data(|data| data.get_temp::<(String, String, String)>(id)).unwrap_or(current);
+                            ui.label("Include names (match every line)");
+                            ui.add(egui::TextEdit::multiline(&mut masks.0).desired_rows(2).hint_text("e.g. *.pdf"));
+                            ui.label("Exclude file names (match any line)");
+                            ui.add(egui::TextEdit::multiline(&mut masks.1).desired_rows(2).hint_text("e.g. draft-*"));
+                            ui.label("Exclude folders (match any line)");
+                            ui.add(egui::TextEdit::multiline(&mut masks.2).desired_rows(2).hint_text("e.g. node_modules"));
+                            let parsed = name_masks(&masks.0, &masks.1).and_then(|mut predicates| {
+                                predicates.extend(directory_masks(&masks.2)?);
+                                Ok(predicates)
+                            });
+                            if let Err(error) = &parsed {
+                                ui.colored_label(t.accent_red, error);
+                            }
+                            if ui.add_enabled(parsed.is_ok(), egui::Button::new("Apply masks")).clicked()
+                                && let Ok(predicates) = parsed
+                            {
+                                edited |= state.set_search_name_masks(predicates);
+                                ui.ctx().data_mut(|data| data.remove::<(String, String, String)>(id));
+                                ui.close();
+                            } else {
+                                ui.ctx().data_mut(|data| data.insert_temp(id, masks));
+                            }
+                        });
+                        ui.menu_button("Folder markers", |ui| {
+                            let id = ui.id().with(("folder-markers", &state.root, &state.expression));
+                            let current = match state.folder_marker_text() {
+                                Ok(text) => text,
+                                Err(error) => {
+                                    ui.colored_label(t.accent_red, error);
+                                    return;
+                                }
+                            };
+                            type Draft = (String, Option<String>);
+                            let mut draft = ui.ctx().data(|data| data.get_temp::<Draft>(id))
+                                .unwrap_or((current, None));
+                            let label = ui.label("Skip folders containing any of these names");
+                            let input = ui.add(egui::TextEdit::multiline(&mut draft.0)
+                                .desired_rows(3).hint_text(".nosearch")).labelled_by(label.id);
+                            if input.changed() {
+                                draft.1 = None;
+                            }
+                            if ui.button("Apply folder markers")
+                                .on_hover_text("Enter one exact file or folder name per line. Clear the field to remove the markers.")
+                                .clicked()
+                            {
+                                match state.set_folder_markers(&draft.0) {
+                                    Ok(changed) => {
+                                        edited |= changed;
+                                        ui.ctx().data_mut(|data| data.remove::<Draft>(id));
+                                        ui.close();
+                                        return;
+                                    }
+                                    Err(error) => draft.1 = Some(error),
+                                }
+                            }
+                            if let Some(error) = &draft.1 {
+                                ui.colored_label(t.accent_red, error);
+                            }
+                            if input.changed() || draft.1.is_some() {
+                                ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                            }
+                        });
+                        ui.menu_button("Path masks", |ui| {
+                            let scope_id = ui.id().with("path-mask-scope");
+                            let mut full = ui.ctx().data(|data| data.get_temp::<bool>(scope_id)).unwrap_or_default();
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut full, false, "Relative path");
+                                ui.selectable_value(&mut full, true, "Absolute path");
+                            });
+                            ui.ctx().data_mut(|data| data.insert_temp(scope_id, full));
+                            let mode_id = ui.id().with("path-mask-case-mode");
+                            let mut ignore_case = ui.ctx().data(|data| data.get_temp::<bool>(mode_id)).unwrap_or_default();
+                            if ui.checkbox(&mut ignore_case, "Ignore case in these masks").changed() {
+                                ui.ctx().data_mut(|data| data.insert_temp(mode_id, ignore_case));
+                            }
+                            let id = ui.id().with(("path-masks", &state.root, &state.expression, ignore_case, full));
+                            let (include, exclude) = match state.path_mask_fields(ignore_case, full) {
+                                Ok(fields) => fields,
+                                Err(error) => {
+                                    ui.colored_label(t.accent_red, error);
+                                    return;
+                                }
+                            };
+                            type Draft = (String, String, Option<String>);
+                            let mut draft = ui.ctx().data(|data| data.get_temp::<Draft>(id))
+                                .unwrap_or((include, exclude, None));
+                            let label = ui.label("Include paths (match every line)");
+                            let include = ui.add(egui::TextEdit::multiline(&mut draft.0)
+                                .desired_rows(2).hint_text(if full { "**/Projects/**/*.rs" } else { "src/**/*.rs" })).labelled_by(label.id);
+                            let label = ui.label("Exclude paths (match any line)");
+                            let exclude = ui.add(egui::TextEdit::multiline(&mut draft.1)
+                                .desired_rows(2).hint_text("**/test_*.rs")).labelled_by(label.id);
+                            if include.changed() || exclude.changed() {
+                                draft.2 = None;
+                            }
+                            if ui.button("Apply path masks")
+                                .on_hover_text("Use ** for nested folders. Clear both fields to remove the masks for the selected path and case settings.")
+                                .clicked()
+                            {
+                                match state.set_search_path_masks(&draft.0, &draft.1, ignore_case, full) {
+                                    Ok(changed) => {
+                                        edited |= changed;
+                                        ui.ctx().data_mut(|data| data.remove::<Draft>(id));
+                                        ui.close();
+                                        return;
+                                    }
+                                    Err(error) => draft.2 = Some(error),
+                                }
+                            }
+                            if let Some(error) = &draft.2 {
+                                ui.colored_label(t.accent_red, error);
+                            }
+                            if include.changed() || exclude.changed() || draft.2.is_some() {
+                                ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                            }
+                        });
+                        #[cfg(unix)]
+                        ui.menu_button("File systems", |ui| {
+                            for (label, enabled) in [("Stay on this file system", true), ("Cross mount points", false)] {
+                                if ui.button(label).clicked() {
+                                    edited |= state.set_one_file_system(enabled);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if let Ok(query) = state.build_query() {
+                            let mut follow = query.predicates.contains(&crate::query::Predicate::FollowSymlinks);
+                            if ui.checkbox(&mut follow, "Follow symbolic links")
+                                .on_hover_text("Search linked folders using a live scan. Paths are shown through the link.")
+                                .changed()
+                            {
+                                edited |= state.set_follow_symlinks(follow);
+                            }
+                        }
+                        if let Ok(query) = state.build_query() {
+                            let mut prune = query.predicates.contains(&crate::query::Predicate::PruneMatchingFolders);
+                            if ui.checkbox(&mut prune, "Stop descending into matching folders")
+                                .on_hover_text("Keep each matching folder in the results and skip its descendants during a live search.")
+                                .changed()
+                            {
+                                edited |= state.set_prune_matching_folders(prune);
+                            }
+                        }
+                        #[cfg(unix)]
+                        ui.menu_button("Ownership", |ui| {
+                            let id = ui.id().with("owner-filter");
+                            let (mut value, mut error) = ui.ctx()
+                                .data(|data| data.get_temp::<(String, Option<String>)>(id))
+                                .unwrap_or_default();
+                            let label = ui.label("User or group");
+                            let input = ui.add(egui::TextEdit::singleline(&mut value)
+                                .char_limit(256).hint_text("user:group, user, or :group"))
+                                .labelled_by(label.id)
+                                .on_hover_text("Use names or numeric IDs. Prefix a user or group with ! to exclude it.");
+                            if input.changed() {
+                                error = None;
+                            }
+                            let enter = input.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                            if (ui.add_enabled(!value.trim().is_empty(), egui::Button::new("Add ownership filter")).clicked() || enter)
+                                && !value.trim().is_empty()
+                            {
+                                match state.add_owner_filter(value.trim()) {
+                                    Ok(changed) => {
+                                        edited |= changed;
+                                        ui.ctx().data_mut(|data| data.remove::<(String, Option<String>)>(id));
+                                        ui.close();
+                                        return;
+                                    }
+                                    Err(message) => error = Some(message),
+                                }
+                            }
+                            if let Some(error) = &error {
+                                ui.colored_label(t.accent_red, error);
+                            }
+                            ui.ctx().data_mut(|data| data.insert_temp(id, (value, error)));
+                        });
+                        ui.menu_button("Search depth", |ui| {
+                            for (label, depth) in [
+                                ("This folder only", Some(1)),
+                                ("Up to 2 levels", Some(2)),
+                                ("Up to 3 levels", Some(3)),
+                                ("Any depth", None),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    edited |= state.set_search_depth(depth.map(crate::query::Predicate::MaxDepth));
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            let id = ui.id().with("custom-depth");
+                            let mut custom = ui.ctx().data(|data| data.get_temp::<String>(id)).unwrap_or_default();
+                            ui.add(egui::TextEdit::singleline(&mut custom).hint_text("e.g. 2 or 2..5"));
+                            let parsed = crate::query::parse_depth(custom.trim());
+                            if let Err(error) = &parsed
+                                && !custom.trim().is_empty()
+                            {
+                                ui.colored_label(t.accent_red, *error);
+                            }
+                            if ui.add_enabled(parsed.is_ok(), egui::Button::new("Apply custom depth")).clicked()
+                                && let Ok(bounds) = parsed
+                            {
+                                edited |= state.set_search_depth(bounds);
+                                ui.ctx().data_mut(|data| data.remove::<String>(id));
+                                ui.close();
+                            } else {
+                                ui.ctx().data_mut(|data| data.insert_temp(id, custom));
+                            }
+                        });
+                        ui.menu_button("Size", |ui| {
+                            use crate::query::Predicate;
+
+                            for (label, bound) in [
+                                ("Any size", None),
+                                ("Zero bytes", Some(Predicate::MaxSize(0))),
+                                ("Up to 1 MiB", Some(Predicate::MaxSize(1 << 20))),
+                                ("At least 100 MiB", Some(Predicate::MinSize(100 << 20))),
+                                ("At least 1 GiB", Some(Predicate::MinSize(1 << 30))),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    edited |= state.set_search_size(bound);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            let id = ui.id().with("custom-size");
+                            let mut custom = ui.ctx().data(|data| data.get_temp::<String>(id)).unwrap_or_default();
+                            ui.add(egui::TextEdit::singleline(&mut custom).hint_text("e.g. 10MiB..200MiB"));
+                            let parsed = crate::query::parse_size(custom.trim());
+                            if let Err(error) = &parsed
+                                && !custom.trim().is_empty()
+                            {
+                                ui.colored_label(t.accent_red, *error);
+                            }
+                            if ui.add_enabled(parsed.is_ok(), egui::Button::new("Apply custom size")).clicked()
+                                && let Ok(bounds) = parsed
+                            {
+                                edited |= state.set_search_size(bounds);
+                                ui.ctx().data_mut(|data| data.remove::<String>(id));
+                                ui.close();
+                            } else {
+                                ui.ctx().data_mut(|data| data.insert_temp(id, custom));
+                            }
+                        });
+                        for (label, field) in [
+                            ("Modified", SearchDate::Modified),
+                            ("Created", SearchDate::Created),
+                            ("Accessed", SearchDate::Accessed),
+                            ("Metadata changed", SearchDate::Changed),
+                        ] {
+                        ui.menu_button(label, |ui| {
+                            if field == SearchDate::Modified {
+                            for (label, seconds) in [
+                                ("Any modification date", None),
+                                ("Last hour", Some(3_600)),
+                                ("Last 24 hours", Some(86_400)),
+                                ("Last 7 days", Some(7 * 86_400)),
+                                ("Last 30 days", Some(30 * 86_400)),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    edited |= state.set_modified_within(seconds);
+                                    ui.close();
+                                }
+                            }
+                            let id = ui.id().with("modified-within");
+                            let mut duration = ui.ctx().data(|data| data.get_temp::<String>(id))
+                                .unwrap_or_default();
+                            let label = ui.label("Modified within");
+                            let input = ui.add(egui::TextEdit::singleline(&mut duration)
+                                .hint_text("2h30m")).labelled_by(label.id);
+                            let seconds = crate::query::parse_age_seconds(&duration);
+                            if let Err(error) = seconds
+                                && !duration.trim().is_empty()
+                            {
+                                ui.colored_label(t.accent_red, error);
+                            }
+                            if (ui.add_enabled(seconds.is_ok(), egui::Button::new("Apply duration")).clicked()
+                                || (input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))))
+                                && let Ok(seconds) = seconds
+                            {
+                                edited |= state.set_modified_within(Some(seconds));
+                                ui.ctx().data_mut(|data| data.remove::<String>(id));
+                                ui.close();
+                                return;
+                            }
+                            if input.changed() {
+                                ui.ctx().data_mut(|data| data.insert_temp(id, duration));
+                            }
+                            ui.separator();
+                            } else if ui.button("Any date").clicked() {
+                                edited |= state.set_date_bounds(field, None);
+                                ui.close();
+                            }
+                            let id = ui.id().with("modification-range");
+                            let mut dates = ui.ctx().data(|data| data.get_temp::<(String, String)>(id))
+                                .unwrap_or_else(|| state.build_query().map_or_else(|_| Default::default(), |query| field.fields(&query)));
+                            ui.label("After (exclusive)");
+                            ui.add(egui::TextEdit::singleline(&mut dates.0).hint_text("YYYY-MM-DD or @Unix seconds"));
+                            ui.label("Before (exclusive)");
+                            ui.add(egui::TextEdit::singleline(&mut dates.1).hint_text("YYYY-MM-DD or @Unix seconds"));
+                            let bounds = date_bounds(field, &dates.0, &dates.1);
+                            if let Err(error) = &bounds {
+                                ui.colored_label(t.accent_red, error);
+                            }
+                            if ui.add_enabled(bounds.as_ref().is_ok_and(|bounds| !bounds.is_empty()), egui::Button::new("Apply date range")).clicked()
+                                && let Ok(bounds) = bounds
+                            {
+                                edited |= state.set_date_bounds(field, bounds);
+                                ui.ctx().data_mut(|data| data.remove::<(String, String)>(id));
+                                ui.close();
+                            } else {
+                                ui.ctx().data_mut(|data| data.insert_temp(id, dates));
+                            }
+                        });
+                        }
+                        ui.menu_button("Disk usage", |ui| {
+                            if ui.button("Any disk usage").clicked() {
+                                edited |= state.set_search_allocated(None);
+                                ui.close();
+                            }
+                            let id = ui.id().with("allocated-size");
+                            let mut custom = ui.ctx().data(|data| data.get_temp::<String>(id)).unwrap_or_default();
+                            ui.add(egui::TextEdit::singleline(&mut custom).hint_text("e.g. >=100MiB"));
+                            let parsed = crate::query::parse_allocated(custom.trim());
+                            if let Err(error) = &parsed
+                                && !custom.trim().is_empty()
+                            {
+                                ui.colored_label(t.accent_red, *error);
+                            }
+                            if ui.add_enabled(parsed.is_ok(), egui::Button::new("Apply disk usage")).clicked()
+                                && let Ok(bounds) = parsed
+                            {
+                                edited |= state.set_search_allocated(bounds);
+                                ui.ctx().data_mut(|data| data.remove::<String>(id));
+                                ui.close();
+                            } else {
+                                ui.ctx().data_mut(|data| data.insert_temp(id, custom));
+                            }
+                        });
+                        ui.menu_button("Entry type", |ui| {
+                            use crate::query::Predicate;
+
+                            let Ok(query) = state.build_query() else {
+                                ui.label("Fix the query before changing entry types");
+                                return;
+                            };
+                            let mut kinds = query.predicates.iter().find_map(|predicate| {
+                                if let Predicate::TypesAny(kinds) = predicate {
+                                    Some(kinds.clone())
+                                } else {
+                                    None
+                                }
+                            }).unwrap_or_default();
+                            ui.label("Match any checked type");
+                            let mut changed = false;
+                            for &(label, kind) in ENTRY_TYPE_CHOICES {
+                                let mut checked = kinds.contains(&kind) || query.predicates.contains(&kind.predicate());
+                                if ui.checkbox(&mut checked, label).changed() {
+                                    changed = true;
+                                    if checked && !kinds.contains(&kind) {
+                                        kinds.push(kind);
+                                    } else if !checked {
+                                        kinds.retain(|value| *value != kind);
+                                    }
+                                } else if checked && !kinds.contains(&kind) {
+                                    kinds.push(kind);
+                                }
+                            }
+                            if ui.button("Any type").clicked() {
+                                kinds.clear();
+                                changed = true;
+                                ui.close();
+                            }
+                            if changed {
+                                edited |= state.set_search_types(kinds);
+                            }
+                        });
+                        ui.menu_button("Match case", |ui| {
+                            for (label, sensitive) in [
+                                ("Case insensitive", Some(false)),
+                                ("Case sensitive", Some(true)),
+                                ("Smart case", None),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    edited |= state.set_search_case(sensitive);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.menu_button("Hidden files", |ui| {
+                            use crate::query::HiddenMode;
+
+                            for (label, mode) in [
+                                ("Include hidden files", HiddenMode::Include),
+                                ("Skip hidden files", HiddenMode::Exclude),
+                                ("Only hidden files", HiddenMode::Only),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    edited |= state.set_search_hidden(mode);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.menu_button("Ignore rules", |ui| {
+                            use crate::query::Predicate;
+                            for (label, condition) in [
+                                ("Respect Git ignore rules", Some(Predicate::GitIgnore(true))),
+                                ("Respect .gitignore, .ignore, .fdignore and .rgignore", Some(Predicate::IgnoreFiles(true))),
+                                ("Disable default ignore sources", None),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    edited |= state.set_search_ignore(condition);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if let Ok(query) = state.build_query() {
+                                let mut bypass = query.predicates.iter().rev().find_map(|predicate| match predicate {
+                                    Predicate::BypassIgnoreFiles(enabled) => Some(*enabled),
+                                    _ => None,
+                                }).unwrap_or(false);
+                                if ui.checkbox(&mut bypass, "Bypass all ignore files")
+                                    .on_hover_text("Keep the configured rules for later. Explicit search masks still apply.")
+                                    .changed()
+                                {
+                                    edited |= state.set_ignore_bypass(bypass);
+                                }
+                                for (scope, label) in [
+                                    (crate::query::IgnoreFileScope::Automatic, "Use automatic ignore files"),
+                                    (crate::query::IgnoreFileScope::Custom, "Use custom ignore files"),
+                                ] {
+                                    let mut enabled = query.predicates.iter().rev().find_map(|predicate| match predicate {
+                                        Predicate::IgnoreFileScope(found, enabled) if *found == scope => Some(*enabled),
+                                        _ => None,
+                                    }).unwrap_or(true);
+                                    if ui.add_enabled(!bypass, egui::Checkbox::new(&mut enabled, label)).changed() {
+                                        edited |= state.set_ignore_file_scope(scope, enabled);
+                                    }
+                                }
+                                for (source, filename) in [
+                                    (crate::query::LocalIgnoreSource::DotIgnore, ".ignore"),
+                                    (crate::query::LocalIgnoreSource::FdIgnore, ".fdignore"),
+                                    (crate::query::LocalIgnoreSource::RgIgnore, ".rgignore"),
+                                ] {
+                                    let current = query.predicates.iter().rev().find_map(|predicate| match predicate {
+                                        Predicate::LocalIgnore(found, enabled) if *found == source => Some(*enabled),
+                                        _ => None,
+                                    });
+                                    ui.menu_button(filename, |ui| {
+                                        for (value, label) in [
+                                            (None, "Follow default ignore setting"),
+                                            (Some(true), "Use this rule file"),
+                                            (Some(false), "Skip this rule file"),
+                                        ] {
+                                            if ui.selectable_label(current == value, label).clicked() {
+                                                edited |= state.set_local_ignore_source(source, value);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                }
+                                let mut parent_rules = query.predicates.iter().rev().find_map(|predicate| {
+                                    match predicate {
+                                        Predicate::IgnoreParents(enabled) => Some(*enabled),
+                                        _ => None,
+                                    }
+                                }).unwrap_or(false);
+                                if ui.checkbox(&mut parent_rules, "Include ignore files in parent folders")
+                                    .on_hover_text("Apply enabled ignore files above the search folder.")
+                                    .changed()
+                                {
+                                    edited |= state.set_parent_ignore(parent_rules);
+                                }
+                                let mut require_git = query.predicates.iter().rev().find_map(|predicate| {
+                                    match predicate {
+                                        Predicate::GitRequiredForIgnore(enabled) => Some(*enabled),
+                                        _ => None,
+                                    }
+                                }).unwrap_or(false);
+                                if ui.checkbox(&mut require_git, "Use .gitignore only inside Git repositories").changed() {
+                                    edited |= state.set_git_required_for_ignore(require_git);
+                                }
+                                let repository_exclude = query.predicates.iter().rev().find_map(|predicate| {
+                                    match predicate {
+                                        Predicate::GitRepositoryExclude(enabled) => Some(*enabled),
+                                        _ => None,
+                                    }
+                                });
+                                ui.menu_button("Repository exclude file", |ui| {
+                                    for (setting, label) in [
+                                        (None, "Follow Git ignore setting"),
+                                        (Some(true), "Include .git/info/exclude"),
+                                        (Some(false), "Skip .git/info/exclude"),
+                                    ] {
+                                        if ui.selectable_label(repository_exclude == setting, label).clicked() {
+                                            edited |= state.set_git_repository_exclude(setting);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                let mut global_git = query.predicates.iter().rev().find_map(|predicate| {
+                                    match predicate {
+                                        Predicate::GitGlobalIgnore(enabled) => Some(*enabled),
+                                        _ => None,
+                                    }
+                                }).unwrap_or(false);
+                                if ui.checkbox(&mut global_git, "Include global Git ignore rules")
+                                    .on_hover_text("Use Git's global excludes file. Local and custom rules take precedence.")
+                                    .changed()
+                                {
+                                    edited |= state.set_global_git_ignore(global_git);
+                                }
+                                let mut ignore_case = query.predicates.iter().rev().find_map(|predicate| {
+                                    match predicate {
+                                        Predicate::IgnoreRulesCaseInsensitive(enabled) => Some(*enabled),
+                                        _ => None,
+                                    }
+                                }).unwrap_or(false);
+                                if ui.checkbox(&mut ignore_case, "Ignore case in ignore files")
+                                    .on_hover_text("Applies to automatic and custom ignore rules, independently of search terms.")
+                                    .changed()
+                                {
+                                    edited |= state.set_ignore_rules_case_insensitive(ignore_case);
+                                }
+                            }
+                            ui.menu_button("Custom ignore files", |ui| {
+                                let id = ui.id().with(("custom-ignore-files", &state.root, &state.expression));
+                                let current = match state.custom_ignore_files_text() {
+                                    Ok(text) => text,
+                                    Err(error) => {
+                                        ui.colored_label(t.accent_red, error);
+                                        return;
+                                    }
+                                };
+                                type Draft = (String, Option<String>);
+                                let mut draft = ui.ctx().data(|data| data.get_temp::<Draft>(id))
+                                    .unwrap_or((current, None));
+                                let label = ui.label("One rule file path per line");
+                                let input = ui.add(egui::TextEdit::multiline(&mut draft.0)
+                                    .desired_rows(3).hint_text("config/search.ignore"))
+                                    .labelled_by(label.id);
+                                if input.changed() {
+                                    draft.1 = None;
+                                }
+                                if ui.button("Apply ignore files")
+                                    .on_hover_text("Rules use .gitignore syntax and are relative to the search folder. Clear the list to remove the custom files.")
+                                    .clicked()
+                                {
+                                    match state.set_custom_ignore_files(&draft.0) {
+                                        Ok(changed) => {
+                                            edited |= changed;
+                                            ui.ctx().data_mut(|data| data.remove::<Draft>(id));
+                                            ui.close();
+                                            return;
+                                        }
+                                        Err(error) => draft.1 = Some(error),
+                                    }
+                                }
+                                if let Some(error) = &draft.1 {
+                                    ui.colored_label(t.accent_red, error);
+                                }
+                                if input.changed() || draft.1.is_some() {
+                                    ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                                }
+                            });
+                        }).response.on_hover_text("Use local ignore files and Git repository excludes for live or indexed searches.");
+                        ui.menu_button("Archives", |ui| {
+                            for (label, enabled) in [
+                                ("Search inside archives", true),
+                                ("Skip archive contents", false),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    edited |= state.set_search_archives(enabled);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if let Ok(query) = state.build_query() {
+                            let mut include_binary = query.predicates.contains(&crate::query::Predicate::SearchBinaryAsText);
+                            if ui.checkbox(&mut include_binary, "Search binary files as text")
+                                .on_hover_text("Use a live scan, including archive members. Search size limits still apply.")
+                                .changed()
+                            {
+                                edited |= state.set_search_binary_as_text(include_binary);
+                            }
+                        }
+                        ui.menu_button("Content encoding", |ui| {
+                            use crate::search_text::SearchEncoding;
+                            let current = state.build_query().ok().map(|query| query.search_encoding());
+                            for encoding in [SearchEncoding::Auto, SearchEncoding::Utf8KeepBom, SearchEncoding::Utf16Le,
+                                SearchEncoding::Utf16Be, SearchEncoding::Windows1251, SearchEncoding::Windows1252]
+                            {
+                                let label = if encoding == SearchEncoding::Utf8KeepBom {
+                                    "UTF-8 (keep BOM)"
+                                } else {
+                                    encoding.label()
+                                };
+                                if ui.selectable_label(current == Some(encoding), label).clicked() {
+                                    edited |= state.set_search_encoding(encoding);
+                                    ui.close();
+                                }
+                            }
+                            let id = ui.id().with("custom-content-encoding");
+                            let mut label = ui.ctx().data(|data| data.get_temp::<String>(id))
+                                .or_else(|| current.and_then(|encoding| match encoding {
+                                    SearchEncoding::Other(_) => Some(encoding.label().to_owned()),
+                                    _ => None,
+                                })).unwrap_or_default();
+                            let field = ui.label("Other encoding");
+                            let input = ui.add(egui::TextEdit::singleline(&mut label)
+                                .char_limit(80).hint_text("Shift_JIS, KOI8-R, GB18030"))
+                                .labelled_by(field.id);
+                            let parsed = SearchEncoding::parse(&label);
+                            if !label.trim().is_empty() && parsed.is_none() {
+                                ui.colored_label(t.accent_red, "Unknown encoding");
+                            }
+                            let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                            if (ui.add_enabled(parsed.is_some(), egui::Button::new("Apply encoding")).clicked() || enter)
+                                && let Some(encoding) = parsed
+                            {
+                                edited |= state.set_search_encoding(encoding);
+                                ui.close();
+                            }
+                            ui.ctx().data_mut(|data| data.insert_temp(id, label));
+                        }).response.on_hover_text("A forced encoding uses a live scan of files and archive members.");
+                        if let Ok(query) = state.build_query() {
+                            let mut list = query.predicates.contains(&crate::query::Predicate::ListMatchOccurrences);
+                            if ui.checkbox(&mut list, "List literal and regex matches")
+                                .on_hover_text("Show matching text and its location in each result’s match details.")
+                                .changed()
+                            {
+                                edited |= state.set_list_match_occurrences(list);
+                            }
+                        }
+                        ui.menu_button("Match context", |ui| {
+                            for (label, count) in [
+                                ("Matching line only", 0),
+                                ("1 line around the match", 1),
+                                ("2 lines around the match", 2),
+                                ("5 lines around the match", 5),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    edited |= state.set_match_context(count);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            for (label, before) in [("Lines before", true), ("Lines after", false)] {
+                                ui.menu_button(label, |ui| {
+                                    if ui.button("Use shared setting").clicked() {
+                                        edited |= state.set_match_context_side(before, None);
+                                        ui.close();
+                                    }
+                                    for count in 0..=crate::query::MAX_MATCH_CONTEXT_LINES {
+                                        if ui.button(count.to_string()).clicked() {
+                                            edited |= state.set_match_context_side(before, Some(count));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
+                        }).response.on_hover_text("Set context for both sides or use context-before:N and context-after:N for separate counts.");
+                        ui.menu_button("Stop after", |ui| {
+                            for (label, count) in [
+                                ("First match", Some(1)),
+                                ("First 10 matches", Some(10)),
+                                ("First 100 matches", Some(100)),
+                                ("No early stop", None),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    edited |= state.set_stop_after(count);
+                                    ui.close();
+                                }
+                            }
+                        }).response.on_hover_text("Stop the search as soon as it finds this many matches. Use stop-after:N for a custom count.");
+                        ui.add(
+                            egui::DragValue::new(&mut state.result_limit)
+                                .range(1..=crate::search::DEFAULT_RESULT_CAP)
+                                .prefix("Max results: "),
+                        )
+                        .on_hover_text("Maximum number of matches to retain on the next search. Results are sorted after collection.");
                     });
 
                     ui.horizontal_wrapped(|ui| {
@@ -825,6 +2053,12 @@ impl App {
                     if state.history_open {
                         ui.add_space(6.0);
                         ui.separator();
+                        ui.add(egui::TextEdit::singleline(&mut state.history_filter)
+                            .hint_text("Filter searches by query or folder"));
+                        let matcher = crate::name_filter::NameMatcher::new(&state.history_filter, false);
+                        let matching: Vec<_> = history.iter().filter(|entry| {
+                            matcher.is_match(&entry.expression) || matcher.is_match(&entry.root.to_string_lossy())
+                        }).collect();
                         egui::ScrollArea::vertical()
                             .id_salt("search-history")
                             .max_height(130.0)
@@ -836,7 +2070,10 @@ impl App {
                                             .color(t.text_muted),
                                     );
                                 }
-                                for entry in &history {
+                                if !history.is_empty() && matching.is_empty() {
+                                    ui.label("No matching searches");
+                                }
+                                for entry in matching {
                                     let label = history_row_label(entry);
                                     let response =
                                         ui.add(
@@ -860,131 +2097,33 @@ impl App {
                                     if response.clicked() {
                                         replay = Some(entry.clone());
                                     }
+                                    response.context_menu(|ui| {
+                                        if entry.root != state.root
+                                            && ui.button("Repeat in current search folder")
+                                                .on_hover_text(state.root.display().to_string())
+                                                .clicked()
+                                        {
+                                            let mut entry = entry.clone();
+                                            entry.root = state.root.clone();
+                                            replay = Some(entry);
+                                            ui.close();
+                                        }
+                                        if ui.button("Edit query before searching").clicked() {
+                                            replay = Some(entry.clone());
+                                            edit_history_only = true;
+                                            ui.close();
+                                            ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                        }
+                                    });
                                 }
                             });
                         ui.separator();
                     }
 
                     if state.index_details_open {
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let phase_color = match index_status.phase {
-                                crate::content_index::IndexPhase::Error => t.accent_red,
-                                crate::content_index::IndexPhase::Building
-                                | crate::content_index::IndexPhase::WaitingForIdle => {
-                                    t.accent_warning
-                                }
-                                crate::content_index::IndexPhase::Ready => t.accent,
-                                _ => t.text_muted,
-                            };
-                            ui.label(
-                                egui::RichText::new("Content index")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(t.text_secondary),
-                            );
-                            ui.label(
-                                egui::RichText::new(index_phase_label(index_status.phase))
-                                    .size(11.0)
-                                    .color(phase_color),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(index_status.enabled, egui::Button::new("Rebuild"))
-                                    .clicked()
-                                {
-                                    index_rebuild = true;
-                                }
-                            });
-                        });
-
-                        if matches!(
-                            index_status.phase,
-                            crate::content_index::IndexPhase::Building
-                                | crate::content_index::IndexPhase::WaitingForIdle
-                        ) {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} scanned  |  {} indexed",
-                                        index_status.progress.scanned,
-                                        index_status.progress.indexed
-                                    ))
-                                    .size(11.0)
-                                    .color(t.text_muted),
-                                );
-                            });
-                        }
-
-                        let coverage = index_status.coverage_percent();
-                        ui.add(
-                            egui::ProgressBar::new((coverage / 100.0).clamp(0.0, 1.0)).text(
-                                format!(
-                                    "{coverage:.0}% text coverage  |  {} files  |  {}",
-                                    index_status.progress.files_seen,
-                                    format_size(index_status.progress.content_bytes as u64)
-                                ),
-                            ),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Freshness: {}",
-                                    index_freshness(index_status.built_at_secs)
-                                ))
-                                .size(10.0)
-                                .color(t.text_muted),
-                            );
-                            if let Some(skipped) = index_skipped_summary(
-                                index_status.skipped_binary,
-                                index_status.skipped_large,
-                                index_status.skipped_unreadable,
-                                index_status.skipped_quota,
-                            ) {
-                                ui.label(
-                                    egui::RichText::new(skipped).size(10.0).color(t.text_muted),
-                                )
-                                .on_hover_text(format!(
-                                    "Text is indexed for files up to {} and up to {} in total",
-                                    format_size(crate::content_index::MAX_FILE_BYTES),
-                                    format_size(crate::content_index::MAX_CONTENT_BYTES as u64)
-                                ));
-                            }
-                            if index_status.truncated {
-                                ui.label(
-                                    egui::RichText::new("Document cap reached")
-                                        .size(10.0)
-                                        .color(t.accent_warning),
-                                );
-                            }
-                        });
-                        if let Some(error) = &index_status.last_error {
-                            ui.label(egui::RichText::new(error).size(10.0).color(t.accent_red));
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Excluded paths ({})",
-                                    index_status.excluded_roots.len()
-                                ))
-                                .size(10.0)
-                                .color(t.text_muted),
-                            );
-                            if ui.button("Apply").clicked() {
-                                index_apply_exclusions = true;
-                            }
-                        });
-                        ui.add(
-                            egui::TextEdit::multiline(&mut state.index_exclusions)
-                                .desired_rows(2)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("cache\nbuild"),
-                        );
-                        ui.add_space(4.0);
-                        ui.separator();
+                        let index_actions = index_panel::index_details_ui(ui, state, t, &index_status);
+                        index_rebuild |= index_actions.rebuild;
+                        index_apply_exclusions |= index_actions.apply_exclusions;
                     }
 
                     ui.add_space(6.0);
@@ -1004,7 +2143,7 @@ impl App {
                                 state.results.len(),
                                 state.scanned,
                                 state.elapsed.as_millis(),
-                                if state.truncated { "  |  capped" } else { "" }
+                                if state.stopped_early { "  |  stopped at match limit" } else if state.truncated { "  |  capped" } else { "" }
                             )
                         } else {
                             "Ready".to_string()
@@ -1016,6 +2155,33 @@ impl App {
                             node.set_role(egui::accesskit::Role::Status);
                             node.set_live(egui::accesskit::Live::Polite);
                         });
+                        if state.truncated
+                            && !state.stopped_early
+                            && !state.searching()
+                            && state.results.len() < crate::search::DEFAULT_RESULT_CAP
+                            && ui.button(format!("Search again with {} limit", crate::search::DEFAULT_RESULT_CAP))
+                                .on_hover_text("Run the current search settings again with the maximum result limit")
+                                .clicked()
+                        {
+                            state.result_limit = crate::search::DEFAULT_RESULT_CAP;
+                            run_now = true;
+                        }
+                        if let Some((expression, _, _)) = &state.last_query
+                            && !expression.is_empty()
+                            && ui.button("Copy applied query")
+                                .on_hover_text("Copy the query that produced these results")
+                                .clicked()
+                        {
+                            copy_applied_query = Some(expression.clone());
+                        }
+                        if !state.auto_search && state.search_draft_differs() {
+                            let result_root = state.result_root();
+                            if result_root != state.root {
+                                ui.label(format!("Results from {}", result_root.display()));
+                            }
+                            ui.label("Search settings changed");
+                            restore_applied_search = ui.button("Restore applied search").clicked();
+                        }
                         if state.content_skipped > 0 {
                             ui.label(
                                 egui::RichText::new(format!(
@@ -1030,11 +2196,44 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Group by");
                         for pivot in crate::search::TimePivot::ALL {
-                            let response=ui.selectable_label(state.time_pivot==pivot,pivot.label());
+                            let response=ui.selectable_label(state.result_group == crate::search_order::Group::None && state.time_pivot==pivot,pivot.label());
                             #[cfg(feature="visual-qa")]
                             ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("find-time-pivot",pivot.label())),response.rect));
                             if response.clicked(){state.set_time_pivot(pivot,clock);}
                         }
+                        let groups = [
+                            (crate::search_order::Group::Folder, "Containing folder"),
+                            (crate::search_order::Group::Extension, "Extension"),
+                            (crate::search_order::Group::MatchedText, "Matched text"),
+                            (crate::search_order::Group::MatchLine, "First match line"),
+                            (crate::search_order::Group::OwnerId, "Owner ID (UID)"),
+                            (crate::search_order::Group::GroupId, "Group ID (GID)"),
+                            (crate::search_order::Group::Kind, "File kind"),
+                            (crate::search_order::Group::Archive, "Archive"),
+                            (crate::search_order::Group::ArchiveFolder, "Folder inside archive"),
+                            (crate::search_order::Group::Size, "Listed size"),
+                            (crate::search_order::Group::Allocated, "Allocated size"),
+                            (crate::search_order::Group::NameInitial, "Name initial"),
+                            (crate::search_order::Group::SameAsSort, "Same as sort"),
+                        ];
+                        let selected = groups.iter()
+                            .find(|(group, _)| *group == state.result_group)
+                            .map_or("More grouping options", |(_, label)| *label);
+                        egui::ComboBox::from_id_salt("find-result-extra-group")
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for (group, label) in groups {
+                                    let choice = ui.selectable_label(state.result_group == group, label);
+                                    let choice = if group == crate::search_order::Group::SameAsSort {
+                                        choice.on_hover_text("Group automatically when sorting by name, containing folder, extension, file kind, size, allocation, match position, or a date. Other sort fields show an ungrouped list.")
+                                    } else { choice };
+                                    if choice.clicked() {
+                                        state.set_result_grouping(crate::search::TimePivot::None, group, clock);
+                                        ui.close();
+                                        ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                    }
+                                }
+                            });
                     });
                     ui.horizontal_wrapped(|ui| {
                         let mut sort=state.result_sort;
@@ -1052,14 +2251,124 @@ impl App {
                         });
                         #[cfg(feature="visual-qa")]
                         ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("find-result-sort-picker"),picker.response.rect));
-                        picker.response.on_hover_text("Sort retained rows within each date group. Name uses natural folded ordering; full paths use native lexical order. Unknown observations remain last. No rescan or metadata reads.");
+                        picker.response.on_hover_text("Sort retained rows within each group. Name uses natural folded ordering; paths and containing folders use native lexical order. For archive members, the containing folder is the archive’s location. Unknown observations remain last. No rescan or metadata reads.");
                         let _reverse=ui.checkbox(&mut sort.descending,"Descending");
                         #[cfg(feature="visual-qa")]
                         ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("find-result-sort-descending"),_reverse.rect));
                         if sort!=state.result_sort {state.set_result_sort(sort,clock);}
+                        let mut show_folders = state.result_folders_visible();
+                        if ui.checkbox(&mut show_folders, "Show containing folders").changed() {
+                            state.show_result_folders = Some(show_folders);
+                        }
+                        let (group, pivot) = state.result_group.resolve(state.time_pivot, state.result_sort.field);
+                        if group != crate::search_order::Group::None || pivot != crate::search::TimePivot::None {
+                            let mut group_sort = state.result_group_sort;
+                            egui::ComboBox::from_id_salt("find-group-sort")
+                                .selected_text(format!("Group order: {}", group_sort.label()))
+                                .show_ui(ui, |ui| {
+                                    for value in crate::search_order::GroupSort::ALL {
+                                        ui.selectable_value(&mut group_sort, value, value.label());
+                                    }
+                                }).response.on_hover_text("Order visible groups by their totals. Groups without allocation data go last when sorting by allocated size.");
+                            state.set_result_group_sort(group_sort, clock);
+                            ui.add_enabled_ui(state.visible_result_count() > 0, |ui| {
+                                ui.menu_button("Copy group summary", |ui| {
+                                    for (label, format, selected_only) in [
+                                        ("Visible (TSV)", state::GroupSummaryFormat::Tsv, false),
+                                        ("Visible (JSON)", state::GroupSummaryFormat::Json, false),
+                                        ("Selected (TSV)", state::GroupSummaryFormat::Tsv, true),
+                                        ("Selected (JSON)", state::GroupSummaryFormat::Json, true),
+                                    ] {
+                                        if ui.add_enabled(!selected_only || state.visible_selected_result_count() > 0, egui::Button::new(label)).clicked() {
+                                            result_actions.copy_group_summary = Some(state.result_group_summary(clock, format, selected_only));
+                                            ui.close();
+                                            ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                        }
+                                    }
+                                });
+                            });
+                            for (label, shortcut, forward) in [
+                                ("Previous group", "Alt+Page Up", false),
+                                ("Next group", "Alt+Page Down", true),
+                            ] {
+                                if ui.add_enabled(state.visible_result_count() > 0, egui::Button::new(label).small())
+                                    .on_hover_text(shortcut).clicked()
+                                {
+                                    state.jump_to_adjacent_result_group(clock, forward);
+                                    ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                }
+                            }
+                            let jump = ui.add_enabled(state.visible_result_count() > 0, egui::Button::new("Jump to group"));
+                            let filter_id = jump.id.with("group-filter");
+                            let selection_id = jump.id.with("group-selection");
+                            if jump.clicked() {
+                                ui.ctx().data_mut(|data| {
+                                    data.remove::<String>(filter_id);
+                                    data.remove::<usize>(selection_id);
+                                });
+                            }
+                            egui::Popup::menu(&jump).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    ui.set_width(290.0);
+                                    let mut filter = ui.ctx().data(|data| data.get_temp::<String>(filter_id)).unwrap_or_default();
+                                    let (movement, submit) = if ui.memory(|memory| memory.has_focus(filter_id)) {
+                                        ui.input_mut(|input| {
+                                            let down = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+                                            let up = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+                                            (down as isize - up as isize, input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                                        })
+                                    } else {
+                                        (0, false)
+                                    };
+                                    let search = ui.add(egui::TextEdit::singleline(&mut filter)
+                                        .id(filter_id)
+                                        .hint_text("Filter group names").char_limit(128));
+                                    if jump.clicked() {
+                                        search.request_focus();
+                                    }
+                                    if search.changed() {
+                                        ui.ctx().data_mut(|data| data.insert_temp(filter_id, filter.clone()));
+                                    }
+                                    let filter = filter.trim().to_lowercase();
+                                    let groups: Vec<_> = state.result_group_starts(clock).into_iter()
+                                        .filter(|(_, label)| filter.is_empty() || label.to_lowercase().contains(&filter))
+                                        .collect();
+                                    if groups.is_empty() {
+                                        ui.weak("No matching groups");
+                                    }
+                                    let selected = if search.changed() { 0 } else {
+                                        ui.ctx().data(|data| data.get_temp::<usize>(selection_id)).unwrap_or_default()
+                                    }.saturating_add_signed(movement).min(groups.len().saturating_sub(1));
+                                    ui.ctx().data_mut(|data| data.insert_temp(selection_id, selected));
+                                    if movement != 0 {
+                                        search.request_focus();
+                                        ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                                    }
+                                    let mut scroll = egui::ScrollArea::vertical().max_height(250.0);
+                                    if movement != 0 || search.changed() {
+                                        scroll = scroll.vertical_scroll_offset(selected as f32 * (21.0 + ui.spacing().item_spacing.y));
+                                    }
+                                    let mut chosen = submit.then(|| groups.get(selected).map(|(row, _)| *row)).flatten();
+                                    scroll
+                                        .show_rows(ui, 21.0, groups.len(), |ui, rows| {
+                                            for index in rows {
+                                                let (row, label) = &groups[index];
+                                                let display = crate::display_name::visible_controls(label);
+                                                if ui.add(egui::Button::new(display.as_ref()).selected(index == selected).truncate()).on_hover_text(display.as_ref()).clicked() {
+                                                    chosen = Some(*row);
+                                                }
+                                            }
+                                        });
+                                    if let Some(row) = chosen {
+                                        state.highlighted_result = Some(row);
+                                        state.highlight_scroll_pending = true;
+                                        ui.close();
+                                        ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                    }
+                                });
+                        }
                     });
-                    if let Some(error) = &state.archive_error {
-                        // Why the skipped count includes an archive.
+                    for error in [&state.archive_error, &state.ignore_error].into_iter().flatten() {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(error)
@@ -1069,6 +2378,78 @@ impl App {
                             .truncate(),
                         )
                         .on_hover_text(error);
+                    }
+                    if !state.ignored_path_examples.is_empty() {
+                        ui.collapsing("Examples of paths skipped by ignore rules", |ui| {
+                            for example in &state.ignored_path_examples {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Reveal rule file")
+                                        .on_hover_text("Show the ignore file in a background tab.")
+                                        .clicked()
+                                    {
+                                        reveal_ignore_file = Some(example.rule_file.path.clone());
+                                    }
+                                    if let Some(line) = example.rule_line
+                                        && ui.small_button("Preview rule")
+                                            .on_hover_text("Open the text preview at this rule and close Find.")
+                                            .clicked()
+                                    {
+                                        result_actions.preview_match = Some((example.rule_file.clone(), line));
+                                    }
+                                    if ui.small_button("Copy rule location").clicked() {
+                                        copy_ignore_location = Some(example.rule_location());
+                                    }
+                                    let description = example.description();
+                                    ui.add(egui::Label::new(&description).truncate()).on_hover_text(description);
+                                });
+                            }
+                        });
+                    }
+                    let errors = &state.filesystem_errors;
+                    if errors.count > 0 {
+                        ui.collapsing(format!("File system errors ({})", errors.count), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.small_button("Copy error report").clicked() {
+                                    copy_filesystem_errors = Some(errors.report_text());
+                                }
+                                ui.menu_button("Save error report…", |ui| {
+                                    let root = state.last_query.as_ref().map(|(_, _, root)| root.as_path());
+                                    let id = ui.id().with("error-report-path");
+                                    let mut input = ui.ctx().data(|data| data.get_temp::<String>(id))
+                                        .unwrap_or_default();
+                                    ui.add(egui::TextEdit::singleline(&mut input)
+                                        .hint_text("search-errors.txt"));
+                                    ui.small("Use a filename in the searched folder or an absolute path.");
+                                    let automatic = input.is_empty();
+                                    let name = if automatic { "search-errors.txt" } else { &input };
+                                    let path = export::destination(name, root);
+                                    let can_save = path.is_some()
+                                        && self.find_export_receiver.is_none()
+                                        && save_results.is_none();
+                                    if ui.add_enabled(can_save, egui::Button::new("Save")).clicked()
+                                        && let Some(path) = path
+                                    {
+                                        save_results = Some((
+                                            path,
+                                            errors.report_text().into_bytes(),
+                                            errors.examples.len(),
+                                            automatic,
+                                        ));
+                                        ui.close();
+                                    }
+                                    ui.ctx().data_mut(|data| data.insert_temp(id, input));
+                                });
+                            });
+                            for error in &errors.examples {
+                                ui.add(egui::Label::new(
+                                    egui::RichText::new(error).size(11.0).color(t.accent_warning),
+                                ).truncate()).on_hover_text(error);
+                            }
+                            let remaining = errors.remaining();
+                            if remaining > 0 {
+                                ui.small(format!("{remaining} additional errors"));
+                            }
+                        });
                     }
                     if let Some(error) = &state.error {
                         ui.label(egui::RichText::new(error).size(11.0).color(t.accent_red));
@@ -1093,15 +2474,336 @@ impl App {
                         #[cfg(feature = "visual-qa")]
                         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("find-invert-selection"), invert.rect));
                         if invert.clicked() {
-                            state.invert_visible_result_selection();
+                            state.invert_visible_result_selection_for(crate::panel::SelectionTarget::Both);
                             ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
                         }
+                        ui.add_enabled_ui(state.visible_result_count() > 0, |ui| {
+                            ui.menu_button("Selection by type", |ui| {
+                                use results::GroupSelectionEdit;
+                                use crate::panel::SelectionTarget;
+                                for target in [SelectionTarget::Files, SelectionTarget::Folders] {
+                                    for (verb, edit) in [
+                                        ("Select", GroupSelectionEdit::Add),
+                                        ("Deselect", GroupSelectionEdit::Remove),
+                                        ("Invert", GroupSelectionEdit::Invert),
+                                    ] {
+                                        if ui.button(format!("{verb} {}", target.label().to_ascii_lowercase())).clicked() {
+                                            state.edit_visible_result_selection_for(target, edit);
+                                            ui.close();
+                                            ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_enabled_ui(state.visible_result_count() > 0, |ui| {
+                            let response = ui.button("Selection by mask");
+                            egui::Popup::menu(&response)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                use results::GroupSelectionEdit;
+                                use crate::panel::SelectionTarget;
+                                use state::{ResultMaskField, ResultMaskMode};
+                                let id = ui.id().with("result-selection-mask");
+                                let (mut pattern, mut excluded, mut case_sensitive, mut target, mut field, mut mask_mode) = ui.ctx()
+                                    .data(|data| data.get_temp::<(String, String, bool, SelectionTarget, ResultMaskField, ResultMaskMode)>(id))
+                                    .unwrap_or_default();
+                                let error_id = id.with("seed-error");
+                                let name_id = id.with("preset-name");
+                                let name_edit_id = id.with("preset-name-edit");
+                                let mut preset_name = ui.ctx().data(|data| data.get_temp::<String>(name_id)).unwrap_or_default();
+                                if !self.saved_result_masks.is_empty() {
+                                    ui.collapsing("Saved masks", |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for name in self.saved_result_masks.keys() {
+                                                ui.selectable_value(&mut preset_name, name.clone(), name);
+                                            }
+                                        });
+                                    });
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut preset_name)
+                                        .hint_text("Preset name").char_limit(RESULT_MASK_PRESET_NAME_LIMIT));
+                                    if let Some(saved) = self.saved_result_masks.get(preset_name.trim()) {
+                                        if ui.button("Load").clicked() {
+                                            pattern.clone_from(&saved.included);
+                                            excluded.clone_from(&saved.excluded);
+                                            case_sensitive = saved.case_sensitive;
+                                            target = saved.target;
+                                            field = saved.field;
+                                            mask_mode = saved.mode;
+                                            ui.ctx().data_mut(|data| data.remove::<String>(error_id));
+                                        }
+                                        use state::ResultMaskPresetAction::{EditSelection, FilterResults};
+                                        for (label, action) in [
+                                            ("Select with preset", EditSelection(GroupSelectionEdit::Add)),
+                                            ("Deselect with preset", EditSelection(GroupSelectionEdit::Remove)),
+                                            ("Invert with preset", EditSelection(GroupSelectionEdit::Invert)),
+                                            ("Hide preset matches", FilterResults { keep_matches: false }),
+                                            ("Show only preset matches", FilterResults { keep_matches: true }),
+                                        ] {
+                                            if !ui.button(label)
+                                                .on_hover_text("Apply to visible matches without replacing the mask in the editor.")
+                                                .clicked()
+                                            {
+                                                continue;
+                                            }
+                                            match state.apply_result_mask_preset(saved, action) {
+                                                Ok(()) => {
+                                                    ui.ctx().data_mut(|data| data.remove::<String>(error_id));
+                                                    ui.close();
+                                                    ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                                }
+                                                Err(error) => {
+                                                    ui.ctx().data_mut(|data| data.insert_temp(error_id, error));
+                                                }
+                                            }
+                                        }
+                                        if ui.button("Forget").clicked() {
+                                            self.saved_result_masks.remove(preset_name.trim());
+                                            result_mask_preset_changed = true;
+                                        }
+                                        for (label, duplicate) in [("Rename…", false), ("Duplicate…", true)] {
+                                            if ui.add_enabled(
+                                                !duplicate || self.saved_result_masks.len() < RESULT_MASK_PRESET_LIMIT,
+                                                egui::Button::new(label),
+                                            )
+                                                .on_disabled_hover_text("The saved mask list is full.")
+                                                .clicked()
+                                            {
+                                                let original = preset_name.trim().to_owned();
+                                                let draft = if duplicate { String::new() } else { original.clone() };
+                                                ui.ctx().data_mut(|data| {
+                                                    data.insert_temp(name_edit_id, (original, draft, duplicate));
+                                                });
+                                            }
+                                        }
+                                    }
+                                });
+                                if let Some((original, mut draft, duplicate)) = ui.ctx()
+                                    .data(|data| data.get_temp::<(String, String, bool)>(name_edit_id))
+                                    && original == preset_name.trim()
+                                    && self.saved_result_masks.contains_key(&original)
+                                {
+                                    let mut done = false;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut draft)
+                                            .hint_text("New preset name")
+                                            .char_limit(RESULT_MASK_PRESET_NAME_LIMIT));
+                                        let name = draft.trim();
+                                        let available = !name.is_empty()
+                                            && !self.saved_result_masks.contains_key(name)
+                                            && (!duplicate || self.saved_result_masks.len() < RESULT_MASK_PRESET_LIMIT);
+                                        let label = if duplicate { "Duplicate preset" } else { "Rename preset" };
+                                        if ui.add_enabled(available, egui::Button::new(label))
+                                            .clicked()
+                                        {
+                                            let preset = if duplicate {
+                                                self.saved_result_masks.get(&original).cloned()
+                                            } else {
+                                                self.saved_result_masks.remove(&original)
+                                            };
+                                            if let Some(preset) = preset {
+                                                self.saved_result_masks.insert(name.to_owned(), preset);
+                                                preset_name = name.to_owned();
+                                                result_mask_preset_changed = true;
+                                                done = true;
+                                            }
+                                        }
+                                        done |= ui.button("Cancel").clicked();
+                                    });
+                                    ui.ctx().data_mut(|data| {
+                                        if done {
+                                            data.remove::<(String, String, bool)>(name_edit_id);
+                                        } else {
+                                            data.insert_temp(name_edit_id, (original, draft, duplicate));
+                                        }
+                                    });
+                                } else {
+                                    ui.ctx().data_mut(|data| data.remove::<(String, String, bool)>(name_edit_id));
+                                }
+                                ui.ctx().data_mut(|data| data.insert_temp(name_id, preset_name.clone()));
+                                ui.horizontal_wrapped(|ui| {
+                                    let has_selection = state.visible_selected_result_count() > 0;
+                                    for (label, source) in [
+                                        ("Use selected names", ResultMaskField::Name),
+                                        ("Use selected full paths", ResultMaskField::FullPath),
+                                        ("Use selected relative paths", ResultMaskField::RelativePath),
+                                        ("Use selected matched text", ResultMaskField::MatchedText),
+                                    ] {
+                                        let enabled = has_selection && (source != ResultMaskField::RelativePath || state.last_query.is_some());
+                                        if ui.add_enabled(enabled, egui::Button::new(label))
+                                            .on_hover_text("Replace the masks with exact values from visible selected results and clear exclusions.")
+                                            .clicked()
+                                        {
+                                            match state.selected_result_mask_text(clock, source) {
+                                                Ok(text) => {
+                                                    pattern = text;
+                                                    excluded.clear();
+                                                    case_sensitive = true;
+                                                    target = SelectionTarget::Both;
+                                                    field = source;
+                                                    mask_mode = if source == ResultMaskField::MatchedText {
+                                                        ResultMaskMode::Regex
+                                                    } else {
+                                                        ResultMaskMode::Exact
+                                                    };
+                                                    ui.ctx().data_mut(|data| data.remove::<String>(error_id));
+                                                }
+                                                Err(error) => {
+                                                    ui.ctx().data_mut(|data| data.insert_temp(error_id, error.to_string()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                if let Some(error) = ui.ctx().data(|data| data.get_temp::<String>(error_id)) {
+                                    ui.colored_label(t.accent_red, error);
+                                }
+                                ui.add(egui::TextEdit::multiline(&mut pattern)
+                                    .hint_text(match field {
+                                        ResultMaskField::Name => "One name mask per line",
+                                        ResultMaskField::MatchedText => "One text mask per line",
+                                        _ => "One path mask per line",
+                                    })
+                                    .desired_rows(3).char_limit(state::RESULT_MASK_TEXT_LIMIT));
+                                ui.add(egui::TextEdit::multiline(&mut excluded)
+                                    .hint_text("Exclude masks, one per line").desired_rows(2).char_limit(state::RESULT_MASK_TEXT_LIMIT));
+                                ui.checkbox(&mut case_sensitive, "Match case");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(&mut mask_mode, ResultMaskMode::Glob, "Glob");
+                                    ui.selectable_value(&mut mask_mode, ResultMaskMode::Regex, "Regex")
+                                        .on_hover_text("Use ^ and $ to require a match across the entire field.");
+                                    ui.selectable_value(&mut mask_mode, ResultMaskMode::Exact, "Exact")
+                                        .on_hover_text("Match the entire field. Treat pattern symbols as text.");
+                                });
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(&mut field, ResultMaskField::Name, "Name");
+                                    ui.selectable_value(&mut field, ResultMaskField::MatchedText, "Matched text")
+                                        .on_hover_text("Filter the first retained text match in each loaded result.");
+                                    ui.selectable_value(&mut field, ResultMaskField::FullPath, "Full path")
+                                        .on_hover_text("Use ** to cross folder separators. Non-UTF-8 paths are skipped.");
+                                    ui.add_enabled_ui(state.last_query.is_some(), |ui| {
+                                        ui.selectable_value(&mut field, ResultMaskField::RelativePath, "Relative path")
+                                            .on_hover_text("Relative to the folder used for the displayed search.");
+                                    });
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    for value in [SelectionTarget::Both, SelectionTarget::Files, SelectionTarget::Folders] {
+                                        ui.selectable_value(&mut target, value, value.label());
+                                    }
+                                });
+                                let masks = ResultMaskPreset::compile_mask_lists(
+                                    &pattern, &excluded, case_sensitive, mask_mode,
+                                );
+                                if let Err(error) = &masks {
+                                    ui.colored_label(t.accent_red, error);
+                                }
+                                let name = preset_name.trim();
+                                let update_preset = self.saved_result_masks.contains_key(name);
+                                if ui.add_enabled(
+                                    !name.is_empty()
+                                        && (update_preset || self.saved_result_masks.len() < RESULT_MASK_PRESET_LIMIT)
+                                        && masks.as_ref().is_ok_and(|(included, excluded)| !included.is_empty() || !excluded.is_empty()),
+                                    egui::Button::new(if update_preset { "Update preset" } else { "Save preset" }),
+                                )
+                                    .on_hover_text("Save these masks and settings under the chosen name.")
+                                    .clicked()
+                                {
+                                    let preset = ResultMaskPreset {
+                                        included: pattern.clone(),
+                                        excluded: excluded.clone(),
+                                        case_sensitive,
+                                        target,
+                                        field,
+                                        mode: mask_mode,
+                                    };
+                                    if preset.fits_editor() {
+                                        self.saved_result_masks.insert(name.into(), preset);
+                                        result_mask_preset_changed = true;
+                                    }
+                                }
+                                let (matching, selected) = if let Ok((included, excluded)) = &masks
+                                    && (!included.is_empty() || !excluded.is_empty())
+                                {
+                                    let counts = state.visible_result_mask_matches(included, excluded, target, field)
+                                        .fold((0, 0), |(total, selected), location| {
+                                            (total + 1, selected + usize::from(state.selected_results.contains(location)))
+                                        });
+                                    ui.small(format!("{} visible matches · {} selected", counts.0, counts.1));
+                                    counts
+                                } else {
+                                    (0, 0)
+                                };
+                                ui.horizontal(|ui| {
+                                    for (label, edit, enabled) in [
+                                        ("Select", GroupSelectionEdit::Add, matching > selected),
+                                        ("Deselect", GroupSelectionEdit::Remove, selected > 0),
+                                        ("Invert", GroupSelectionEdit::Invert, matching > 0),
+                                    ] {
+                                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+                                            && let Ok((included, excluded)) = &masks
+                                        {
+                                            state.edit_result_selection_by_mask(included, excluded, target, field, edit);
+                                            ui.close();
+                                            ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                        }
+                                    }
+                                });
+                                if ui.add_enabled(
+                                    state.visible_selected_result_count() > selected
+                                        && masks.as_ref().is_ok_and(|(included, excluded)| {
+                                            !included.is_empty() || !excluded.is_empty()
+                                        }),
+                                    egui::Button::new("Keep only selected matches"),
+                                )
+                                    .on_hover_text("Deselect results outside this mask and type. No new results are selected.")
+                                    .clicked()
+                                    && let Ok((included, excluded)) = &masks
+                                    && (!included.is_empty() || !excluded.is_empty())
+                                {
+                                    state.keep_selected_result_mask_matches(included, excluded, target, field);
+                                    ui.close();
+                                    ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label, keep_matches, enabled) in [
+                                        ("Hide matches", false, matching > 0),
+                                        ("Show only matches", true, matching > 0 && matching < state.visible_result_count()),
+                                    ] {
+                                        if ui.add_enabled(enabled, egui::Button::new(label))
+                                            .on_hover_text("Filter the displayed results. Undo last hide restores the rows.")
+                                            .clicked()
+                                            && let Ok((included, excluded)) = &masks
+                                        {
+                                            state.hide_results_by_mask(included, excluded, target, field, keep_matches);
+                                            ui.close();
+                                            ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                        }
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label, forward) in [("Previous match", false), ("Next match", true)] {
+                                        if ui.add_enabled(matching > 0, egui::Button::new(label))
+                                            .on_hover_text("Move the cursor to a matching result without changing selection.")
+                                            .clicked()
+                                            && let Ok((included, excluded)) = &masks
+                                            && state.jump_to_result_mask_match(included, excluded, target, field, clock, forward)
+                                        {
+                                            ui.ctx().request_repaint();
+                                        }
+                                    }
+                                });
+                                ui.ctx().data_mut(|data| data.insert_temp(id, (pattern, excluded, case_sensitive, target, field, mask_mode)));
+                            });
+                        });
                         ui.label("Copy as");
                         let picker = egui::ComboBox::from_id_salt("find-copy-format")
                             .height(280.0)
                             .selected_text(state.result_copy_format.label())
                             .show_ui(ui, |ui| {
-                                for format in [FindCopyFormat::Paths, FindCopyFormat::Names, FindCopyFormat::ShellArguments, FindCopyFormat::DetailsCsv, FindCopyFormat::DetailsJson, FindCopyFormat::FileUrls, FindCopyFormat::NamesWithoutExtension, FindCopyFormat::ParentFolders, FindCopyFormat::RelativePaths] {
+                                for format in [FindCopyFormat::Paths, FindCopyFormat::Names, FindCopyFormat::ExactNameList, FindCopyFormat::ShellArguments, FindCopyFormat::DetailsCsv, FindCopyFormat::DetailsTsv, FindCopyFormat::DetailsMarkdown, FindCopyFormat::DetailsJson, FindCopyFormat::DetailsJsonLines, FindCopyFormat::FileUrls, FindCopyFormat::MarkdownLinks, FindCopyFormat::NamesWithoutExtension, FindCopyFormat::ParentFolders, FindCopyFormat::RelativePaths, FindCopyFormat::MatchLocations, FindCopyFormat::MatchExcerpts, FindCopyFormat::MatchText, FindCopyFormat::UniqueMatchText, FindCopyFormat::MatchTextCounts, FindCopyFormat::MatchDetailsCsv, FindCopyFormat::MatchOccurrencesCsv, FindCopyFormat::VimQuickfix, FindCopyFormat::CustomTemplate] {
                                     let choice = ui.selectable_value(&mut state.result_copy_format, format, format.label());
                                     #[cfg(feature = "visual-qa")]
                                     ui.ctx().data_mut(|data| {
@@ -1114,8 +2816,45 @@ impl App {
                                     }
                                 }
                             });
+                        if state.result_copy_format == FindCopyFormat::MatchOccurrencesCsv {
+                            picker.response.clone().on_hover_text("One CSV row per listed occurrence, with character and decoded UTF-8 byte columns. Enable List literal and regex matches before running the search.");
+                        }
+                        if state.result_copy_format == FindCopyFormat::MatchDetailsCsv {
+                            picker.response.clone().on_hover_text("Export file or archive-member paths, first match coordinates and retained text. Rows require match coordinates and UTF-8 paths.");
+                        }
+                        if state.result_copy_format == FindCopyFormat::MatchTextCounts {
+                            picker.response.clone().on_hover_text("Count results with the same first retained match. Most frequent values come first; ties follow displayed order.");
+                        }
+                        if state.result_copy_format == FindCopyFormat::UniqueMatchText {
+                            picker.response.clone().on_hover_text("Keep the first occurrence of each identical retained match in displayed order. Case and line endings are significant.");
+                        }
+                        if state.result_copy_format == FindCopyFormat::MatchText {
+                            picker.response.clone().on_hover_text("Copy the first contiguous text match per result, up to 4 KiB each, preserving original line endings. Results without retained match text are skipped.");
+                        }
+                        if state.result_copy_format == FindCopyFormat::MatchExcerpts {
+                            picker.response.clone().on_hover_text("Copy the numbered excerpt shown in Why matched, with its file or archive member heading.");
+                        }
+                        if state.result_copy_format == FindCopyFormat::VimQuickfix {
+                            picker.response.clone().on_hover_text("Native text matches as JSON entries for Vim or Neovim setqflist(). Uses listed occurrences when available. Columns are UTF-8 byte positions.");
+                        }
+                        if state.result_copy_format == FindCopyFormat::MatchLocations {
+                            picker.response.clone().on_hover_text("One location per native result with a recorded text match and a single-line UTF-8 path.");
+                            ui.checkbox(&mut state.match_locations_relative_paths, "Relative match paths")
+                                .on_hover_text("Use paths relative to the folder used for these results.");
+                            ui.label("Match coordinates");
+                            for (mode, label) in [
+                                (MatchLocationCoordinates::LineOnly, "Line only"),
+                                (MatchLocationCoordinates::CharacterColumn, "Character column"),
+                                (MatchLocationCoordinates::ByteColumn, "UTF-8 byte column"),
+                            ] {
+                                ui.selectable_value(&mut state.match_location_coordinates, mode, label);
+                            }
+                        }
                         if state.result_copy_format == FindCopyFormat::RelativePaths {
                             picker.response.clone().on_hover_text("Paths relative to the applied search root, preserving archive !/member references. Draft root changes do not retarget existing results. Plain lines, not shell arguments.");
+                        }
+                        if state.result_copy_format == FindCopyFormat::MarkdownLinks {
+                            picker.response.clone().on_hover_text("One link per result. Archive members link to their containing archive.");
                         }
                         if state.result_copy_format == FindCopyFormat::FileUrls {
                             picker.response.clone().on_hover_text("File URLs refer to native files. Archive members use the URL of their container.");
@@ -1129,22 +2868,58 @@ impl App {
                         #[cfg(feature = "visual-qa")]
                         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("find-copy-format"), picker.response.rect));
                         picker.response.on_hover_text("Full paths retain archive members; names omit directories; shell arguments quote real file/archive-container paths and join with spaces");
-                        let copy = ui.add_enabled(state.visible_result_count() > 0 || (state.result_copy_format==FindCopyFormat::DetailsJson && state.last_query.is_some()),
+                        if state.result_copy_format == FindCopyFormat::CustomTemplate {
+                            let label = ui.label("Template");
+                            if ui.add(egui::TextEdit::singleline(&mut state.result_template)
+                                .desired_width(190.0).hint_text("{/} — {//}"))
+                                .labelled_by(label.id)
+                                .on_hover_text("{} full path · {relative} path from the applied search folder · {url} file URL · {markdown-link} Markdown link · {line} and {column} first content match · {byte-column} UTF-8 start column · {end-line} last line · {end-byte-column} exclusive UTF-8 end column · {match} retained matched text · {start-byte-offset} and {end-byte-offset} first listed occurrence in decoded UTF-8 (zero-based, exclusive end) · {uid} owner ID · {gid} group ID (blank if unknown) · {/} name · {//} parent · {.} path without extension · {/.} name without extension · {{ and }} for literal braces")
+                                .changed()
+                            {
+                                state.result_action_error = None;
+                            }
+                            match state.result_template_example() {
+                                Ok(Some(example)) => {
+                                    let excerpt: String = example.chars().take(160).collect();
+                                    let end = if excerpt.len() < example.len() { "…" } else { "" };
+                                    ui.label(format!("Example: {}{end}", crate::listing_export::escape_controls(&excerpt)));
+                                }
+                                Ok(None) => {}
+                                Err(error) => { ui.colored_label(t.accent_red, error); }
+                            }
+                        }
+                        let copy = ui.add_enabled(state.visible_result_count() > 0 || (matches!(state.result_copy_format, FindCopyFormat::DetailsJson | FindCopyFormat::DetailsJsonLines) && state.last_query.is_some()),
                             egui::Button::new(format!("Copy {}", state.result_copy_format.noun())).small())
                             .on_hover_text("Copy all visible results in displayed order using the chosen format");
                         #[cfg(feature = "visual-qa")]
                         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("find-copy-result-paths"), copy.rect));
                         if copy.clicked() {
-                            copy_result_paths = state.prepare_result_copy(clock,false).map(|(text, count)| (text, count, state.result_copy_format));
+                            result_actions.copy_result_paths = state.prepare_result_copy(clock,false).map(|(text, count)| (text, count, state.result_copy_format));
                             ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
                         }
+                        ui.add_enabled_ui(state.visible_selected_result_count() > 0, |ui| {
+                            ui.menu_button("Select more", |ui| {
+                                for (label, action) in [
+                                    ("By extension", FindState::add_results_with_selected_extensions as fn(&mut FindState)),
+                                    ("By exact name", FindState::add_results_with_selected_names),
+                                    ("By containing folder", FindState::add_results_from_selected_folders),
+                                    ("By name without extension", FindState::add_results_with_selected_stems),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        action(state);
+                                        ui.close();
+                                        ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                    }
+                                }
+                            });
+                        });
                         let selected_count = state.visible_selected_result_count();
                         let copy_selected = ui.add_enabled(selected_count > 0,
                             egui::Button::new(format!("Copy selected ({selected_count})")).small());
                         #[cfg(feature = "visual-qa")]
                         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("find-copy-selected-paths"), copy_selected.rect));
                         if copy_selected.clicked() {
-                            copy_result_paths = state.prepare_result_copy(clock,true).map(|(text, count)| (text, count, state.result_copy_format));
+                            result_actions.copy_result_paths = state.prepare_result_copy(clock,true).map(|(text, count)| (text, count, state.result_copy_format));
                             ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
                         }
                         let remember = ui.add_enabled(selected_count > 0 && state.results_match_current_root(),
@@ -1166,22 +2941,321 @@ impl App {
                             state.restore_result_selection();
                             ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
                         }
+                        ui.add_enabled_ui(restorable > 0, |ui| {
+                            ui.menu_button("Combine selections", |ui| {
+                                use state::ResultSelectionSetEdit;
+                                for (label, edit, enabled) in [
+                                    ("Add remembered selection", ResultSelectionSetEdit::Add, true),
+                                    ("Keep common results", ResultSelectionSetEdit::Intersect, selected_count > 0),
+                                    ("Remove remembered results", ResultSelectionSetEdit::Subtract, selected_count > 0),
+                                ] {
+                                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                        state.apply_remembered_result_selection(edit);
+                                        ui.close();
+                                        ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                    }
+                                }
+                            });
+                        });
+                        let paste_paths = ui.add_enabled(
+                            state.visible_result_count() > 0,
+                            egui::Button::new("Select from path list").small(),
+                        );
+                        egui::Popup::menu(&paste_paths)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                let id = ui.id().with("selection-path-list");
+                                use state::ResultPathListMode;
+                                let (mut text, mut mode, mut require_all_paths) = ui.ctx()
+                                    .data(|data| data.get_temp::<(String, ResultPathListMode, bool)>(id))
+                                    .unwrap_or_default();
+                                let root = state.last_query.as_ref().map_or(&state.root, |(_, _, root)| root).clone();
+                                let unmatched_destination = export::destination("unmatched-search-paths.txt", Some(&root));
+                                if let Some(loaded) = state.result_path_import.path_controls(ui, workload, &root) {
+                                    mode = name_import::result_path_list_mode(&loaded);
+                                    text = loaded;
+                                }
+                                ui.add(egui::TextEdit::multiline(&mut text)
+                                    .hint_text("Paste one path per line")
+                                    .desired_rows(4)
+                                    .char_limit(state::RESULT_PATH_LIST_LIMIT + 1));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(&mut mode, ResultPathListMode::Full, "Full paths");
+                                    ui.selectable_value(&mut mode, ResultPathListMode::Relative, "Relative paths");
+                                    ui.selectable_value(&mut mode, ResultPathListMode::Mixed, "Mixed paths")
+                                        .on_hover_text("Resolve relative entries from the applied search folder and accept local file URLs.");
+                                });
+                                let relative = mode == ResultPathListMode::Relative;
+                                ui.checkbox(&mut require_all_paths, "Require every listed path")
+                                    .on_hover_text("Apply the list only when every path has a visible result.");
+                                ui.horizontal_wrapped(|ui| {
+                                    #[derive(Clone, Copy)]
+                                    enum PathListFormat { Text, Url, Nul }
+                                    for (label, format) in [
+                                        ("Save selected paths to file", PathListFormat::Text),
+                                        ("Save selected file URLs", PathListFormat::Url),
+                                        ("Save selected NUL paths", PathListFormat::Nul),
+                                    ] {
+                                        let nul = matches!(format, PathListFormat::Nul);
+                                        let destination = state.result_path_import.result_paths_destination(nul);
+                                        if ui.add_enabled(
+                                            selected_count > 0 && destination.is_some()
+                                                && self.find_export_receiver.is_none() && save_results.is_none(),
+                                            egui::Button::new(label),
+                                        )
+                                            .on_hover_text(if nul {
+                                                "Use the path above or save to selected-search-paths.nul in the search folder."
+                                            } else {
+                                                "Use the path above or save to selected-search-paths.txt in the search folder."
+                                            })
+                                            .clicked()
+                                            && let Some((path, numbered)) = destination
+                                        {
+                                            let payload = match format {
+                                                PathListFormat::Text => state.selected_result_path_list(clock, relative)
+                                                    .map(|(text, count)| (text.into_bytes(), count))
+                                                    .map_err(str::to_owned),
+                                                PathListFormat::Url => state.selected_result_url_list(clock)
+                                                    .map(|(text, count)| (text.into_bytes(), count))
+                                                    .map_err(str::to_owned),
+                                                PathListFormat::Nul => state.result_nul_paths(clock, true, relative, false, false)
+                                                    .and_then(|(bytes, count)| {
+                                                        if count > 0 {
+                                                            name_import::decode_result_nul_paths(&bytes, &root, &|| false)?;
+                                                        }
+                                                        Ok((bytes, count))
+                                                    }),
+                                            };
+                                            match payload {
+                                                Ok((bytes, count)) if count > 0 => {
+                                                    state.result_action_error = None;
+                                                    save_results = Some((path, bytes, count, numbered));
+                                                    ui.close();
+                                                }
+                                                Ok(_) => {}
+                                                Err(error) => state.result_action_error = Some(error),
+                                            }
+                                        }
+                                    }
+                                });
+                                match state.preview_result_path_list(&text, mode) {
+                                    Ok(preview) => {
+                                        let can_apply = preview.can_apply(require_all_paths);
+                                        let missing_count = preview.missing_paths.len();
+                                        ui.small(format!("{} visible matches · {missing_count} paths without visible results", preview.matches.len()));
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (label, forward) in [("Previous match", false), ("Next match", true)] {
+                                                if ui.add_enabled(!preview.matches.is_empty(), egui::Button::new(label))
+                                                    .on_hover_text("Move the cursor without changing selection.")
+                                                    .clicked()
+                                                    && state.jump_to_path_list_match(&preview, clock, forward)
+                                                {
+                                                    ui.ctx().request_repaint();
+                                                }
+                                            }
+                                        });
+                                        if missing_count > 0 {
+                                            ui.collapsing("Paths without visible results", |ui| {
+                                                for path in preview.missing_paths.iter().take(5) {
+                                                    ui.add(egui::Label::new(path.escape_debug().to_string()).truncate());
+                                                }
+                                                let remaining = missing_count.saturating_sub(5);
+                                                if remaining > 0 {
+                                                    ui.small(format!("{remaining} more"));
+                                                }
+                                                if ui.button("Copy all unmatched paths").clicked() {
+                                                    result_actions.copy_missing_result_paths = Some(preview.missing_paths.join("\n"));
+                                                }
+                                                if ui.add_enabled(
+                                                    unmatched_destination.is_some() && self.find_export_receiver.is_none() && save_results.is_none(),
+                                                    egui::Button::new("Save unmatched paths to file"),
+                                                )
+                                                    .on_hover_text("Save unmatched-search-paths.txt in the search folder, using a numbered name if needed.")
+                                                    .clicked()
+                                                    && let Some(path) = unmatched_destination
+                                                {
+                                                    state.result_action_error = None;
+                                                    save_results = Some((
+                                                        path,
+                                                        preview.missing_paths.join("\n").into_bytes(),
+                                                        missing_count,
+                                                        true,
+                                                    ));
+                                                    ui.close();
+                                                }
+                                            });
+                                        }
+                                        let required_tabs = preview.reveal_tab_count();
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (label, side) in [
+                                                ("Reveal matches in tabs", tab_side),
+                                                ("Reveal in other pane", tab_side.other()),
+                                            ] {
+                                                let free = crate::workspace::tabs::MAX_TABS.saturating_sub(self.ws.tab_count(side));
+                                                let fits = required_tabs.is_some_and(|count| count > 0 && count <= free);
+                                                let label = required_tabs.map_or_else(|| label.to_owned(), |count| format!("{label} ({count})"));
+                                                if ui.add_enabled(can_apply && fits, egui::Button::new(label))
+                                                    .on_hover_text("Open one background tab per containing folder and select matching items there.")
+                                                    .on_disabled_hover_text(if !can_apply {
+                                                        "The path list is empty or has unmatched paths in strict mode.".to_owned()
+                                                    } else if let Some(count) = required_tabs {
+                                                        format!("Needs {count} free tab slots. This pane has {free}.")
+                                                    } else {
+                                                        "A matching result has no containing folder.".to_owned()
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    let targets = state.path_list_tab_targets(&preview, require_all_paths, clock);
+                                                    if !targets.is_empty() {
+                                                        result_actions.open_selected_tabs = Some((side, targets, results::ResultTabLayout::ByFolder));
+                                                        ui.close();
+                                                        ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        let folders = state.path_list_folder_targets(&preview, require_all_paths, clock);
+                                        if !folders.is_empty() {
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (label, side) in [
+                                                    ("Open matching folders", tab_side),
+                                                    ("Open folders in other pane", tab_side.other()),
+                                                ] {
+                                                    let free = crate::workspace::tabs::MAX_TABS.saturating_sub(self.ws.tab_count(side));
+                                                    if ui.add_enabled(
+                                                        folders.len() <= free,
+                                                        egui::Button::new(format!("{label} ({})", folders.len())),
+                                                    )
+                                                        .on_hover_text("Open the matching folders themselves in background tabs.")
+                                                        .on_disabled_hover_text(format!("Needs {} free tab slots. This pane has {free}.", folders.len()))
+                                                        .clicked()
+                                                    {
+                                                        result_actions.open_selected_folders = Some((side, folders.clone()));
+                                                        ui.close();
+                                                        ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        use state::ResultSelectionSetEdit;
+                                        let mut action = None;
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (label, edit, enabled) in [
+                                                ("Add to selection", ResultSelectionSetEdit::Add, true),
+                                                ("Replace selection", ResultSelectionSetEdit::Replace, true),
+                                                ("Keep selected matches", ResultSelectionSetEdit::Intersect, selected_count > 0),
+                                                ("Deselect matches", ResultSelectionSetEdit::Subtract, selected_count > 0),
+                                            ] {
+                                                if ui.add_enabled(can_apply && enabled, egui::Button::new(label)).clicked() {
+                                                    action = Some(edit);
+                                                }
+                                            }
+                                        });
+                                        let mut filter = None;
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (label, keep_matches, enabled) in [
+                                                ("Hide matches", false, true),
+                                                ("Show only matches", true, preview.matches.len() < state.visible_result_count()),
+                                            ] {
+                                                if ui.add_enabled(can_apply && enabled, egui::Button::new(label))
+                                                    .on_hover_text("Filter the displayed results. Undo last hide restores the rows.")
+                                                    .clicked()
+                                                {
+                                                    filter = Some(keep_matches);
+                                                }
+                                            }
+                                        });
+                                        let applied = if let Some(edit) = action {
+                                            state.apply_path_list_selection(preview, require_all_paths, edit)
+                                        } else if let Some(keep_matches) = filter {
+                                            state.filter_results_from_path_list(preview, require_all_paths, keep_matches) > 0
+                                        } else {
+                                            false
+                                        };
+                                        if applied {
+                                            text.clear();
+                                            ui.close();
+                                            ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                        }
+                                    }
+                                    Err(error) => {
+                                        ui.colored_label(t.accent_red, error);
+                                    }
+                                }
+                                ui.ctx().data_mut(|data| data.insert_temp(id, (text, mode, require_all_paths)));
+                            });
                         let open_selected = ui.add_enabled(selected_count > 0,
                             egui::Button::new("Open selected tabs").small())
                             .on_hover_text("Open every selected visible result in a background tab, in displayed order; the entire group must fit the tab limit");
                         #[cfg(feature = "visual-qa")]
                         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("find-open-selected-tabs"), open_selected.rect));
                         if open_selected.clicked() {
-                            open_selected_tabs = Some((tab_side, state.selected_result_tab_targets(clock)));
+                            result_actions.open_selected_tabs = Some((tab_side, state.selected_result_tab_targets(clock), results::ResultTabLayout::PerResult));
                             ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
                         }
+                        ui.add_enabled_ui(selected_count > 0, |ui| {
+                            ui.menu_button("Open selected folders", |ui| {
+                                for (label, side) in [
+                                    ("In current pane", tab_side),
+                                    ("In opposite pane", tab_side.other()),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        result_actions.open_selected_folders = Some((side, state.selected_result_folders(clock)));
+                                        ui.close();
+                                        ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                    }
+                                }
+                                ui.separator();
+                                for (label, side) in [
+                                    ("Reveal selected in current pane", tab_side),
+                                    ("Reveal selected in opposite pane", tab_side.other()),
+                                ] {
+                                    if ui.button(label)
+                                        .on_hover_text("Open one background tab per containing folder and select its matching items")
+                                        .clicked()
+                                    {
+                                        result_actions.open_selected_tabs = Some((side, state.selected_result_tab_targets(clock), results::ResultTabLayout::ByFolder));
+                                        ui.close();
+                                        ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                    }
+                                }
+                            }).response.on_hover_text("Open one background tab per distinct containing folder, with optional item selection");
+                        });
+                        if ui.add_enabled(
+                            selected_count > 0 && selected_count < state.visible_result_count(),
+                            egui::Button::new("Keep only selected").small(),
+                        )
+                        .on_hover_text("Hide unselected results. Show all results restores the rows.")
+                        .clicked()
+                        {
+                            state.keep_only_selected_results();
+                            ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                        }
+                        ui.add_enabled_ui(state.visible_result_count() > 0, |ui| {
+                            ui.menu_button("Keep result source", |ui| {
+                                for (label, archive_members) in [
+                                    ("Filesystem results", false),
+                                    ("Archive members", true),
+                                ] {
+                                    let available = state.results.iter().any(|hit| {
+                                        !state.hidden_results.contains(&hit.location)
+                                            && matches!(hit.location, crate::search::SearchLocation::ArchiveMember { .. }) == archive_members
+                                    });
+                                    if ui.add_enabled(available, egui::Button::new(label)).clicked() {
+                                        state.keep_result_source(archive_members);
+                                        ui.close();
+                                        ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                                    }
+                                }
+                            }).response.on_hover_text("Keep visible results from one source. Undo last hide restores the others.");
+                        });
                         let hide_selected = ui.add_enabled(selected_count > 0,
                             egui::Button::new("Hide selected").small())
                             .on_hover_text("Hide selected visible results; files are not changed. Show all results restores the rows.");
                         #[cfg(feature = "visual-qa")]
                         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("find-hide-selected-results"), hide_selected.rect));
                         if hide_selected.clicked() {
-                            hide_selected_results = true;
+                            result_actions.hide_selected_results = true;
                             ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
                         }
                         if selected_count > 0 && ui.small_button("Clear selection").clicked() {
@@ -1189,6 +3263,12 @@ impl App {
                         }
                         if !state.hidden_results.is_empty() {
                             ui.label(format!("{} hidden results", state.results.len() - state.visible_result_count()));
+                            if !state.hidden_result_history.is_empty()
+                                && ui.small_button("Undo last hide").clicked()
+                            {
+                                state.restore_last_hidden_results();
+                                ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor")));
+                            }
                             let restore = ui.small_button("Show all results");
                             #[cfg(feature = "visual-qa")]
                             ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("find-show-all-results"), restore.rect));
@@ -1198,192 +3278,155 @@ impl App {
                             }
                         }
                     });
-                    let indices = state.visible_result_order(clock);
-                    #[cfg(feature="visual-qa")]
-                    ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("find-rendered-order"),indices.clone()));
-                    let pivot = state.time_pivot;
-                    let row_height = result_row_height(pivot != crate::search::TimePivot::None);
-                    let root = state.root.clone();
-                    let open_explanation = state.explanation_open.clone();
-                    state.highlighted_result =
-                        state.highlighted_result.filter(|&row| row < indices.len());
-                    let mut results_scroll = egui::ScrollArea::vertical()
-                        .id_salt("search-results")
-                        .auto_shrink([false, false])
-                        .max_height((ui.available_height() - 90.0).max(140.0));
-                    if state.highlight_scroll_pending {
-                        let offset = state.highlighted_result.unwrap_or(0) as f32 * row_height;
-                        results_scroll = results_scroll.vertical_scroll_offset(offset);
-                        state.highlight_scroll_pending = false;
-                    }
-                    results_scroll.show_rows(ui, row_height, indices.len(), |ui, rows| {
-                        for row in rows {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(ui.available_width(), row_height),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_min_height(row_height);
-                                    let index = indices[row];
-                                    let hit = &state.results[index];
-                                    let key = explain_key(hit);
-                                    let path = hit.reveal_path().to_path_buf();
-                                    let relative = hit.relative_to(&root).display().to_string();
-                                    let relative=match crate::display_name::visible_controls(&relative) {
-                                        std::borrow::Cow::Borrowed(_)=>relative,
-                                        std::borrow::Cow::Owned(visible)=>visible,
-                                    };
-                                    let size = if hit.entry.is_dir {
-                                        String::new()
-                                    } else {
-                                        format_size(hit.entry.size)
-                                    };
-                                    let explanation = hit.explanation.summary();
-                                    if pivot != crate::search::TimePivot::None {
-                                        let bucket = crate::search::time_bucket(hit, pivot, clock);
-                                        let previous = row.checked_sub(1).map(|prior_row| {
-                                            crate::search::time_bucket(
-                                                &state.results[indices[prior_row]],
-                                                pivot,
-                                                clock,
-                                            )
-                                        });
-                                        if previous != Some(bucket) {
-                                            ui.label(
-                                                egui::RichText::new(bucket.label())
-                                                    .size(10.0)
-                                                    .strong()
-                                                    .color(t.text_muted),
-                                            );
-                                        } else {
-                                            ui.add_space(12.0);
+                    ui.collapsing("Save results to file", |ui| {
+                        ui.label("Absolute path or file name in the applied search folder");
+                        ui.checkbox(&mut state.result_export_nul_paths, "NUL-separated file paths")
+                            .on_hover_text("Save native paths for command-line tools.");
+                        if state.result_export_nul_paths {
+                            ui.checkbox(&mut state.result_export_relative_nul_paths, "Relative to the applied search folder");
+                            if state.result_export_relative_nul_paths {
+                                let prefix = if cfg!(windows) { ".\\" } else { "./" };
+                                ui.checkbox(
+                                    &mut state.result_export_prefix_relative_paths,
+                                    format!("Prefix relative paths with {prefix}"),
+                                ).on_hover_text("Keep names beginning with a dash from looking like command-line options.");
+                            }
+                            ui.checkbox(&mut state.result_export_archive_paths, "Use archive container paths")
+                                .on_hover_text("Write each archive path once, even when multiple matching members are selected.");
+                        }
+                        let match_locations = !state.result_export_nul_paths
+                            && state.result_copy_format == FindCopyFormat::MatchLocations;
+                        if match_locations {
+                            ui.checkbox(&mut state.result_export_nul_match_locations, "Use NUL after each match path")
+                                .on_hover_text("Each record is the native path, a NUL byte, then the chosen coordinates and a newline.");
+                        }
+                        let template = !state.result_export_nul_paths
+                            && state.result_copy_format == FindCopyFormat::CustomTemplate;
+                        if template {
+                            ui.checkbox(&mut state.result_export_nul_template, "NUL-terminated template records")
+                                .on_hover_text("Write a NUL byte after each formatted result, including the last one. Line breaks inside results are preserved.");
+                        }
+                        let nul_template = template && state.result_export_nul_template;
+                        let nul_locations = match_locations && state.result_export_nul_match_locations;
+                        let suggested = if nul_locations {
+                            "search-match-locations.nul"
+                        } else if nul_template {
+                            "search-results.nul"
+                        } else if state.result_export_nul_paths {
+                            "search-results.paths0"
+                        } else {
+                            state.result_copy_format.suggested_filename()
+                        };
+                        ui.add(egui::TextEdit::singleline(&mut state.result_export_path).hint_text(suggested));
+                        ui.horizontal(|ui| {
+                            let input = if state.result_export_path.is_empty() {
+                                suggested
+                            } else {
+                                &state.result_export_path
+                            };
+                            let destination = export::destination(
+                                input,
+                                state.last_query.as_ref().map(|(_, _, root)| root.as_path()),
+                            );
+                            for (label, selected_only, has_rows) in [
+                                ("Save visible", false, state.visible_result_count() > 0
+                                    || (!state.result_export_nul_paths && matches!(state.result_copy_format, FindCopyFormat::DetailsJson | FindCopyFormat::DetailsJsonLines) && state.last_query.is_some())),
+                                ("Save selected", true, state.visible_selected_result_count() > 0),
+                            ] {
+                                if ui.add_enabled(destination.is_some() && has_rows && self.find_export_receiver.is_none(), egui::Button::new(label)).clicked()
+                                    && let Some(path) = destination.as_ref()
+                                {
+                                    let payload = if state.result_export_nul_paths {
+                                        state.result_action_error = None;
+                                        match state.result_nul_paths(clock, selected_only, state.result_export_relative_nul_paths, state.result_export_archive_paths, state.result_export_prefix_relative_paths) {
+                                            Ok(payload) => Some(payload),
+                                            Err(error) => {
+                                                state.result_action_error = Some(error);
+                                                None
+                                            }
+                                        }
+                                    } else if nul_locations {
+                                        state.result_action_error = None;
+                                        match state.nul_match_locations(clock, selected_only) {
+                                            Ok(payload) => Some(payload),
+                                            Err(error) => {
+                                                state.result_action_error = Some(error);
+                                                None
+                                            }
+                                        }
+                                    } else if nul_template {
+                                        state.result_action_error = None;
+                                        match state.formatted_results(clock, selected_only, true) {
+                                            Ok(payload) => payload.map(|(text, count)| (text.into_bytes(), count)),
+                                            Err(error) => {
+                                                state.result_action_error = Some(error);
+                                                None
+                                            }
                                         }
                                     } else {
-                                        ui.add_space(4.0);
-                                    }
-                                    ui.horizontal(|ui| {
-                                        let mut selected = state.selected_results.contains(&hit.location);
-                                        let checkbox = ui.checkbox(&mut selected, "").on_hover_text("Select result for Copy selected; Shift-click adds a visible range");
-                                        checkbox.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, selected, format!("Select result: {relative}")));
-                                        #[cfg(feature = "visual-qa")]
-                                        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("find-select-result", relative.as_str())), checkbox.rect));
-                                        if checkbox.changed() {
-                                            select_result = Some((hit.location.clone(), ui.input(|input| input.modifiers.shift)));
-                                        }
-                                        let response = ui
-                                            .add_sized(
-                                                [(ui.available_width() - 190.0).max(0.0), 22.0],
-                                                egui::Label::new(
-                                                    egui::RichText::new(&relative)
-                                                        .size(12.0)
-                                                        .color(t.text_secondary)
-                                                        .background_color(
-                                                            if state.highlighted_result == Some(row) || state.selected_results.contains(&hit.location)
-                                                            {
-                                                                ui.visuals().selection.bg_fill
-                                                            } else {
-                                                                egui::Color32::TRANSPARENT
-                                                            },
-                                                        ),
-                                                )
-                                                .truncate()
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_text(
-                                                "Click to show in the panel, double-click to open; Cmd-click toggles selection, Shift-click adds a range; right-click for actions",
-                                            );
-                                        #[cfg(feature = "visual-qa")]
-                                        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("find-result-row", relative.as_str())), response.rect));
-                                        response.widget_info(|| {
-                                            egui::WidgetInfo::labeled(
-                                                egui::WidgetType::Button,
-                                                true,
-                                                format!("Reveal {relative}"),
-                                            )
-                                        });
-                                        if response.secondary_clicked() && !state.selected_results.contains(&hit.location) {
-                                            context_select_only = Some(hit.location.clone());
-                                        }
-                                        response.context_menu(|ui| {
-                                            let mut menu_action = false;
-                                            if ui.button("Reveal in panel").clicked() { reveal = Some(path.clone()); ui.close(); menu_action = true; }
-                                            if ui.add_enabled(!hit.entry.is_dir, egui::Button::new("Open file")).clicked() { open_path = Some(path.clone()); ui.close(); menu_action = true; }
-                                            if ui.button("Open background tab").clicked() { open_tab = Some((tab_side, path.clone())); ui.close(); menu_action = true; }
-                                            if ui.button("Open selected tabs").clicked() {
-                                                let targets = if state.selected_results.contains(&hit.location) { state.selected_result_tab_targets(clock) } else { vec![path.clone()] };
-                                                open_selected_tabs = Some((tab_side, targets)); ui.close(); menu_action = true;
-                                            }
-                                            ui.separator();
-                                            let copy_path = ui.button("Copy full path");
-                                            #[cfg(feature = "visual-qa")]
-                                            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("find-context-copy-path", relative.as_str())), copy_path.rect));
-                                            if copy_path.clicked() {
-                                                copy_result_paths = Some((crate::clipboard::format(std::slice::from_ref(&hit.entry.path), crate::clipboard::PathStyle::FullPath, None), 1, FindCopyFormat::Paths));
-                                                ui.close(); menu_action = true;
-                                            }
-                                            let copy_name = ui.button("Copy name");
-                                            #[cfg(feature = "visual-qa")]
-                                            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("find-context-copy-name", relative.as_str())), copy_name.rect));
-                                            if copy_name.clicked() {
-                                                copy_result_paths = Some((crate::clipboard::format(std::slice::from_ref(&hit.entry.path), crate::clipboard::PathStyle::NameOnly, None), 1, FindCopyFormat::Names));
-                                                ui.close(); menu_action = true;
-                                            }
-                                            ui.separator();
-                                            if ui.button("Hide result").clicked() { hide_result = Some(hit.location.clone()); ui.close(); menu_action = true; }
-                                            if ui.button("Hide selected").clicked() {
-                                                if state.selected_results.contains(&hit.location) { hide_selected_results = true; } else { hide_result = Some(hit.location.clone()); }
-                                                ui.close(); menu_action = true;
-                                            }
-                                            if ui.button("Why matched").clicked() { explanation_change = Some(Some(key.clone())); ui.close(); menu_action = true; }
-                                            if menu_action { ui.memory_mut(|memory| memory.request_focus(egui::Id::new("find-query-editor"))); }
-                                        });
-                                        let modifiers = ui.input(|input| input.modifiers);
-                                        if response.double_clicked() && !hit.entry.is_dir && !modifiers.command && !modifiers.shift {
-                                            open_path = Some(path.clone());
-                                        }
-                                        if response.clicked() {
-                                            if modifiers.command || modifiers.shift {
-                                                select_result = Some((hit.location.clone(), modifiers.shift));
+                                        state.prepare_result_copy(clock, selected_only)
+                                            .map(|(text, count)| (text.into_bytes(), count))
+                                    };
+                                    save_results = payload
+                                        .map(|(bytes, count)| (path.clone(), bytes, count, state.result_export_path.is_empty()));
+                                }
+                            }
+                            let (group, pivot) = state.result_group.resolve(state.time_pivot, state.result_sort.field);
+                            if group != crate::search_order::Group::None || pivot != crate::search::TimePivot::None {
+                                ui.add_enabled_ui(state.visible_result_count() > 0 && self.find_export_receiver.is_none(), |ui| {
+                                    ui.menu_button("Save group summary", |ui| {
+                                        let automatic = state.result_export_path.is_empty();
+                                        for (label, filename, format, selected_only) in [
+                                            ("Visible (TSV)", "search-groups.tsv", state::GroupSummaryFormat::Tsv, false),
+                                            ("Visible (JSON)", "search-groups.json", state::GroupSummaryFormat::Json, false),
+                                            ("Selected (TSV)", "selected-search-groups.tsv", state::GroupSummaryFormat::Tsv, true),
+                                            ("Selected (JSON)", "selected-search-groups.json", state::GroupSummaryFormat::Json, true),
+                                        ] {
+                                            let path = if automatic {
+                                                export::destination(filename, state.last_query.as_ref().map(|(_, _, root)| root.as_path()))
                                             } else {
-                                                reveal = Some(path);
+                                                destination.clone()
+                                            };
+                                            if ui.add_enabled(
+                                                path.is_some() && (!selected_only || state.visible_selected_result_count() > 0),
+                                                egui::Button::new(label),
+                                            ).on_hover_text(format!("An empty filename uses {filename}."))
+                                                .clicked()
+                                                && let Some(path) = path
+                                            {
+                                                state.result_action_error = None;
+                                                match state.result_group_summary(clock, format, selected_only) {
+                                                    Ok((text, count)) => save_results = Some((path, text.into_bytes(), count, automatic)),
+                                                    Err(error) => state.result_action_error = Some(error.into()),
+                                                }
+                                                ui.close();
                                             }
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(size)
-                                                .size(10.0)
-                                                .color(t.text_muted),
-                                        );
-                                        let tab = ui.small_button("Tab").on_hover_text("Reveal in a new background tab; keep Search open (Cmd+Enter for keyboard selection)");
-                                        tab.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Open background tab: {relative}")));
-                                        #[cfg(feature = "visual-qa")]
-                                        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("find-background-tab", relative.as_str())), tab.rect));
-                                        if tab.clicked() { open_tab = Some((tab_side, hit.reveal_path().to_path_buf())); }
-                                        let hide = ui.small_button("×").on_hover_text("Hide this search result; the file is not changed");
-                                        #[cfg(feature = "visual-qa")]
-                                        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("find-hide-result", relative.as_str())), hide.rect));
-                                        hide.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Hide result: {relative}")));
-                                        if hide.clicked() {
-                                            hide_result = Some(hit.location.clone());
-                                        }
-                                        let explaining = open_explanation.as_ref() == Some(&key);
-                                        let why = ui
-                                            .add(egui::Button::selectable(explaining, "?").small())
-                                            .on_hover_text(&explanation);
-                                        why.widget_info(|| {
-                                            egui::WidgetInfo::selected(
-                                                egui::WidgetType::Button,
-                                                true,
-                                                explaining,
-                                                format!("Why matched: {relative}"),
-                                            )
-                                        });
-                                        if why.clicked() {
-                                            explanation_change = Some((!explaining).then_some(key));
                                         }
                                     });
-                                },
-                            );
+                                });
+                            }
+                        });
+                        if self.find_export_receiver.is_some() {
+                            ui.label("Saving report…");
+                        }
+                        if let Some((path, count)) = &self.last_find_export {
+                            ui.label(format!("Last report: {} ({count} entries)", path.display()));
+                            ui.horizontal_wrapped(|ui| {
+                                if matches!(path.extension().and_then(|ext| ext.to_str()), Some("txt" | "csv" | "tsv" | "json" | "md"))
+                                    && ui.button("Open saved report").clicked()
+                                {
+                                    result_actions.open_path = Some(path.clone());
+                                }
+                                if ui.button("Copy saved report path").clicked() {
+                                    copy_report_path = Some(path.clone());
+                                }
+                                if ui.button("Show saved report in background tab").clicked() {
+                                    result_actions.open_tab = Some((tab_side, path.clone()));
+                                }
+                            });
                         }
                     });
+                    results::results_ui(ui, state, t, clock, tab_side, &mut result_actions);
 
                     if state.ran
                         && !state.searching()
@@ -1413,6 +3456,70 @@ impl App {
                             .size(11.0)
                             .color(t.text_secondary),
                         );
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some((mut identity, line)) = results::preview_match_controls(ui, hit) {
+                                identity.search_read_options = state.applied_preview_read_options();
+                                result_actions.preview_match = Some((identity, line));
+                            }
+                        });
+                        if let Some(occurrences) = &hit.explanation.occurrences {
+                            if !occurrences.rows.is_empty()
+                                && ui.button("Copy occurrences as CSV").clicked()
+                                && let Some((text, count)) = state::occurrences_csv([hit])
+                            {
+                                result_actions.copy_result_paths =
+                                    Some((text, count, FindCopyFormat::MatchOccurrencesCsv));
+                            }
+                            if occurrences.incomplete {
+                                ui.label("Showing up to 32 matches from the available text");
+                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt("content-occurrences")
+                                .max_height(160.0)
+                                .show(ui, |ui| {
+                                    let can_preview = results::can_preview_match(hit);
+                                    for occurrence in &occurrences.rows {
+                                        let multiline = occurrence.end_line > occurrence.line;
+                                        let position = if multiline {
+                                            format!("{}:{}–{}", occurrence.line, occurrence.column, occurrence.end_line)
+                                        } else {
+                                            format!("{}:{}", occurrence.line, occurrence.column)
+                                        };
+                                        let suffix = if occurrence.text_clipped { "…" } else { "" };
+                                        let label = egui::RichText::new(format!("{position}  {}{suffix}", occurrence.text)).monospace();
+                                        if can_preview {
+                                            let line = ui.horizontal(|ui| {
+                                                let end = multiline
+                                                    && ui.button("End").on_hover_text("Preview at the last matched line").clicked();
+                                                let start = ui.button(label).on_hover_text("Preview at the first matched line").clicked();
+                                                if end {
+                                                    Some(occurrence.end_line)
+                                                } else {
+                                                    start.then_some(occurrence.line)
+                                                }
+                                            }).inner;
+                                            if let Some(line) = line {
+                                                let mut identity = crate::panel::PreviewIdentity::from_entry(&hit.entry);
+                                                identity.search_read_options = state.applied_preview_read_options();
+                                                result_actions.preview_match = Some((identity, line));
+                                            }
+                                        } else {
+                                            ui.add(egui::Label::new(label).selectable(true));
+                                        }
+                                    }
+                                });
+                        }
+                        if let Some(context) = state::match_context(hit) {
+                            if ui.button("Copy match excerpt").clicked()
+                                && let Some(excerpt) = state::match_excerpt(hit)
+                            {
+                                result_actions.copy_result_paths =
+                                    Some((excerpt, 1, FindCopyFormat::MatchExcerpts));
+                            }
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(context).monospace().size(11.0).color(t.text_secondary)
+                            ).selectable(true));
+                        }
                     }
 
                     ui.separator();
@@ -1448,12 +3555,79 @@ impl App {
             }
         }
 
+        if result_mask_preset_changed {
+            let session = self.to_session();
+            let saved = crate::persistence::report_save(
+                "Session",
+                crate::session::save_with(self.persistence.as_ref(), &session, &mut self.session_gate),
+            ).is_some();
+            self.toast(
+                ctx,
+                if saved { crate::toasts::ToastKind::Info } else { crate::toasts::ToastKind::Error },
+                if saved { "Saved mask updated" } else { "Mask changed for this session; could not save settings" },
+                false,
+            );
+        }
+
         if super::ui_state::modal_close_requested(window_open, false) {
             self.search_engine.cancel();
             self.ui.modals.find = None;
             return;
         }
-        if let Some((text, count, format)) = copy_result_paths {
+        if let Some((path, bytes, count, number_on_collision)) = save_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            if let Some(error) = self.ws.mutation_block_reason("saving search results") {
+                state.result_action_error = Some(error);
+            } else {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let wake = ctx.clone();
+                match std::thread::Builder::new()
+                    .name("find-export".into())
+                    .spawn(move || {
+                        let result = export::save_new(&path, &bytes, number_on_collision)
+                            .map(|saved| (saved, count))
+                            .map_err(|error| format!("Could not save {}: {error}", path.display()));
+                        let _ = sender.send(result);
+                        wake.request_repaint();
+                    }) {
+                    Ok(_) => self.find_export_receiver = Some(receiver),
+                    Err(error) => {
+                        state.result_action_error =
+                            Some(format!("Could not start report writer: {error}"))
+                    }
+                }
+            }
+        }
+        if let Some(location) = copy_ignore_location {
+            self.write_clipboard(&location, "ignore rule location", ctx);
+        }
+        if let Some(report) = copy_filesystem_errors {
+            self.write_clipboard(&report, "file system error report", ctx);
+        }
+        if let Some(expression) = copy_applied_query {
+            self.write_clipboard(&expression, "applied search query", ctx);
+        }
+        if let Some(path) = copy_report_path {
+            let text =
+                crate::clipboard::format(&[path], crate::clipboard::PathStyle::FullPath, None);
+            self.write_clipboard(&text, "saved report path", ctx);
+        }
+        if let Some(summary) = result_actions.copy_group_summary {
+            match summary {
+                Ok((text, count)) => {
+                    self.write_clipboard(&text, &format!("summary of {count} search groups"), ctx)
+                }
+                Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
+            }
+        }
+        if let Some((text, description)) = result_actions.copy_archive_path {
+            self.write_clipboard(&text, description, ctx);
+        }
+        if let Some(text) = result_actions.copy_missing_result_paths {
+            self.write_clipboard(&text, "paths without visible search results", ctx);
+        }
+        if let Some((text, count, format)) = result_actions.copy_result_paths {
             self.write_clipboard(
                 &text,
                 &if format == FindCopyFormat::DetailsJson {
@@ -1464,28 +3638,97 @@ impl App {
                 ctx,
             );
         }
-        if let Some(location) = context_select_only
+        if let Some(location) = result_actions.context_select_only
             && let Some(state) = self.ui.modals.find.as_mut()
         {
             state.select_only_result(location, SystemTime::now());
         }
-        if let Some((location, range)) = select_result
+        if let Some(folder) = result_actions.select_folder_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.select_folder_results(&folder, SystemTime::now());
+            ctx.request_repaint();
+        }
+        if let Some(folder) = result_actions.add_folder_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.add_folder_results(&folder);
+            ctx.request_repaint();
+        }
+        if let Some(extension) = result_actions.add_extension_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.add_extension_results(&extension);
+            ctx.request_repaint();
+        }
+        if let Some(ownership) = result_actions.select_ownership_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.select_ownership_results(ownership, SystemTime::now());
+            ctx.request_repaint();
+        }
+        if let Some(extension) = result_actions.select_extension_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.select_extension_results(&extension, SystemTime::now());
+            ctx.request_repaint();
+        }
+        if let Some(stem) = result_actions.select_stem_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.select_stem_results(&stem, SystemTime::now());
+            ctx.request_repaint();
+        }
+        if let Some(name) = result_actions.select_name_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.select_name_results(&name, SystemTime::now());
+            ctx.request_repaint();
+        }
+        if let Some(group) = result_actions.deselect_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.deselect_matching_results(&group);
+            ctx.request_repaint();
+        }
+        if let Some((locations, edit)) = result_actions.edit_group_selection
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.edit_result_group_selection(locations, edit);
+            ctx.request_repaint();
+        }
+        if let Some((location, range)) = result_actions.select_result
             && let Some(state) = self.ui.modals.find.as_mut()
         {
             state.select_result(location, range, SystemTime::now());
         }
-        if hide_selected_results && let Some(state) = self.ui.modals.find.as_mut() {
+        if result_actions.hide_selected_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
             state.hide_selected_results();
             ctx.request_repaint();
         }
-        if let Some(location) = hide_result
+        if let Some(folder) = result_actions.hide_folder_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.hide_folder_results(&folder);
+            ctx.request_repaint();
+        }
+        if let Some(locations) = result_actions.hide_group_results
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.hide_result_group(locations);
+            ctx.request_repaint();
+        }
+        if let Some(location) = result_actions.hide_result
             && let Some(state) = self.ui.modals.find.as_mut()
         {
             state.hide_result(location);
             ctx.request_repaint();
         }
-        if let Some((expression, mode, root, summary)) = history_record {
-            self.search_history.record(expression, mode, root, &summary);
+        if let Some((expression, mode, root, limit, summary)) = history_record {
+            self.search_history
+                .record(expression, mode, root, limit, &summary);
         }
         let mut index_refusal = None;
         if let Some(enabled) = index_enabled_change {
@@ -1566,8 +3809,16 @@ impl App {
                 format_index_exclusions(&entry.root, &self.content_index.exclusions(&entry.root));
             if let Some(state) = self.ui.modals.find.as_mut() {
                 state.replay(entry, exclusions);
+                if edit_history_only {
+                    state.auto_search = false;
+                }
             }
             edited = true;
+            run_now = !edit_history_only;
+        }
+        if let Some(folder) = result_actions.search_folder {
+            root_change = Some(folder);
+            run_now = true;
         }
         // Choosing the crumb that already is the root changes nothing, so it
         // must not cancel and restart a running search.
@@ -1578,15 +3829,61 @@ impl App {
             }
             edited = true;
         }
+        if let Some(folder) = result_actions.exclude_folder
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            edited |= state.exclude_result_folder(&folder);
+        }
+        if let Some(exclude) = result_actions.search_selected_names
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            match state.search_selected_names(exclude) {
+                Ok(changed) => {
+                    edited |= changed;
+                    state.result_action_error = None;
+                }
+                Err(error) => state.result_action_error = Some(error),
+            }
+        }
+        if let Some(exclude) = result_actions.search_selected_paths
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            match state.search_selected_paths(exclude) {
+                Ok(changed) => {
+                    edited |= changed;
+                    state.result_action_error = None;
+                }
+                Err(error) => state.result_action_error = Some(error),
+            }
+        }
+        if let Some(condition) = result_actions.add_condition
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            edited |= state.add_result_condition(condition);
+        }
+        if let Some(extension) = result_actions.keep_extension
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            edited |= state.keep_result_extension(extension);
+        }
         if let Some(index) = remove_predicate
             && let Some(state) = self.ui.modals.find.as_mut()
         {
             edited |= state.remove_predicate(index);
         }
-        if let Some(value) = explanation_change
+        if let Some(value) = result_actions.explanation_change
             && let Some(state) = self.ui.modals.find.as_mut()
         {
             state.explanation_open = value;
+        }
+        if restore_applied_search
+            && let Some(state) = self.ui.modals.find.as_mut()
+            && let Some((_, _, root)) = &state.last_query
+        {
+            let exclusions = format_index_exclusions(root, &self.content_index.exclusions(root));
+            state.restore_applied_search(exclusions);
+            edited = false;
+            run_now = false;
         }
         if edited {
             self.mark_find_edited(ctx);
@@ -1599,23 +3896,100 @@ impl App {
         if run_now {
             self.begin_find_search(ctx);
         }
-        if let Some((side, targets)) = open_selected_tabs {
-            let opened = self.ws.reveal_in_background_tabs(side, targets);
+        if let Some((side, targets, layout)) = result_actions.open_selected_tabs {
+            let opened = match layout {
+                results::ResultTabLayout::PerResult => {
+                    self.ws.reveal_in_background_tabs(side, targets)
+                }
+                results::ResultTabLayout::ByFolder => {
+                    self.ws.reveal_grouped_in_background_tabs(side, targets)
+                }
+            };
             if let Some(state) = self.ui.modals.find.as_mut() {
                 state.result_action_error = (!opened).then(|| "No tabs opened: the group exceeds available tab slots, a target is invalid, or an operation blocks tab changes".to_string());
             }
         }
-        if let Some((side, path)) = open_tab {
-            let opened = self.ws.reveal_in_background_tab(side, path);
+        if let Some((side, folders)) = result_actions.open_selected_folders {
+            let opened = self.ws.open_background_folders(side, folders);
             if let Some(state) = self.ui.modals.find.as_mut() {
-                state.result_action_error = (!opened)
-                    .then(|| "Could not open a tab: tab limit or a pending operation".to_string());
+                state.result_action_error = (!opened).then(|| "No folders opened: no valid folders, insufficient tab slots, or a pending operation".into());
             }
         }
-        if let Some(path) = reveal {
+        if let Some(path) = reveal_ignore_file {
+            let opened = std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
+                && self.ws.reveal_typed_path_in_tab(tab_side, path, false);
+            if let Some(state) = self.ui.modals.find.as_mut() {
+                state.result_action_error = (!opened).then(|| {
+                    "Could not reveal the rule file: file unavailable, tab limit or pending operation".into()
+                });
+            }
+            ctx.request_repaint();
+        }
+        let opened_tab = if let Some((side, folder)) = result_actions.open_folder_tab {
+            Some(self.ws.new_background_tab(side, folder))
+        } else {
+            result_actions
+                .open_tab
+                .map(|(side, path)| self.ws.reveal_in_background_tab(side, path))
+        };
+        if let Some(opened) = opened_tab
+            && let Some(state) = self.ui.modals.find.as_mut()
+        {
+            state.result_action_error = (!opened)
+                .then(|| "Could not open a tab: tab limit or a pending operation".to_string());
+        }
+        if let Some((identity, line)) = result_actions.preview_match {
+            let source = self.ws.active;
+            let target = source.other();
+            let path = identity.path.clone();
+            match self.ws.preview_search_match(source, identity) {
+                Ok(()) => {
+                    self.search_engine.cancel();
+                    self.ui.modals.find = None;
+                    if super::update::pane_tool_covers(&self.ui.tools, target) {
+                        self.ui.tools = super::ui_state::PaneTools::default();
+                    }
+                    super::render::queue_search_match_preview(ctx, target, path, line);
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(error) => {
+                    if let Some(state) = self.ui.modals.find.as_mut() {
+                        state.result_action_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(path) = result_actions.reveal {
             self.ws.reveal(&path);
         }
-        if let Some(path) = open_path {
+        if let Some((path, view)) = result_actions.browse_archive {
+            self.search_engine.cancel();
+            let find = self.ui.modals.find.take().map(|mut state| {
+                state.suspend_for_archive();
+                let mut archives = state.matching_archive_paths(SystemTime::now());
+                let current = archives
+                    .iter()
+                    .position(|archive| archive == &path)
+                    .unwrap_or_else(|| {
+                        archives.push(path.clone());
+                        archives.len() - 1
+                    });
+                FindArchiveReturn {
+                    find: Box::new(state),
+                    archives,
+                    current,
+                    opened: Default::default(),
+                }
+            });
+            self.open_archive_with_view(path, view, ctx);
+            if let Some(state) = self.ui.tools.archive.as_mut() {
+                state.return_to_find = find;
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(path) = result_actions.open_path {
             self.open_external(crate::ports::OpenRequest::OpenPath(path), ctx);
         }
         if save {
@@ -1624,6 +3998,8 @@ impl App {
                     .build_query()
                     .ok()
                     .map(|query| crate::smart_folder::Definition {
+                        pinned: false,
+                        result_limit: Some(state.result_limit),
                         name: state.save_name.trim().to_string(),
                         root: state.root.clone(),
                         query,
@@ -1656,2119 +4032,5 @@ impl App {
     }
 }
 
-/// Field transitions the find dialog applies after its UI pass. They are
-/// plain state edits, kept out of the frame code so they can be tested.
-impl FindState {
-    fn visible_result_count(&self) -> usize {
-        self.results
-            .iter()
-            .filter(|hit| !self.hidden_results.contains(&hit.location))
-            .count()
-    }
-
-    fn set_time_pivot(&mut self, pivot: crate::search::TimePivot, clock: SystemTime) {
-        if self.time_pivot == pivot {
-            return;
-        }
-        let highlighted = self
-            .highlighted_result
-            .and_then(|row| self.visible_result_order(clock).get(row).copied())
-            .map(|index| self.results[index].location.clone());
-        self.time_pivot = pivot;
-        self.highlighted_result = highlighted.and_then(|location| {
-            self.visible_result_order(clock)
-                .iter()
-                .position(|&index| self.results[index].location == location)
-        });
-        self.highlight_scroll_pending = self.highlighted_result.is_some();
-    }
-
-    fn set_result_sort(&mut self, sort: crate::search_order::Sort, clock: SystemTime) {
-        if self.result_sort == sort {
-            return;
-        }
-        let highlighted = self
-            .highlighted_result
-            .and_then(|row| self.visible_result_order(clock).get(row).copied())
-            .map(|index| self.results[index].location.clone());
-        self.result_sort = sort;
-        self.highlighted_result = highlighted.and_then(|location| {
-            self.visible_result_order(clock)
-                .iter()
-                .position(|&index| self.results[index].location == location)
-        });
-        self.highlight_scroll_pending = self.highlighted_result.is_some();
-    }
-    fn visible_result_order(&self, clock: SystemTime) -> Vec<usize> {
-        let mut order =
-            crate::search_order::order(&self.results, self.time_pivot, self.result_sort, clock);
-        order.retain(|&index| !self.hidden_results.contains(&self.results[index].location));
-        order
-    }
-
-    fn visible_selected_result_count(&self) -> usize {
-        self.results
-            .iter()
-            .filter(|hit| {
-                !self.hidden_results.contains(&hit.location)
-                    && self.selected_results.contains(&hit.location)
-            })
-            .count()
-    }
-
-    fn selected_result_tab_targets(&self, clock: SystemTime) -> Vec<PathBuf> {
-        self.visible_result_order(clock)
-            .into_iter()
-            .filter(|&index| {
-                self.selected_results
-                    .contains(&self.results[index].location)
-            })
-            .map(|index| self.results[index].reveal_path().to_path_buf())
-            .collect()
-    }
-
-    fn prepare_result_copy(
-        &mut self,
-        clock: SystemTime,
-        selected_only: bool,
-    ) -> Option<(String, usize)> {
-        self.result_action_error = None;
-        if matches!(
-            self.result_copy_format,
-            FindCopyFormat::DetailsJson | FindCopyFormat::RelativePaths
-        ) {
-            let result = if self.result_copy_format == FindCopyFormat::RelativePaths {
-                self.result_relative_paths_clipboard(clock, selected_only)
-            } else {
-                self.result_json(clock, selected_only)
-            };
-            match result {
-                Ok(value) => value,
-                Err(error) => {
-                    self.result_action_error = Some(error);
-                    None
-                }
-            }
-        } else if selected_only {
-            self.selected_result_paths_clipboard(clock)
-        } else {
-            self.visible_result_paths_clipboard(clock)
-        }
-    }
-    fn result_relative_paths_clipboard(
-        &self,
-        clock: SystemTime,
-        selected_only: bool,
-    ) -> Result<Option<(String, usize)>, String> {
-        let hits: Vec<_> = self
-            .visible_result_order(clock)
-            .into_iter()
-            .filter(|&i| {
-                !selected_only || self.selected_results.contains(&self.results[i].location)
-            })
-            .map(|i| &self.results[i])
-            .collect();
-        if hits.is_empty() {
-            return Ok(None);
-        }
-        let Some((_, _, root)) = &self.last_query else {
-            return Err("Relative paths need results bound to an applied search root".into());
-        };
-        let relative = |path: &std::path::Path| -> Result<String, String> {
-            let part = path
-                .strip_prefix(root)
-                .map_err(|_| "A result is outside the applied search root".to_string())?;
-            if !root.is_absolute()
-                || part.components().any(|c| {
-                    matches!(
-                        c,
-                        std::path::Component::ParentDir
-                            | std::path::Component::RootDir
-                            | std::path::Component::Prefix(_)
-                    )
-                })
-            {
-                return Err(
-                    "Relative paths need an absolute root and contained lexical paths".into(),
-                );
-            }
-            if part.as_os_str().is_empty() {
-                return Ok(".".into());
-            }
-            part.to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| "A relative path cannot be represented as UTF-8 text".into())
-        };
-        let lines: Result<Vec<_>, String> = hits
-            .iter()
-            .map(|hit| match &hit.location {
-                crate::search::SearchLocation::Native(path) => relative(path),
-                crate::search::SearchLocation::ArchiveMember {
-                    archive, member, ..
-                } => {
-                    if member.is_absolute()
-                        || member.components().any(|c| {
-                            matches!(
-                                c,
-                                std::path::Component::ParentDir
-                                    | std::path::Component::RootDir
-                                    | std::path::Component::Prefix(_)
-                            )
-                        })
-                    {
-                        return Err("An archive member has no contained relative path".into());
-                    }
-                    let archive = relative(archive)?;
-                    let member = member.to_str().ok_or_else(|| {
-                        "An archive member cannot be represented as UTF-8 text".to_string()
-                    })?;
-                    Ok(format!("{archive}!/{member}"))
-                }
-            })
-            .collect();
-        let paths: Vec<_> = lines?.into_iter().map(PathBuf::from).collect();
-        Ok(Some((
-            crate::clipboard::format(&paths, crate::clipboard::PathStyle::FullPath, None),
-            hits.len(),
-        )))
-    }
-
-    fn result_json(
-        &self,
-        clock: SystemTime,
-        selected_only: bool,
-    ) -> Result<Option<(String, usize)>, String> {
-        let Some((expression, mode, root)) = &self.last_query else {
-            return Err("Search JSON needs results bound to an applied query".into());
-        };
-        let hits: Vec<_> = self
-            .visible_result_order(clock)
-            .into_iter()
-            .filter(|&i| {
-                !selected_only || self.selected_results.contains(&self.results[i].location)
-            })
-            .map(|i| &self.results[i])
-            .collect();
-        if selected_only && hits.is_empty() {
-            return Ok(None);
-        }
-        let draft_differs = self.root != *root
-            || self.mode != *mode
-            || self
-                .build_query()
-                .map_or(true, |query| query.to_expression() != *expression);
-        let context = crate::search_report::Context {
-            expression,
-            mode: *mode,
-            root,
-            generation: self.generation,
-            source: &self.search_source,
-            completed: self.result_complete,
-            running: self.searching(),
-            pending_rerun: self.pending_rerun,
-            draft_differs,
-            scanned: self.scanned,
-            matched: self.matched,
-            skipped: self.content_skipped,
-            truncated: self.truncated,
-            archive_error: self.archive_error.as_deref(),
-            received_rows: self.results.len(),
-            visible_rows: self.visible_result_count(),
-            visible_selected_rows: self.visible_selected_result_count(),
-            pivot: self.time_pivot,
-            result_sort: self.result_sort,
-            selected_only,
-            ordered_at_utc: crate::listing_export::iso_8601_utc_precision(
-                clock,
-                chrono::SecondsFormat::AutoSi,
-            ),
-        };
-        let count = hits.len();
-        crate::search_report::json(&context, &hits).map(|text| Some((text, count)))
-    }
-
-    fn visible_result_paths_clipboard(&self, clock: SystemTime) -> Option<(String, usize)> {
-        self.result_paths_clipboard(clock, false)
-    }
-
-    fn selected_result_paths_clipboard(&self, clock: SystemTime) -> Option<(String, usize)> {
-        self.result_paths_clipboard(clock, true)
-    }
-
-    fn result_paths_clipboard(
-        &self,
-        clock: SystemTime,
-        selected_only: bool,
-    ) -> Option<(String, usize)> {
-        let hits: Vec<_> = self
-            .visible_result_order(clock)
-            .into_iter()
-            .filter(|&index| {
-                !selected_only
-                    || self
-                        .selected_results
-                        .contains(&self.results[index].location)
-            })
-            .map(|index| &self.results[index])
-            .collect();
-        if hits.is_empty() {
-            return None;
-        }
-        let text = match self.result_copy_format {
-            FindCopyFormat::RelativePaths => {
-                return self
-                    .result_relative_paths_clipboard(clock, selected_only)
-                    .ok()
-                    .flatten();
-            }
-            FindCopyFormat::DetailsJson => {
-                return self.result_json(clock, selected_only).ok().flatten();
-            }
-            FindCopyFormat::ParentFolders => {
-                let paths = hits
-                    .iter()
-                    .map(|hit| std::path::absolute(hit.reveal_path()).ok())
-                    .collect::<Option<Vec<_>>>()?;
-                let paths: Vec<_> = paths
-                    .into_iter()
-                    .filter(|path| path.parent().is_some())
-                    .collect();
-                if paths.is_empty() {
-                    return None;
-                }
-                let text =
-                    crate::clipboard::format(&paths, crate::clipboard::PathStyle::ParentPath, None);
-                let count = text.lines().count();
-                return Some((text, count));
-            }
-            FindCopyFormat::FileUrls => {
-                let paths = hits
-                    .iter()
-                    .map(|hit| {
-                        let path = hit.reveal_path();
-                        if path.is_absolute() {
-                            Some(path.to_path_buf())
-                        } else {
-                            std::path::absolute(path).ok()
-                        }
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                crate::clipboard::format(&paths, crate::clipboard::PathStyle::FileUrl, None)
-            }
-            FindCopyFormat::DetailsCsv => crate::listing_export::search_csv(
-                &hits.iter().map(|hit| &hit.entry).collect::<Vec<_>>(),
-            ),
-            FindCopyFormat::ShellArguments => hits
-                .iter()
-                .map(|hit| crate::clipboard::shell_quote(&hit.reveal_path().to_string_lossy()))
-                .collect::<Vec<_>>()
-                .join(" "),
-            FindCopyFormat::Paths
-            | FindCopyFormat::Names
-            | FindCopyFormat::NamesWithoutExtension => {
-                let paths: Vec<_> = hits.iter().map(|hit| hit.entry.path.clone()).collect();
-                let style = if self.result_copy_format == FindCopyFormat::Names {
-                    crate::clipboard::PathStyle::NameOnly
-                } else if self.result_copy_format == FindCopyFormat::NamesWithoutExtension {
-                    crate::clipboard::PathStyle::NameWithoutExtension
-                } else {
-                    crate::clipboard::PathStyle::FullPath
-                };
-                crate::clipboard::format(&paths, style, None)
-            }
-        };
-        Some((text, hits.len()))
-    }
-
-    fn select_all_visible_results(&mut self) {
-        self.selected_results = self
-            .results
-            .iter()
-            .filter(|hit| !self.hidden_results.contains(&hit.location))
-            .map(|hit| hit.location.clone())
-            .collect();
-        self.result_selection_anchor = None;
-    }
-
-    fn invert_visible_result_selection(&mut self) {
-        self.selected_results = self
-            .results
-            .iter()
-            .filter(|hit| {
-                !self.hidden_results.contains(&hit.location)
-                    && !self.selected_results.contains(&hit.location)
-            })
-            .map(|hit| hit.location.clone())
-            .collect();
-        self.result_selection_anchor = None;
-    }
-
-    fn results_match_current_root(&self) -> bool {
-        self.last_query
-            .as_ref()
-            .is_none_or(|(_, _, root)| root == &self.root)
-    }
-
-    fn remember_result_selection(&mut self) -> bool {
-        if !self.results_match_current_root() {
-            return false;
-        }
-        let locations: std::collections::HashSet<_> = self
-            .results
-            .iter()
-            .filter(|hit| {
-                !self.hidden_results.contains(&hit.location)
-                    && self.selected_results.contains(&hit.location)
-            })
-            .map(|hit| hit.location.clone())
-            .collect();
-        if locations.is_empty() {
-            return false;
-        }
-        self.remembered_result_selection = Some(FindResultSelection {
-            root: self.root.clone(),
-            locations,
-        });
-        true
-    }
-
-    fn restorable_result_selection_count(&self) -> usize {
-        if !self.results_match_current_root() {
-            return 0;
-        }
-        let Some(remembered) = self
-            .remembered_result_selection
-            .as_ref()
-            .filter(|saved| saved.root == self.root)
-        else {
-            return 0;
-        };
-        self.results
-            .iter()
-            .filter(|hit| {
-                !self.hidden_results.contains(&hit.location)
-                    && remembered.locations.contains(&hit.location)
-            })
-            .count()
-    }
-
-    fn restore_result_selection(&mut self) -> bool {
-        if !self.results_match_current_root() {
-            return false;
-        }
-        let Some(remembered) = self
-            .remembered_result_selection
-            .as_ref()
-            .filter(|saved| saved.root == self.root)
-        else {
-            return false;
-        };
-        let locations: std::collections::HashSet<_> = self
-            .results
-            .iter()
-            .filter(|hit| {
-                !self.hidden_results.contains(&hit.location)
-                    && remembered.locations.contains(&hit.location)
-            })
-            .map(|hit| hit.location.clone())
-            .collect();
-        if locations.is_empty() {
-            return false;
-        }
-        self.selected_results = locations;
-        self.result_selection_anchor = None;
-        true
-    }
-
-    fn clear_result_selection(&mut self) {
-        self.selected_results.clear();
-        self.result_selection_anchor = None;
-    }
-
-    fn select_only_result(
-        &mut self,
-        location: crate::search::SearchLocation,
-        clock: SystemTime,
-    ) -> bool {
-        let order = self.visible_result_order(clock);
-        let Some(row) = order
-            .iter()
-            .position(|&index| self.results[index].location == location)
-        else {
-            return false;
-        };
-        self.selected_results.clear();
-        self.selected_results.insert(location.clone());
-        self.result_selection_anchor = Some(location);
-        self.highlighted_result = Some(row);
-        self.highlight_scroll_pending = false;
-        true
-    }
-
-    fn select_result(
-        &mut self,
-        location: crate::search::SearchLocation,
-        range: bool,
-        clock: SystemTime,
-    ) {
-        let order = self.visible_result_order(clock);
-        let Some(target) = order
-            .iter()
-            .position(|&index| self.results[index].location == location)
-        else {
-            return;
-        };
-        if range
-            && let Some(anchor) = self.result_selection_anchor.as_ref().and_then(|anchor| {
-                order
-                    .iter()
-                    .position(|&index| &self.results[index].location == anchor)
-            })
-        {
-            for &index in &order[anchor.min(target)..=anchor.max(target)] {
-                self.selected_results
-                    .insert(self.results[index].location.clone());
-            }
-        } else {
-            if !self.selected_results.remove(&location) {
-                self.selected_results.insert(location.clone());
-            }
-            self.result_selection_anchor = Some(location);
-        }
-    }
-
-    fn highlighted_result_target(&self, clock: SystemTime) -> Option<PathBuf> {
-        let index = *self
-            .visible_result_order(clock)
-            .get(self.highlighted_result?)?;
-        self.results
-            .get(index)
-            .map(|hit| hit.reveal_path().to_path_buf())
-    }
-
-    fn hide_selected_results(&mut self) -> usize {
-        let targets: std::collections::HashSet<_> = self
-            .results
-            .iter()
-            .filter(|hit| {
-                self.selected_results.contains(&hit.location)
-                    && !self.hidden_results.contains(&hit.location)
-            })
-            .map(|hit| hit.location.clone())
-            .collect();
-        let count = targets.len();
-        if count == 0 {
-            return 0;
-        }
-        self.selected_results
-            .retain(|location| !targets.contains(location));
-        if self
-            .result_selection_anchor
-            .as_ref()
-            .is_some_and(|anchor| targets.contains(anchor))
-        {
-            self.result_selection_anchor = None;
-        }
-        if self
-            .explanation_open
-            .as_ref()
-            .is_some_and(|key| targets.contains(&key.1))
-        {
-            self.explanation_open = None;
-        }
-        self.hidden_results.extend(targets);
-        self.highlighted_result = None;
-        self.highlight_scroll_pending = false;
-        count
-    }
-
-    fn hide_result(&mut self, location: crate::search::SearchLocation) {
-        if !self.results.iter().any(|hit| hit.location == location) {
-            return;
-        }
-        if self
-            .explanation_open
-            .as_ref()
-            .is_some_and(|key| key.1 == location)
-        {
-            self.explanation_open = None;
-        }
-        self.selected_results.remove(&location);
-        if self.result_selection_anchor.as_ref() == Some(&location) {
-            self.result_selection_anchor = None;
-        }
-        self.hidden_results.insert(location);
-        self.highlighted_result = None;
-        self.highlight_scroll_pending = false;
-    }
-
-    fn restore_hidden_results(&mut self) {
-        self.hidden_results.clear();
-        self.highlighted_result = None;
-        self.highlight_scroll_pending = false;
-    }
-
-    /// The exclusion editor's lines as paths, blank lines dropped.
-    fn exclusion_paths(&self) -> Vec<PathBuf> {
-        self.index_exclusions
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(PathBuf::from)
-            .collect()
-    }
-
-    /// Load a history entry's query and root, with `exclusions` formatted
-    /// for that root, and close the history list.
-    fn replay(&mut self, entry: crate::search::QueryHistoryEntry, exclusions: String) {
-        self.expression = entry.expression;
-        self.mode = entry.mode;
-        self.root = entry.root;
-        self.index_exclusions = exclusions;
-        self.index_rerun_after_build = false;
-        self.history_open = false;
-    }
-
-    /// Search under `root` instead, with `exclusions` formatted for it.
-    fn change_root(&mut self, root: PathBuf, exclusions: String) {
-        self.root = root;
-        self.index_exclusions = exclusions;
-        self.index_rerun_after_build = false;
-    }
-
-    /// Drop the query's `index`th predicate chip; false when the query does
-    /// not parse or has no such predicate.
-    fn remove_predicate(&mut self, index: usize) -> bool {
-        let Ok(mut query) = self.build_query() else {
-            return false;
-        };
-        if index >= query.predicates.len() {
-            return false;
-        }
-        query.predicates.remove(index);
-        self.expression = query.to_expression();
-        true
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::{FindCopyFormat, FindState};
-    use super::{
-        add_smart_folder, explain_key, explained_hit, fail_find_search_start, history_row_label,
-        index_build_refusal, index_skipped_summary, move_result_highlight, pivot_order,
-        result_row_height, search_root_error,
-    };
-    use std::path::PathBuf;
-    use std::time::{Duration, SystemTime};
-
-    fn json_state() -> FindState {
-        let root = if cfg!(windows) {
-            PathBuf::from(r"C:\x")
-        } else {
-            PathBuf::from("/x")
-        };
-        let mut state = FindState {
-            root: root.clone(),
-            expression: "name:report".into(),
-            result_copy_format: FindCopyFormat::DetailsJson,
-            result_complete: true,
-            ran: true,
-            scanned: 8,
-            matched: 3,
-            search_source: "Indexed snapshot".into(),
-            results: vec![
-                hit("report-a", None),
-                hit("report-hidden", None),
-                hit("bundle.zip!/report-a", None),
-            ],
-            ..Default::default()
-        };
-        for hit in &mut state.results {
-            hit.entry.path = root.join(&hit.entry.name);
-            hit.location = crate::search::SearchLocation::Native(hit.entry.path.clone());
-        }
-        state.results[2].location = crate::search::SearchLocation::ArchiveMember {
-            archive: root.join("bundle.zip"),
-            member: "report-a".into(),
-            index: 7,
-        };
-        state.results[0].explanation = crate::search::MatchExplanation {
-            total_score: 42,
-            components: vec![crate::search::MatchComponent {
-                field: "name",
-                detail: "пример\n".into(),
-                score: 42,
-                matched_ranges: vec![(0, 3)],
-            }],
-        };
-        state.last_query = Some(("name:report".into(), state.mode, state.root.clone()));
-        state
-    }
-    #[test]
-    fn created_report_preserves_exact_native_times_without_archive_fallback() {
-        let mut state = json_state();
-        for (value, expected) in [
-            (None, None),
-            (Some(SystemTime::UNIX_EPOCH), Some("1970-01-01T00:00:00Z")),
-            (
-                Some(SystemTime::UNIX_EPOCH - std::time::Duration::from_millis(500)),
-                Some("1969-12-31T23:59:59.500Z"),
-            ),
-        ] {
-            state.results[0].entry.created = value;
-            state.results[2].entry.created = value;
-            let (text, _) = state
-                .result_json(SystemTime::now(), false)
-                .unwrap()
-                .unwrap();
-            let r: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(r["rows"][0]["created_utc"].as_str(), expected);
-            assert!(r["rows"][2]["created_utc"].is_null());
-        }
-    }
-
-    #[test]
-    fn changed_report_preserves_exact_native_times_without_archive_fallback() {
-        let mut state = json_state();
-        for (value, expected) in [
-            (None, None),
-            (Some(SystemTime::UNIX_EPOCH), Some("1970-01-01T00:00:00Z")),
-            (
-                Some(SystemTime::UNIX_EPOCH - std::time::Duration::from_millis(500)),
-                Some("1969-12-31T23:59:59.500Z"),
-            ),
-        ] {
-            state.results[0].entry.changed = value;
-            state.results[2].entry.changed = value;
-            let (text, _) = state
-                .result_json(SystemTime::now(), false)
-                .unwrap()
-                .unwrap();
-            let r: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(r["rows"][0]["changed_utc"].as_str(), expected);
-            assert!(r["rows"][2]["changed_utc"].is_null());
-        }
-    }
-
-    #[test]
-    fn metric_query_report_preserves_zero_full_width_and_unknown_values() {
-        let mut state = json_state();
-        for value in [Some(0), Some(u64::MAX), None] {
-            state.results[0].entry.allocated_size = value;
-            state.results[0].entry.hard_links = value;
-            let (text, _) = state
-                .result_json(SystemTime::now(), false)
-                .unwrap()
-                .unwrap();
-            let report: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(report["rows"][0]["allocated_bytes"].as_u64(), value);
-            assert_eq!(report["rows"][0]["hard_links"].as_u64(), value);
-        }
-    }
-
-    #[test]
-    fn search_json_uses_applied_context_and_distinct_locations_in_visible_selected_order() {
-        let now = SystemTime::now();
-        let mut state = json_state();
-        state.hide_result(state.results[1].location.clone());
-        state.select_result(state.results[2].location.clone(), false, now);
-        state.results[0].entry.modified =
-            SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(1 << 43));
-        state.expression = "type:invalid".into();
-        state.root = "/another".into();
-        state.mode = crate::query::MatchMode::Regex;
-        state.pending_rerun = true;
-        let (text, count) = state.result_json(now, false).unwrap().unwrap();
-        let full: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(full["context"]["expression"], "name:report");
-        assert_eq!(full["context"]["mode"], "Exact");
-        assert_eq!(
-            full["root"]["text"],
-            state.last_query.as_ref().unwrap().2.to_str().unwrap()
-        );
-        assert_eq!(full["context"]["source"], "Indexed snapshot");
-        assert_eq!(full["context"]["received_rows"], 3);
-        assert_eq!(full["context"]["visible_rows"], 2);
-        assert_eq!(full["context"]["visible_selected_rows"], 1);
-        assert_eq!(full["context"]["draft_differs"], true);
-        assert_eq!(full["context"]["pending_rerun"], true);
-        assert_eq!(full["partial"], false);
-        assert_eq!(full["rows"][0]["location"]["kind"], "native");
-        assert!(full["rows"][0]["modified_utc"].is_null());
-        assert_eq!(full["rows"][0]["score"], 42);
-        assert_eq!(full["rows"][0]["explanation"][0]["detail"], "пример\n");
-        assert_eq!(
-            full["rows"][0]["explanation"][0]["matched_character_ranges"],
-            serde_json::json!([[0, 3]])
-        );
-        assert_eq!(full["rows"][1]["location"]["kind"], "archive_member");
-        assert_eq!(full["rows"][1]["location"]["member"]["text"], "report-a");
-        assert_eq!(full["rows"][1]["location"]["index"], 7);
-        assert!(full["rows"][1]["native_id"].is_null());
-        let (text, count) = state.result_json(now, true).unwrap().unwrap();
-        let selected: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(selected["scope"], "visible_selected_results");
-        assert_eq!(selected["rows"][0]["location"], full["rows"][1]["location"]);
-    }
-    #[test]
-    fn search_json_marks_partial_and_can_export_an_empty_completed_query() {
-        let now = SystemTime::now();
-        let mut state = json_state();
-        state.results.clear();
-        state.matched = 0;
-        let (text, count) = state.prepare_result_copy(now, false).unwrap();
-        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(count, 0);
-        assert_eq!(report["rows"], serde_json::json!([]));
-        assert_eq!(report["partial"], false);
-        assert!(state.result_json(now, true).unwrap().is_none());
-        for reason in 0..4 {
-            state.result_complete = reason != 0;
-            state.truncated = reason == 1;
-            state.content_skipped = usize::from(reason == 2);
-            state.archive_error = (reason == 3).then(|| "bad archive".into());
-            let (text, _) = state.result_json(now, false).unwrap().unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&text).unwrap()["partial"],
-                true
-            );
-        }
-        state.last_query = None;
-        assert!(state.prepare_result_copy(now, false).is_none());
-        assert!(
-            state
-                .result_action_error
-                .as_ref()
-                .unwrap()
-                .contains("applied query")
-        );
-    }
-    #[test]
-    fn search_json_is_bounded_and_reports_refusal_before_a_clipboard_value_exists() {
-        let now = SystemTime::now();
-        let mut state = json_state();
-        state.results[0].entry.name = "x".repeat(1024 * 1024 + 1);
-        assert!(state.prepare_result_copy(now, false).is_none());
-        assert!(
-            state
-                .result_action_error
-                .as_ref()
-                .unwrap()
-                .contains("1 MiB")
-        );
-        state.results[0].entry.name = "=formula,\"\n\t".into();
-        let (text, count) = state.prepare_result_copy(now, false).unwrap();
-        assert_eq!(count, 3);
-        assert!(state.result_action_error.is_none());
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&text).unwrap()["rows"][0]["display_name"],
-            state.results[0].entry.name
-        );
-        state.results[2].location = crate::search::SearchLocation::ArchiveMember {
-            archive: "/x/bundle.zip".into(),
-            member: "../escape".into(),
-            index: 7,
-        };
-        assert!(state.prepare_result_copy(now, false).is_none());
-        assert!(
-            state
-                .result_action_error
-                .as_ref()
-                .unwrap()
-                .contains("traversal")
-        );
-        state.results[2].location = crate::search::SearchLocation::Native("/different".into());
-        assert!(state.prepare_result_copy(now, false).is_none());
-    }
-    #[cfg(unix)]
-    #[test]
-    fn search_json_preserves_non_utf8_path_bytes_without_replacement_and_ties_by_location() {
-        use std::os::unix::ffi::OsStringExt;
-        let mut state = json_state();
-        let raw = PathBuf::from(std::ffi::OsString::from_vec(b"/x/raw\xff\n.txt".to_vec()));
-        state.results[0].entry.path = raw.clone();
-        state.results[0].location = crate::search::SearchLocation::Native(raw);
-        state.results[0].identity = crate::search::FileIdentity::Native {
-            volume: u64::MAX,
-            file: u64::MAX - 1,
-        };
-        state.results[1].identity = state.results[0].identity.clone();
-        let (text, _) = state
-            .result_json(SystemTime::now(), false)
-            .unwrap()
-            .unwrap();
-        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(
-            report["rows"][0]["native_id"]["device_id"].as_u64(),
-            Some(u64::MAX)
-        );
-        assert_eq!(
-            report["rows"][0]["native_id"]["file_id"].as_u64(),
-            Some(u64::MAX - 1)
-        );
-        assert_eq!(
-            report["rows"][0]["location"]["path"],
-            serde_json::json!({"encoding":"unix_bytes_hex","hex":"2f782f726177ff0a2e747874"})
-        );
-        state.select_result(state.results[0].location.clone(), false, SystemTime::now());
-        state.select_result(state.results[1].location.clone(), false, SystemTime::now());
-        let (text, count) = state.result_json(SystemTime::now(), true).unwrap().unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&text).unwrap()["exported_rows"],
-            2
-        );
-    }
-
-    #[test]
-    fn exclusion_editor_lines_become_trimmed_paths() {
-        let state = FindState {
-            index_exclusions: "  /a/node_modules \n\n/b\n   ".to_string(),
-            ..FindState::default()
-        };
-        assert_eq!(
-            state.exclusion_paths(),
-            [PathBuf::from("/a/node_modules"), PathBuf::from("/b")]
-        );
-    }
-
-    #[test]
-    fn replay_and_root_change_reset_the_index_rerun() {
-        let mut state = FindState {
-            history_open: true,
-            index_rerun_after_build: true,
-            ..FindState::default()
-        };
-        state.replay(
-            crate::search::QueryHistoryEntry {
-                expression: "report".to_string(),
-                mode: crate::query::MatchMode::default(),
-                root: PathBuf::from("/docs"),
-                result_count: 3,
-                scanned: 10,
-                duration_ms: 5,
-                last_run: 1,
-            },
-            "/docs/tmp".to_string(),
-        );
-        assert_eq!(state.expression, "report");
-        assert_eq!(state.root, PathBuf::from("/docs"));
-        assert_eq!(state.index_exclusions, "/docs/tmp");
-        assert!(!state.history_open && !state.index_rerun_after_build);
-
-        state.index_rerun_after_build = true;
-        state.change_root(PathBuf::from("/other"), String::new());
-        assert_eq!(state.root, PathBuf::from("/other"));
-        assert!(!state.index_rerun_after_build);
-    }
-
-    #[test]
-    fn failed_restart_retires_the_previous_search_run() {
-        let root = crate::testutil::TempDir::new();
-        let engine = crate::search::SearchEngine::default();
-        let run = engine
-            .start(
-                root.path().to_path_buf(),
-                crate::query::Query::default(),
-                10,
-                std::sync::Arc::new(|| {}),
-            )
-            .unwrap();
-        let mut state = FindState {
-            run: Some(run),
-            pending_rerun: true,
-            ..FindState::default()
-        };
-
-        fail_find_search_start(&mut state, "provider refused".to_string());
-
-        assert!(!state.searching());
-        assert!(!state.pending_rerun);
-        assert_eq!(state.error.as_deref(), Some("provider refused"));
-        engine.cancel();
-    }
-
-    #[test]
-    fn removing_a_predicate_rewrites_the_expression() {
-        let mut state = FindState::default();
-        assert!(!state.remove_predicate(0), "an empty query has no chips");
-        state.expression = "name:report path:docs".to_string();
-        assert!(!state.remove_predicate(2));
-        assert!(state.remove_predicate(0));
-        let query = state.build_query().unwrap();
-        assert_eq!(
-            query.predicates,
-            [crate::query::Predicate::PathContains("docs".to_string())]
-        );
-    }
-
-    fn hit(name: &str, modified: Option<SystemTime>) -> crate::search::SearchHit {
-        let path = PathBuf::from(format!("/x/{name}"));
-        crate::search::SearchHit {
-            entry: crate::panel::FileEntry {
-                symlink: None,
-                permissions: None,
-                allocated_size: None,
-                hard_links: None,
-                owner_uid: None,
-                owner_gid: None,
-                accessed: None,
-                created: None,
-                accessed_str: "Unavailable".into(),
-                created_str: "Unavailable".into(),
-                changed: None,
-                changed_str: "Unavailable".into(),
-                name: name.to_string(),
-                name_lower: name.to_lowercase(),
-                sort_key: crate::panel::diacritic_sort_key(&name.to_lowercase()),
-                path: path.clone(),
-                identity: crate::panel::ListingIdentity::Unavailable,
-                is_dir: false,
-                size: 1,
-                extension: String::new(),
-                modified,
-                modified_str: String::new(),
-                size_str: String::new(),
-            },
-            identity: crate::search::FileIdentity::Native { volume: 1, file: 1 },
-            accessed: None,
-            explanation: crate::search::MatchExplanation::default(),
-            location: crate::search::SearchLocation::Native(path),
-        }
-    }
-
-    #[test]
-    fn highlighted_background_tab_target_uses_visible_order_and_archive_container() {
-        let now = SystemTime::now();
-        let mut archived = hit("member.txt", Some(now));
-        let archive = PathBuf::from("/bundle.zip");
-        archived.location = crate::search::SearchLocation::ArchiveMember {
-            archive: archive.clone(),
-            member: PathBuf::from("member.txt"),
-            index: 0,
-        };
-        let mut state = FindState {
-            results: vec![hit("hidden", None), archived],
-            ..FindState::default()
-        };
-        assert!(state.highlighted_result_target(now).is_none());
-        state.hide_result(state.results[0].location.clone());
-        for pivot in crate::search::TimePivot::ALL {
-            state.time_pivot = pivot;
-            state.highlighted_result = Some(0);
-            assert_eq!(state.highlighted_result_target(now), Some(archive.clone()));
-        }
-        state.highlighted_result = Some(1);
-        assert!(state.highlighted_result_target(now).is_none());
-        state.hide_result(state.results[1].location.clone());
-        state.highlighted_result = Some(0);
-        assert!(state.highlighted_result_target(now).is_none());
-    }
-
-    #[test]
-    fn context_selection_tracks_visible_locations_and_ignores_hidden_targets() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            results: vec![
-                hit("one.txt", None),
-                hit("hard.txt", None),
-                hit("hidden.txt", None),
-            ],
-            ..FindState::default()
-        };
-        let one = state.results[0].location.clone();
-        let other = state.results[1].location.clone();
-        let hidden = state.results[2].location.clone();
-        state.select_all_visible_results();
-        state.hide_result(hidden.clone());
-        assert!(state.select_only_result(other.clone(), now));
-        assert_eq!(
-            state.selected_results,
-            std::collections::HashSet::from([other.clone()])
-        );
-        assert_eq!(state.highlighted_result, Some(1));
-        assert_eq!(state.result_selection_anchor, Some(other.clone()));
-        assert!(!state.select_only_result(hidden, now));
-        assert!(!state.select_only_result(
-            crate::search::SearchLocation::Native(PathBuf::from("/missing")),
-            now
-        ));
-        assert_eq!(
-            state.selected_results,
-            std::collections::HashSet::from([other])
-        );
-        state.results.swap(0, 1);
-        assert!(state.select_only_result(one.clone(), now));
-        assert_eq!(
-            state.selected_results,
-            std::collections::HashSet::from([one])
-        );
-        assert_eq!(state.highlighted_result, Some(1));
-    }
-
-    #[test]
-    fn find_relative_paths_bind_applied_root_and_preserve_members_view_and_selection() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            root: "/draft/elsewhere".into(),
-            last_query: Some(("".into(), crate::query::MatchMode::Exact, "/x".into())),
-            result_copy_format: FindCopyFormat::RelativePaths,
-            results: vec![
-                hit("nested/файл.txt", None),
-                hit("bundle.zip!/ignored", None),
-                hit("hidden.txt", None),
-            ],
-            ..Default::default()
-        };
-        state.results[1].location = crate::search::SearchLocation::ArchiveMember {
-            archive: "/x/packs/bundle.zip".into(),
-            member: "deep/member.txt".into(),
-            index: 7,
-        };
-        state
-            .hidden_results
-            .insert(state.results[2].location.clone());
-        state
-            .selected_results
-            .insert(state.results[1].location.clone());
-        state.result_sort = crate::search_order::Sort {
-            field: crate::search_order::Field::Rank,
-            descending: true,
-        };
-        assert_eq!(
-            state.prepare_result_copy(now, false),
-            Some((
-                "packs/bundle.zip!/deep/member.txt\nnested/файл.txt".into(),
-                2
-            ))
-        );
-        assert_eq!(
-            state.prepare_result_copy(now, true),
-            Some(("packs/bundle.zip!/deep/member.txt".into(), 1))
-        );
-        assert_eq!(state.root, PathBuf::from("/draft/elsewhere"));
-        assert_eq!(state.selected_results.len(), 1);
-        state.results[0].location = crate::search::SearchLocation::Native("/x".into());
-        assert_eq!(
-            state.prepare_result_copy(now, false),
-            Some(("packs/bundle.zip!/deep/member.txt\n.".into(), 2))
-        );
-        state.selected_results.clear();
-        assert!(state.prepare_result_copy(now, true).is_none());
-        state.results[0].location =
-            crate::search::SearchLocation::Native("/x/line\nbreak.txt".into());
-        assert_eq!(
-            state.prepare_result_copy(now, false),
-            Some((
-                "packs/bundle.zip!/deep/member.txt\nline\\nbreak.txt".into(),
-                2
-            ))
-        );
-    }
-    #[test]
-    fn find_relative_paths_refuse_unbound_outside_and_traversing_rows_atomically() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            result_copy_format: FindCopyFormat::RelativePaths,
-            results: vec![hit("good.txt", None), hit("second.txt", None)],
-            ..Default::default()
-        };
-        assert!(state.prepare_result_copy(now, false).is_none());
-        assert!(
-            state
-                .result_action_error
-                .as_ref()
-                .unwrap()
-                .contains("applied search root")
-        );
-        state.last_query = Some(("".into(), crate::query::MatchMode::Exact, "/x".into()));
-        for path in ["/xy/other", "/x/../outside"] {
-            state.results[1].location = crate::search::SearchLocation::Native(path.into());
-            assert!(state.prepare_result_copy(now, false).is_none());
-            assert!(state.result_action_error.is_some());
-        }
-        state.results[1].location = crate::search::SearchLocation::ArchiveMember {
-            archive: "/x/a.zip".into(),
-            member: "../bad".into(),
-            index: 0,
-        };
-        assert!(state.prepare_result_copy(now, false).is_none());
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt;
-            state.results[1].location = crate::search::SearchLocation::Native(PathBuf::from(
-                std::ffi::OsString::from_vec(b"/x/\xff".to_vec()),
-            ));
-            assert!(state.prepare_result_copy(now, false).is_none());
-            assert!(
-                state
-                    .result_action_error
-                    .as_ref()
-                    .unwrap()
-                    .contains("UTF-8")
-            );
-        }
-        state.results[1].location = crate::search::SearchLocation::Native("/x/second.txt".into());
-        assert_eq!(
-            state.prepare_result_copy(now, false),
-            Some(("good.txt\nsecond.txt".into(), 2))
-        );
-        assert!(state.result_action_error.is_none());
-    }
-
-    #[test]
-    fn find_parent_folders_deduplicate_real_targets_in_visible_order() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            result_copy_format: FindCopyFormat::ParentFolders,
-            results: vec![
-                hit("first/a", None),
-                hit("first/b", None),
-                hit("second/c", None),
-                hit("hidden/d", None),
-                hit("bundle.zip!/one", None),
-                hit("bundle.zip!/two", None),
-                hit("folder", None),
-            ],
-            ..Default::default()
-        };
-        for index in [4, 5] {
-            state.results[index].location = crate::search::SearchLocation::ArchiveMember {
-                archive: PathBuf::from("/packs/bundle.zip"),
-                member: PathBuf::from(index.to_string()),
-                index,
-            };
-        }
-        state.results[6].entry.is_dir = true;
-        state.hide_result(state.results[3].location.clone());
-        assert_eq!(
-            state.visible_result_paths_clipboard(now),
-            Some(("/x/first\n/x/second\n/packs\n/x".into(), 4))
-        );
-        state.selected_results.extend([
-            state.results[1].location.clone(),
-            state.results[4].location.clone(),
-        ]);
-        assert_eq!(
-            state.selected_result_paths_clipboard(now),
-            Some(("/x/first\n/packs".into(), 2))
-        );
-        state.selected_results.clear();
-        assert!(state.selected_result_paths_clipboard(now).is_none());
-        state.results = vec![hit("root", None)];
-        state.results[0].location = crate::search::SearchLocation::Native(PathBuf::from("/"));
-        assert!(state.visible_result_paths_clipboard(now).is_none());
-    }
-
-    #[test]
-    fn find_names_without_extensions_preserve_members_dotfiles_order_and_selection() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            result_copy_format: FindCopyFormat::NamesWithoutExtension,
-            results: vec![
-                hit(".env", None),
-                hit("archive.tar.gz", None),
-                hit("hidden.txt", None),
-                hit("folder.with.dots", None),
-                hit("bundle.zip!/name.txt", None),
-                hit("name.md", None),
-                hit("line\nname.txt", None),
-                hit("ёж.文.txt", None),
-            ],
-            ..Default::default()
-        };
-        state.results[3].entry.is_dir = true;
-        state.results[4].location = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/bundles/container.zip"),
-            member: PathBuf::from("name.txt"),
-            index: 0,
-        };
-        state.hide_result(state.results[2].location.clone());
-        assert_eq!(
-            state.visible_result_paths_clipboard(now),
-            Some((
-                ".env\narchive.tar\nfolder.with\nname\nname\nline\\nname\nёж.文".into(),
-                7
-            ))
-        );
-        state.selected_results.extend([
-            state.results[4].location.clone(),
-            state.results[5].location.clone(),
-        ]);
-        assert_eq!(
-            state.selected_result_paths_clipboard(now),
-            Some(("name\nname".into(), 2))
-        );
-        state.selected_results.clear();
-        assert!(state.selected_result_paths_clipboard(now).is_none());
-        state.results.clear();
-        assert!(state.visible_result_paths_clipboard(now).is_none());
-    }
-
-    #[test]
-    fn find_file_urls_preserve_visible_selection_order_and_real_archive_containers() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            result_copy_format: FindCopyFormat::FileUrls,
-            results: vec![
-                hit("a b#?%.txt", None),
-                hit("hidden.txt", None),
-                hit("bundle.zip!/one.txt", None),
-                hit("bundle.zip!/two.txt", None),
-            ],
-            ..Default::default()
-        };
-        for (index, member) in [(2, "one.txt"), (3, "two.txt")] {
-            state.results[index].location = crate::search::SearchLocation::ArchiveMember {
-                archive: PathBuf::from("/x/a b.zip"),
-                member: PathBuf::from(member),
-                index,
-            };
-        }
-        let hidden = state.results[1].location.clone();
-        state.hide_result(hidden);
-        assert_eq!(
-            state.visible_result_paths_clipboard(now),
-            Some((
-                "file:///x/a%20b%23%3F%25.txt\nfile:///x/a%20b.zip\nfile:///x/a%20b.zip".into(),
-                3
-            ))
-        );
-        state
-            .selected_results
-            .insert(state.results[3].location.clone());
-        assert_eq!(
-            state.selected_result_paths_clipboard(now),
-            Some(("file:///x/a%20b.zip".into(), 1))
-        );
-        state.selected_results.clear();
-        assert!(state.selected_result_paths_clipboard(now).is_none());
-        state.results.clear();
-        assert!(state.visible_result_paths_clipboard(now).is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn find_file_urls_preserve_raw_name_bytes_controls_and_relative_targets() {
-        use std::os::unix::ffi::OsStringExt;
-        let now = SystemTime::now();
-        let mut raw = hit("raw", None);
-        let path = PathBuf::from(std::ffi::OsString::from_vec(b"/x/raw\xff\n\t.txt".to_vec()));
-        raw.entry.path = path.clone();
-        raw.location = crate::search::SearchLocation::Native(path);
-        let mut state = FindState {
-            result_copy_format: FindCopyFormat::FileUrls,
-            results: vec![raw],
-            ..Default::default()
-        };
-        assert_eq!(
-            state.visible_result_paths_clipboard(now),
-            Some(("file:///x/raw%FF%0A%09.txt".into(), 1))
-        );
-        let relative = PathBuf::from("relative file.txt");
-        state.results[0].entry.path = relative.clone();
-        state.results[0].location = crate::search::SearchLocation::Native(relative);
-        let (text, count) = state.visible_result_paths_clipboard(now).unwrap();
-        assert!(text.starts_with("file:///"));
-        assert!(text.ends_with("/relative%20file.txt"));
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn find_details_csv_copies_visible_or_selected_metadata_in_display_order() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            result_copy_format: FindCopyFormat::DetailsCsv,
-            results: vec![
-                hit("same.txt", None),
-                hit("hidden.txt", None),
-                hit("bundle.zip!/same.txt", None),
-            ],
-            ..FindState::default()
-        };
-        state.results[2].entry.name = "same.txt".into();
-        state.results[2].entry.name_lower = "same.txt".into();
-        state.results[2].entry.sort_key = "same.txt".into();
-        state.results[2].location = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/x/bundle.zip"),
-            member: PathBuf::from("same.txt"),
-            index: 0,
-        };
-        state.hide_result(state.results[1].location.clone());
-        let (text, count) = state.visible_result_paths_clipboard(now).unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(
-            text,
-            "Path,Name,Kind,Size (bytes),Modified\n/x/same.txt,same.txt,file,1,\n/x/bundle.zip!/same.txt,same.txt,file,1,\n"
-        );
-        state.select_result(state.results[2].location.clone(), false, now);
-        assert_eq!(
-            state.selected_result_paths_clipboard(now),
-            Some((
-                "Path,Name,Kind,Size (bytes),Modified\n/x/bundle.zip!/same.txt,same.txt,file,1,\n"
-                    .into(),
-                1
-            ))
-        );
-        state.results.swap(0, 2);
-        assert!(
-            state
-                .visible_result_paths_clipboard(now)
-                .unwrap()
-                .0
-                .starts_with("Path,Name,Kind,Size (bytes),Modified\n/x/bundle.zip!/same.txt,")
-        );
-        state.clear_result_selection();
-        assert!(state.selected_result_paths_clipboard(now).is_none());
-    }
-
-    #[test]
-    fn find_copy_formats_preserve_names_and_parse_as_literal_shell_arguments() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            results: vec![
-                hit("it's $(printf HACK)\nfile.txt", None),
-                hit("hidden.txt", None),
-                hit("bundle.zip!/a.txt", None),
-            ],
-            ..FindState::default()
-        };
-        state.results[2].location = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/x/archive space.zip"),
-            member: PathBuf::from("a.txt"),
-            index: 0,
-        };
-        state.select_all_visible_results();
-        state.hide_result(state.results[1].location.clone());
-        state.result_copy_format = FindCopyFormat::Names;
-        assert_eq!(
-            state.selected_result_paths_clipboard(now),
-            Some(("it's $(printf HACK)\\nfile.txt\na.txt".into(), 2))
-        );
-        state.result_copy_format = FindCopyFormat::ShellArguments;
-        let (text, count) = state.selected_result_paths_clipboard(now).unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(
-            text,
-            "'/x/it'\\''s $(printf HACK)\nfile.txt' '/x/archive space.zip'"
-        );
-        #[cfg(unix)]
-        {
-            let script = format!("set -- {text}; printf '%s\\0' \"$@\"");
-            let output = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(script)
-                .output()
-                .unwrap();
-            assert!(output.status.success());
-            assert_eq!(
-                output.stdout,
-                b"/x/it's $(printf HACK)\nfile.txt\0/x/archive space.zip\0"
-            );
-        }
-        state.result_copy_format = FindCopyFormat::Paths;
-        assert!(
-            state
-                .selected_result_paths_clipboard(now)
-                .unwrap()
-                .0
-                .ends_with("/x/bundle.zip!/a.txt")
-        );
-        state.clear_result_selection();
-        assert!(state.selected_result_paths_clipboard(now).is_none());
-        assert_eq!(state.visible_result_paths_clipboard(now).unwrap().1, 2);
-    }
-
-    #[test]
-    fn remembered_find_selection_is_root_bound_and_restores_only_current_visible_locations() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            root: PathBuf::from("/x"),
-            results: vec![
-                hit("a.txt", None),
-                hit("hard.txt", None),
-                hit("hidden.txt", None),
-                hit("bundle.zip!/a.txt", None),
-            ],
-            ..FindState::default()
-        };
-        state.last_query = Some((String::new(), state.mode, state.root.clone()));
-        let a = state.results[0].location.clone();
-        let hard = state.results[1].location.clone();
-        let archive = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/x/bundle.zip"),
-            member: PathBuf::from("a.txt"),
-            index: 0,
-        };
-        state.results[3].location = archive.clone();
-        let mut duplicate = state.results[3].clone();
-        duplicate.location = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/x/bundle.zip"),
-            member: PathBuf::from("a.txt"),
-            index: 1,
-        };
-        state.results.push(duplicate);
-        assert!(!state.remember_result_selection());
-        assert!(!state.restore_result_selection());
-        state.select_result(a.clone(), false, now);
-        state.select_result(archive.clone(), false, now);
-        assert!(state.remember_result_selection());
-        assert_eq!(state.restorable_result_selection_count(), 2);
-        state.hide_result(archive.clone());
-        state.clear_result_selection();
-        state.select_result(hard.clone(), false, now);
-        assert!(state.restore_result_selection());
-        assert_eq!(
-            state.selected_results,
-            std::collections::HashSet::from([a.clone()])
-        );
-        assert!(state.result_selection_anchor.is_none());
-        state.restore_hidden_results();
-        assert_eq!(state.restorable_result_selection_count(), 2);
-        assert!(state.restore_result_selection());
-        assert_eq!(state.selected_results.len(), 2);
-        // A refined query no longer returns the native remembered path.
-        state.results.retain(|hit| hit.location != a);
-        state.clear_result_selection();
-        assert!(state.restore_result_selection());
-        assert_eq!(
-            state.selected_results,
-            std::collections::HashSet::from([archive.clone()])
-        );
-        state.results.push(hit("a.txt", None));
-        assert_eq!(
-            state.selected_results.len(),
-            1,
-            "later hits are not auto-selected"
-        );
-        assert!(state.restore_result_selection());
-        assert_eq!(state.selected_results.len(), 2);
-        state.root = PathBuf::from("/other");
-        assert_eq!(state.restorable_result_selection_count(), 0);
-        let before = state.selected_results.clone();
-        assert!(!state.restore_result_selection());
-        assert_eq!(state.selected_results, before);
-        // Remembering again replaces the one snapshot, including its root.
-        state.clear_result_selection();
-        state.select_result(hard, false, now);
-        assert!(
-            !state.remember_result_selection(),
-            "old results cannot be rebound before the new-root search starts"
-        );
-        state.last_query = Some((String::new(), state.mode, state.root.clone()));
-        assert!(state.remember_result_selection());
-        state.root = PathBuf::from("/x");
-        assert_eq!(state.restorable_result_selection_count(), 0);
-        state.clear_result_selection();
-        assert!(!state.remember_result_selection());
-        assert_eq!(
-            state.remembered_result_selection.as_ref().unwrap().root,
-            PathBuf::from("/other")
-        );
-    }
-
-    #[test]
-    fn bulk_visible_result_selection_excludes_hidden_and_tracks_streamed_locations() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            results: vec![
-                hit("a.txt", None),
-                hit("hard.txt", None),
-                hit("hidden.txt", None),
-                hit("bundle.zip!/a.txt", None),
-            ],
-            ..FindState::default()
-        };
-        let hidden = state.results[2].location.clone();
-        state.hide_result(hidden.clone());
-        state.results[3].location = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/x/bundle.zip"),
-            member: PathBuf::from("a.txt"),
-            index: 0,
-        };
-        let mut duplicate = state.results[3].clone();
-        duplicate.location = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/x/bundle.zip"),
-            member: PathBuf::from("a.txt"),
-            index: 1,
-        };
-        state.results.push(duplicate);
-        state.select_result(state.results[0].location.clone(), false, now);
-        state.highlighted_result = Some(1);
-        state.invert_visible_result_selection();
-        assert_eq!(state.visible_selected_result_count(), 3);
-        assert!(!state.selected_results.contains(&state.results[0].location));
-        assert!(!state.selected_results.contains(&hidden));
-        assert!(state.result_selection_anchor.is_none());
-        assert_eq!(state.highlighted_result, Some(1));
-        state.invert_visible_result_selection();
-        assert_eq!(state.visible_selected_result_count(), 1);
-        state.select_all_visible_results();
-        assert_eq!(state.visible_selected_result_count(), 4);
-        assert_eq!(state.selected_results.len(), 4);
-        assert_eq!(state.selected_result_paths_clipboard(now).unwrap().1, 4);
-        state.results.swap(0, 4);
-        state.results.push(hit("streamed.txt", None));
-        assert_eq!(
-            state.visible_selected_result_count(),
-            4,
-            "selection is a snapshot, not a sticky mode"
-        );
-        state.invert_visible_result_selection();
-        assert_eq!(
-            state.selected_result_paths_clipboard(now),
-            Some(("/x/streamed.txt".into(), 1))
-        );
-        state.restore_hidden_results();
-        assert!(!state.selected_results.contains(&hidden));
-        state.select_all_visible_results();
-        assert_eq!(state.visible_selected_result_count(), 6);
-        for hit in &state.results {
-            state.hidden_results.insert(hit.location.clone());
-        }
-        state.select_all_visible_results();
-        assert!(state.selected_results.is_empty());
-        state.invert_visible_result_selection();
-        assert!(state.selected_results.is_empty());
-        state.results.clear();
-        state.invert_visible_result_selection();
-        assert!(state.selected_results.is_empty());
-    }
-
-    #[test]
-    fn selected_search_tab_targets_preserve_visible_order_and_archive_containers() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            results: vec![
-                hit("a.txt", None),
-                hit("bundle.zip!/a.txt", None),
-                hit("bundle.zip!/b.txt", None),
-                hit("hidden.txt", None),
-            ],
-            ..FindState::default()
-        };
-        let archive = PathBuf::from("/x/bundle.zip");
-        for (index, name) in [(1, "a.txt"), (2, "b.txt")] {
-            state.results[index].location = crate::search::SearchLocation::ArchiveMember {
-                archive: archive.clone(),
-                member: PathBuf::from(name),
-                index,
-            };
-        }
-        state
-            .selected_results
-            .extend(state.results.iter().map(|hit| hit.location.clone()));
-        state.hide_result(state.results[3].location.clone());
-        assert_eq!(
-            state.selected_result_tab_targets(now),
-            [PathBuf::from("/x/a.txt"), archive.clone(), archive.clone()]
-        );
-        state.results.swap(0, 2);
-        assert_eq!(
-            state.selected_result_tab_targets(now),
-            [archive.clone(), archive, PathBuf::from("/x/a.txt")]
-        );
-        state.clear_result_selection();
-        assert!(state.selected_result_tab_targets(now).is_empty());
-    }
-
-    #[test]
-    fn hide_selected_search_results_is_atomic_by_location_and_restorable() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            results: vec![
-                hit("a.txt", None),
-                hit("hard.txt", None),
-                hit("bundle.zip!/a.txt", None),
-            ],
-            matched: 3,
-            scanned: 5,
-            ..FindState::default()
-        };
-        let a = state.results[0].location.clone();
-        let unselected_hard_link = state.results[1].location.clone();
-        let archive = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/x/bundle.zip"),
-            member: PathBuf::from("a.txt"),
-            index: 0,
-        };
-        state.results[2].location = archive.clone();
-        let mut duplicate = state.results[2].clone();
-        let duplicate_location = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/x/bundle.zip"),
-            member: PathBuf::from("a.txt"),
-            index: 1,
-        };
-        duplicate.location = duplicate_location.clone();
-        state.results.push(duplicate);
-        state.select_result(a.clone(), false, now);
-        state.select_result(archive.clone(), false, now);
-        state.explanation_open = Some(explain_key(&state.results[2]));
-        state.highlighted_result = Some(2);
-        state.highlight_scroll_pending = true;
-        assert_eq!(state.hide_selected_results(), 2);
-        assert_eq!(state.visible_result_order(now), [1, 3]);
-        assert!(!state.hidden_results.contains(&unselected_hard_link));
-        assert!(!state.hidden_results.contains(&duplicate_location));
-        assert!(state.selected_results.is_empty());
-        assert!(state.result_selection_anchor.is_none());
-        assert!(state.explanation_open.is_none());
-        assert!(state.highlighted_result.is_none());
-        assert!(!state.highlight_scroll_pending);
-        assert_eq!(
-            (state.results.len(), state.matched, state.scanned),
-            (4, 3, 5)
-        );
-        assert_eq!(state.hide_selected_results(), 0);
-        state.results.swap(0, 3);
-        state.results.push(hit("streamed.txt", None));
-        assert_eq!(state.visible_result_count(), 3);
-        state.restore_hidden_results();
-        assert_eq!(state.visible_result_count(), 5);
-        assert_eq!(state.visible_selected_result_count(), 0);
-        assert_eq!(state.hide_selected_results(), 0);
-    }
-
-    #[test]
-    fn search_result_selection_survives_streaming_sorting_ranges_and_hiding() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            results: vec![
-                hit("a.txt", None),
-                hit("hidden.txt", None),
-                hit("b.txt", Some(now)),
-                hit("bundle.zip!/a.txt", None),
-            ],
-            ..FindState::default()
-        };
-        let a = state.results[0].location.clone();
-        let b = state.results[2].location.clone();
-        let hidden = state.results[1].location.clone();
-        let archived = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/x/bundle.zip"),
-            member: PathBuf::from("a.txt"),
-            index: 0,
-        };
-        state.results[3].location = archived.clone();
-        let mut duplicate = state.results[3].clone();
-        let duplicate_location = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/x/bundle.zip"),
-            member: PathBuf::from("a.txt"),
-            index: 1,
-        };
-        duplicate.location = duplicate_location.clone();
-        state.results.push(duplicate);
-        state.hidden_results.insert(hidden.clone());
-        state.select_result(a.clone(), false, now);
-        state.select_result(b.clone(), true, now);
-        assert_eq!(state.visible_selected_result_count(), 2);
-        assert!(!state.selected_results.contains(&hidden));
-        assert_eq!(
-            state.selected_result_paths_clipboard(now),
-            Some(("/x/a.txt\n/x/b.txt".into(), 2))
-        );
-        state.results.swap(0, 2);
-        state.results.push(hit("streamed.txt", None));
-        assert_eq!(
-            state.selected_result_paths_clipboard(now),
-            Some(("/x/b.txt\n/x/a.txt".into(), 2))
-        );
-        state.time_pivot = crate::search::TimePivot::Modified;
-        state.select_result(archived.clone(), true, now);
-        assert_eq!(state.visible_selected_result_count(), 3);
-        assert!(!state.selected_results.contains(&duplicate_location));
-        state.hide_result(a.clone());
-        assert!(!state.selected_results.contains(&a));
-        assert!(state.result_selection_anchor.is_none());
-        state.restore_hidden_results();
-        assert_eq!(state.visible_selected_result_count(), 2);
-        state.select_result(duplicate_location.clone(), false, now);
-        assert_eq!(state.visible_selected_result_count(), 3);
-        let (text, count) = state.selected_result_paths_clipboard(now).unwrap();
-        assert_eq!(count, 3);
-        assert_eq!(text.matches("/x/bundle.zip!/a.txt").count(), 2);
-        state.select_result(b.clone(), false, now);
-        assert!(!state.selected_results.contains(&b));
-        state.clear_result_selection();
-        assert!(state.selected_result_paths_clipboard(now).is_none());
-        assert!(state.result_selection_anchor.is_none());
-        state.select_result(
-            crate::search::SearchLocation::Native(PathBuf::from("/missing")),
-            true,
-            now,
-        );
-        assert!(state.selected_results.is_empty());
-    }
-
-    #[test]
-    fn copied_search_paths_follow_visible_order_preserve_members_and_escape_controls() {
-        let now = SystemTime::now();
-        let mut state = FindState::default();
-        assert!(state.visible_result_paths_clipboard(now).is_none());
-        state.results = vec![
-            hit("one\nline\t.txt", None),
-            hit("hidden.txt", None),
-            hit("bundle.zip!/a.txt", None),
-            hit("hard.txt", None),
-        ];
-        state.results[2].location = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/x/bundle.zip"),
-            member: PathBuf::from("a.txt"),
-            index: 0,
-        };
-        state
-            .hidden_results
-            .insert(state.results[1].location.clone());
-        let (text, count) = state.visible_result_paths_clipboard(now).unwrap();
-        assert_eq!(count, 3);
-        assert_eq!(
-            text,
-            "/x/one\\nline\\t.txt\n/x/bundle.zip!/a.txt\n/x/hard.txt"
-        );
-        assert_eq!(text.lines().count(), count);
-        assert_eq!(state.results.len(), 4);
-        state.results.swap(0, 3);
-        assert_eq!(
-            state.visible_result_paths_clipboard(now).unwrap().0,
-            "/x/hard.txt\n/x/bundle.zip!/a.txt\n/x/one\\nline\\t.txt"
-        );
-        state.time_pivot = crate::search::TimePivot::Modified;
-        state.results[3].entry.modified = Some(now);
-        state.results[0].entry.modified =
-            now.checked_sub(std::time::Duration::from_secs(400 * 86400));
-        assert_eq!(
-            state.visible_result_paths_clipboard(now).unwrap().0,
-            "/x/one\\nline\\t.txt\n/x/hard.txt\n/x/bundle.zip!/a.txt"
-        );
-        for hit in &state.results {
-            state.hidden_results.insert(hit.location.clone());
-        }
-        assert!(state.visible_result_paths_clipboard(now).is_none());
-        state.restore_hidden_results();
-        assert_eq!(state.visible_result_paths_clipboard(now).unwrap().1, 4);
-    }
-
-    #[test]
-    fn hidden_search_results_follow_locations_across_sorting_streaming_and_restore() {
-        let now = SystemTime::now();
-        let mut state = FindState {
-            results: vec![hit("a", None), hit("b", Some(now)), hit("c", None)],
-            matched: 3,
-            highlighted_result: Some(1),
-            highlight_scroll_pending: true,
-            ..FindState::default()
-        };
-        let hidden = state.results[1].location.clone();
-        state.explanation_open = Some(explain_key(&state.results[1]));
-        state.hide_result(hidden.clone());
-        assert_eq!(state.visible_result_order(now), [0, 2]);
-        assert_eq!(state.visible_result_count(), 2);
-        assert_eq!(state.results.len(), 3);
-        assert_eq!(state.matched, 3);
-        assert!(state.explanation_open.is_none());
-        assert!(state.highlighted_result.is_none() && !state.highlight_scroll_pending);
-        // Hard links share the helper's native identity; only the chosen path is hidden.
-        assert_eq!(state.results[0].identity, state.results[1].identity);
-        state.results.reverse();
-        state.results.push(hit("new", Some(now)));
-        for pivot in crate::search::TimePivot::ALL {
-            state.time_pivot = pivot;
-            let visible = state.visible_result_order(now);
-            assert_eq!(visible.len(), 3);
-            assert!(
-                visible
-                    .iter()
-                    .all(|&index| state.results[index].location != hidden)
-            );
-            let selected = move_result_highlight(None, state.visible_result_count(), true).unwrap();
-            assert_ne!(state.results[visible[selected]].location, hidden);
-        }
-        state.restore_hidden_results();
-        assert_eq!(
-            state.visible_result_order(now),
-            pivot_order(&state.results, state.time_pivot, now)
-        );
-        assert_eq!(state.visible_result_count(), 4);
-        assert!(state.hidden_results.is_empty());
-        for location in state
-            .results
-            .iter()
-            .map(|hit| hit.location.clone())
-            .collect::<Vec<_>>()
-        {
-            state.hide_result(location);
-        }
-        assert_eq!(state.visible_result_count(), 0);
-        assert!(state.visible_result_order(now).is_empty());
-        state.restore_hidden_results();
-        assert_eq!(state.visible_result_count(), 4);
-    }
-
-    #[test]
-    fn hidden_search_results_distinguish_duplicate_archive_member_positions() {
-        let mut first = hit("same", None);
-        first.location = crate::search::SearchLocation::ArchiveMember {
-            archive: PathBuf::from("/bundle.zip"),
-            member: PathBuf::from("same"),
-            index: 0,
-        };
-        let mut second = first.clone();
-        if let crate::search::SearchLocation::ArchiveMember { index, .. } = &mut second.location {
-            *index = 1;
-        }
-        let mut state = FindState {
-            results: vec![first, second],
-            ..FindState::default()
-        };
-        state.hide_result(state.results[0].location.clone());
-        assert_eq!(state.visible_result_order(SystemTime::now()), [1]);
-        state.restore_hidden_results();
-        assert_eq!(state.visible_result_count(), 2);
-    }
-
-    #[test]
-    fn hard_links_keep_separate_explanations() {
-        // Both helper hits share one native identity, like two hard links.
-        let results = [hit("a", None), hit("b", None)];
-        assert_eq!(results[0].identity, results[1].identity);
-        let key = explain_key(&results[1]);
-        let shown = explained_hit(&results, &key).expect("hit is listed");
-        assert_eq!(shown.entry.name, "b");
-        assert_ne!(explain_key(&results[0]), key);
-    }
-
-    #[test]
-    fn result_sort_preserves_locations_hidden_selection_and_copied_view_context() {
-        let now = SystemTime::now();
-        let mut state = json_state();
-        state.results[0].entry.size = 5;
-        state.results[1].entry.size = 1;
-        state.results[2].entry.size = 9;
-        let original = state
-            .results
-            .iter()
-            .map(|h| h.location.clone())
-            .collect::<Vec<_>>();
-        state.highlighted_result = Some(0);
-        state
-            .selected_results
-            .insert(state.results[1].location.clone());
-        state.set_result_sort(
-            crate::search_order::Sort {
-                field: crate::search_order::Field::Size,
-                descending: false,
-            },
-            now,
-        );
-        assert_eq!(state.visible_result_order(now), [1, 0, 2]);
-        assert_eq!(state.highlighted_result, Some(1));
-        state
-            .hidden_results
-            .insert(state.results[1].location.clone());
-        // The currently highlighted source row is now visible at index zero.
-        state.highlighted_result = Some(0);
-        let selected = state.selected_results.clone();
-        state.set_result_sort(
-            crate::search_order::Sort {
-                field: crate::search_order::Field::Size,
-                descending: true,
-            },
-            now,
-        );
-        assert_eq!(state.visible_result_order(now), [2, 0]);
-        assert_eq!(state.highlighted_result, Some(1));
-        assert_eq!(state.selected_results, selected);
-        let (text, count) = state.result_json(now, false).unwrap().unwrap();
-        let r: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(
-            r["context"]["result_sort"],
-            serde_json::json!({"field":"size","descending":true})
-        );
-        assert_eq!(r["rows"][0]["display_name"], state.results[2].entry.name);
-        assert!(state.result_json(now, true).unwrap().is_none());
-        state.results[0].entry.created = Some(now - std::time::Duration::from_secs(400 * 86400));
-        state.set_time_pivot(crate::search::TimePivot::Created, now);
-        assert_eq!(state.visible_result_order(now), [0, 2]);
-        assert_eq!(state.highlighted_result, Some(0));
-        assert_eq!(
-            state
-                .results
-                .iter()
-                .map(|h| h.location.clone())
-                .collect::<Vec<_>>(),
-            original
-        );
-    }
-
-    #[test]
-    fn new_time_pivots_preserve_location_highlight_hidden_selection_and_report_order() {
-        let now = SystemTime::now();
-        let old = now - std::time::Duration::from_secs(400 * 86400);
-        let mut state = json_state();
-        state.results[0].entry.created = Some(old);
-        state.results[0].entry.changed = Some(now);
-        state.results[1].entry.created = Some(now);
-        state.results[1].entry.changed = Some(old);
-        state.results[2].entry.created = Some(now);
-        state.results[2].entry.changed = Some(now);
-        state.highlighted_result = Some(0);
-        state
-            .selected_results
-            .insert(state.results[1].location.clone());
-        state.set_time_pivot(crate::search::TimePivot::Created, now);
-        assert_eq!(state.visible_result_order(now), [1, 0, 2]);
-        assert_eq!(state.highlighted_result, Some(1));
-        assert!(state.highlight_scroll_pending);
-        state.set_time_pivot(crate::search::TimePivot::Changed, now);
-        assert_eq!(state.visible_result_order(now), [0, 1, 2]);
-        assert_eq!(state.highlighted_result, Some(0));
-        let selected = state.selected_results.clone();
-        state
-            .hidden_results
-            .insert(state.results[1].location.clone());
-        state.set_time_pivot(crate::search::TimePivot::Created, now);
-        assert_eq!(state.visible_result_order(now), [0, 2]);
-        assert_eq!(state.selected_results, selected);
-        assert_eq!(state.highlighted_result, Some(0));
-        let (text, count) = state.result_json(now, false).unwrap().unwrap();
-        let r: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(r["context"]["pivot"], "Created");
-        assert_eq!(r["rows"][0]["display_name"], state.results[0].entry.name);
-        state.set_time_pivot(crate::search::TimePivot::None, now);
-        assert_eq!(state.highlighted_result, Some(0));
-    }
-
-    #[test]
-    fn pivot_groups_results_by_bucket_and_keeps_rank_within_one() {
-        let now = SystemTime::now();
-        let old = now - Duration::from_secs(400 * 86_400);
-        let results = [
-            hit("old-a", Some(old)),
-            hit("new-a", Some(now)),
-            hit("unknown", None),
-            hit("old-b", Some(old)),
-            hit("new-b", Some(now)),
-        ];
-        assert_eq!(
-            pivot_order(&results, crate::search::TimePivot::None, now),
-            [0, 1, 2, 3, 4]
-        );
-        let order = pivot_order(&results, crate::search::TimePivot::Modified, now);
-        let names: Vec<_> = order
-            .iter()
-            .map(|&index| results[index].entry.name.as_str())
-            .collect();
-        let bucket = |name: &str| {
-            let index = results.iter().position(|h| h.entry.name == name).unwrap();
-            crate::search::time_bucket(&results[index], crate::search::TimePivot::Modified, now)
-        };
-        // Sorted by bucket, original rank breaking ties.
-        assert!(
-            names
-                .windows(2)
-                .all(|pair| bucket(pair[0]) <= bucket(pair[1]))
-        );
-        let new_a = names.iter().position(|n| *n == "new-a").unwrap();
-        let new_b = names.iter().position(|n| *n == "new-b").unwrap();
-        let old_a = names.iter().position(|n| *n == "old-a").unwrap();
-        let old_b = names.iter().position(|n| *n == "old-b").unwrap();
-        assert_eq!(new_b, new_a + 1);
-        assert_eq!(old_b, old_a + 1);
-    }
-
-    #[test]
-    fn result_rows_are_allocated_at_the_show_rows_stride() {
-        // Header line (or 12px gap) + 22px row fits the pivot height; a
-        // 4px gap + 22px row is exactly the plain height.
-        assert!(result_row_height(true) >= 12.0 + 22.0);
-        assert_eq!(result_row_height(false), 4.0 + 22.0);
-    }
-
-    #[test]
-    fn result_highlight_starts_at_an_edge_and_stays_in_bounds() {
-        assert_eq!(move_result_highlight(None, 0, true), None);
-        assert_eq!(move_result_highlight(None, 3, true), Some(0));
-        assert_eq!(move_result_highlight(None, 3, false), Some(2));
-        assert_eq!(move_result_highlight(Some(2), 3, true), Some(2));
-        assert_eq!(move_result_highlight(Some(0), 3, false), Some(0));
-        assert_eq!(move_result_highlight(Some(1), 3, true), Some(2));
-    }
-
-    #[test]
-    fn vanished_search_root_is_an_error_not_an_empty_result() {
-        let temp = crate::testutil::TempDir::new();
-        assert_eq!(search_root_error(temp.path()), None);
-        let gone = temp.path().join("gone");
-        let error = search_root_error(&gone).unwrap();
-        assert!(error.starts_with("Search folder not found: "), "{error}");
-        assert!(error.contains("gone"), "{error}");
-        let file = temp.path().join("file.txt");
-        std::fs::write(&file, b"x").unwrap();
-        assert!(
-            search_root_error(&file)
-                .unwrap()
-                .contains("is not a folder")
-        );
-    }
-
-    #[test]
-    fn index_build_refusal_reports_the_index_reason() {
-        assert_eq!(
-            index_build_refusal(true, Some("deferred under pressure".into())),
-            "deferred under pressure"
-        );
-        assert!(index_build_refusal(true, None).contains("did not start"));
-        assert_eq!(
-            index_build_refusal(false, Some("ignored".into())),
-            "Enable the content index before rebuilding"
-        );
-    }
-
-    #[test]
-    fn index_skipped_summary_lists_only_nonzero_counts() {
-        assert_eq!(index_skipped_summary(0, 0, 0, 0), None);
-        assert_eq!(
-            index_skipped_summary(2, 0, 0, 1).as_deref(),
-            Some("Skipped: 2 binary, 1 over the index size limit")
-        );
-    }
-
-    #[test]
-    fn history_rows_name_mode_and_folder() {
-        let entry = crate::search::QueryHistoryEntry {
-            expression: String::new(),
-            mode: crate::query::MatchMode::Fuzzy,
-            root: PathBuf::from("/home/me/projects"),
-            result_count: 3,
-            scanned: 10,
-            duration_ms: 7,
-            last_run: 0,
-        };
-        assert_eq!(
-            history_row_label(&entry),
-            "All files  |  Fuzzy  |  in projects  |  3 results  |  7 ms"
-        );
-    }
-
-    #[test]
-    fn failed_smart_folder_save_rolls_back_the_store() {
-        let definition = |name: &str| crate::smart_folder::Definition {
-            name: name.to_string(),
-            root: PathBuf::from("/x"),
-            query: crate::query::Query {
-                predicates: vec![crate::query::Predicate::NameContains("a".into())],
-                mode: crate::query::MatchMode::Exact,
-            },
-        };
-        let mut store = crate::smart_folder::SmartFolders::default();
-        assert!(add_smart_folder(&mut store, definition("kept"), |_| true));
-        let before = store.clone();
-        assert!(!add_smart_folder(&mut store, definition("lost"), |_| false));
-        assert_eq!(store, before);
-    }
-}
+mod tests;

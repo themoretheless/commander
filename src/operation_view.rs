@@ -245,6 +245,7 @@ impl FailureInbox {
 pub enum DragEffect {
     Move,
     Copy,
+    Review,
 }
 
 impl DragEffect {
@@ -252,6 +253,7 @@ impl DragEffect {
         match self {
             Self::Move => "Move",
             Self::Copy => "Copy",
+            Self::Review => "Choose copy or move",
         }
     }
 }

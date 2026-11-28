@@ -14,6 +14,65 @@ pub struct Definition {
     pub name: String,
     pub root: PathBuf,
     pub query: Query,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_limit: Option<usize>,
+}
+
+const TEMPLATE_FORMAT: &str = "commander.search_template";
+const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchTemplate {
+    format: String,
+    version: u32,
+    name: String,
+    expression: String,
+    mode: crate::query::MatchMode,
+    result_limit: Option<usize>,
+}
+
+pub(crate) fn export_template(definition: &Definition) -> Result<String, String> {
+    let template = SearchTemplate {
+        format: TEMPLATE_FORMAT.into(),
+        version: 1,
+        name: definition.name.clone(),
+        expression: definition.query.to_expression(),
+        mode: definition.query.mode,
+        result_limit: definition.result_limit,
+    };
+    let text = serde_json::to_string_pretty(&template).map_err(|error| error.to_string())?;
+    if text.len() > MAX_TEMPLATE_BYTES {
+        return Err("Search templates must fit in 64 KiB.".into());
+    }
+    Ok(text)
+}
+
+pub(crate) fn import_template(text: &str, root: PathBuf) -> Result<Definition, String> {
+    if text.len() > MAX_TEMPLATE_BYTES {
+        return Err("Search templates must fit in 64 KiB.".into());
+    }
+    let template: SearchTemplate = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    if template.format != TEMPLATE_FORMAT || template.version != 1 {
+        return Err("Unsupported search template format or version.".into());
+    }
+    let name = template.name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err("Enter a template name without control characters.".into());
+    }
+    if template.result_limit.is_some_and(|limit| !(1..=crate::search::DEFAULT_RESULT_CAP).contains(&limit)) {
+        return Err("The template's result limit is out of range.".into());
+    }
+    let query = Query::parse(&template.expression, template.mode).map_err(|error| error.to_string())?;
+    Ok(Definition {
+        pinned: false,
+        name: name.into(),
+        root,
+        query,
+        result_limit: template.result_limit,
+    })
 }
 
 /// An ordered set of saved searches, unique by name.
@@ -27,10 +86,16 @@ impl SmartFolders {
     /// re-saving a name updates it in place rather than duplicating).
     pub fn add(&mut self, def: Definition) {
         if let Some(slot) = self.items.iter_mut().find(|d| d.name == def.name) {
-            *slot = def;
+            let pinned = slot.pinned || def.pinned;
+            *slot = Definition { pinned, ..def };
         } else {
             self.items.push(def);
         }
+    }
+
+    pub fn ordered(&self) -> impl Iterator<Item = &Definition> {
+        self.items.iter().filter(|item| item.pinned)
+            .chain(self.items.iter().filter(|item| !item.pinned))
     }
 
     pub fn remove(&mut self, name: &str) {
@@ -111,6 +176,8 @@ mod tests {
 
     fn def(name: &str, root: &str) -> Definition {
         Definition {
+            pinned: false,
+            result_limit: None,
             name: name.to_string(),
             root: PathBuf::from(root),
             query: Query {
@@ -163,6 +230,8 @@ mod tests {
     fn round_trips_every_predicate_through_json() {
         for mode in crate::query::MatchMode::ALL {
             let d = Definition {
+                pinned: false,
+                result_limit: None,
                 name: "Everything".into(),
                 root: PathBuf::from("/root"),
                 query: Query {
@@ -239,5 +308,41 @@ mod tests {
             .remove("mode");
         let back: Definition = serde_json::from_value(value).unwrap();
         assert_eq!(back.query.mode, crate::query::MatchMode::Exact);
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    #[test]
+    fn template_round_trips_query_and_limit_into_the_receiving_folder() {
+        let definition = Definition {
+            pinned: false,
+            name: "Errors".into(),
+            root: "/old/project".into(),
+            query: Query::parse(
+                "content:ERROR context-before:0 context-after:3",
+                crate::query::MatchMode::Exact,
+            )
+            .unwrap(),
+            result_limit: Some(30),
+        };
+        let text = export_template(&definition).unwrap();
+        assert!(!text.contains("/old/project"));
+        let imported = import_template(&text, "/new/project".into()).unwrap();
+        assert_eq!(imported.root, Path::new("/new/project"));
+        assert_eq!(imported.name, definition.name);
+        assert_eq!(imported.query, definition.query);
+        assert_eq!(imported.result_limit, definition.result_limit);
+
+        for invalid in [
+            text.replace("\"version\": 1", "\"version\": 2"),
+            text.replace("context-after:3", "context-after:100"),
+            text.replace("\"result_limit\": 30", "\"result_limit\": 0"),
+            " ".repeat(MAX_TEMPLATE_BYTES + 1),
+        ] {
+            assert!(import_template(&invalid, "/new/project".into()).is_err());
+        }
     }
 }
