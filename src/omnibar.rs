@@ -200,7 +200,10 @@ mod tests {
         assert_eq!(OmnibarMode::parse(""), OmnibarMode::Jump(""));
         assert_eq!(OmnibarMode::parse("  docs "), OmnibarMode::Jump("docs"));
         assert_eq!(OmnibarMode::parse("> copy"), OmnibarMode::Command("copy"));
-        assert_eq!(OmnibarMode::parse(">saved:"), OmnibarMode::SavedSearches(""));
+        assert_eq!(
+            OmnibarMode::parse(">saved:"),
+            OmnibarMode::SavedSearches("")
+        );
         assert_eq!(
             OmnibarMode::parse(" > saved: content:ERROR "),
             OmnibarMode::SavedSearches("content:ERROR")

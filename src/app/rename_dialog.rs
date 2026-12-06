@@ -29,7 +29,11 @@ fn initial_selection_chars(name: &str, is_dir: bool) -> usize {
 }
 
 fn opening_rename_selection(name: &str, is_dir: bool, full_name: bool) -> std::ops::Range<usize> {
-    let end = if full_name { name.chars().count() } else { initial_selection_chars(name, is_dir) };
+    let end = if full_name {
+        name.chars().count()
+    } else {
+        initial_selection_chars(name, is_dir)
+    };
     0..end
 }
 
@@ -449,7 +453,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        initial_selection_chars, name_is_lossy, next_rename_selection, opening_rename_selection, rename_is_noop, shown_error,
+        initial_selection_chars, name_is_lossy, next_rename_selection, opening_rename_selection,
+        rename_is_noop, shown_error,
     };
 
     #[test]

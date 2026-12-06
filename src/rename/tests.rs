@@ -323,7 +323,10 @@ fn parent_folder_affixes_compose_with_dates_and_preserve_directory_extensions() 
             &dirs,
             crate::rename_order::NameFolding::Exact,
             RenameTimestamps::PerName(&dates),
-            RenameFolder { path: Some(std::path::Path::new("/Library/旅行/Album")), ..Default::default() },
+            RenameFolder {
+                path: Some(std::path::Path::new("/Library/旅行/Album")),
+                ..Default::default()
+            },
         )
     };
     let first = plan(&rule);
@@ -354,7 +357,10 @@ fn parent_folder_affixes_refuse_missing_levels_and_keep_collision_checks() {
             &HashSet::new(),
             crate::rename_order::NameFolding::Exact,
             RenameTimestamps::PerName(&HashMap::new()),
-            RenameFolder { path: folder, ..Default::default() },
+            RenameFolder {
+                path: folder,
+                ..Default::default()
+            },
         );
         assert_eq!(plans[0].status, PlanStatus::FolderUnavailable);
         assert!(!plan_is_applicable(&plans));
@@ -375,7 +381,10 @@ fn parent_folder_affixes_refuse_missing_levels_and_keep_collision_checks() {
         &HashSet::new(),
         crate::rename_order::NameFolding::Exact,
         RenameTimestamps::PerName(&HashMap::new()),
-        RenameFolder { path: Some(std::path::Path::new("/Album")), ..Default::default() },
+        RenameFolder {
+            path: Some(std::path::Path::new("/Album")),
+            ..Default::default()
+        },
     );
     assert_eq!(plans[0].status, PlanStatus::Collision);
     rule.parent_affix.as_mut().unwrap().depth = 3;
@@ -386,7 +395,10 @@ fn parent_folder_affixes_refuse_missing_levels_and_keep_collision_checks() {
         &HashSet::new(),
         crate::rename_order::NameFolding::Exact,
         RenameTimestamps::PerName(&HashMap::new()),
-        RenameFolder { path: Some(std::path::Path::new("/Album")), ..Default::default() },
+        RenameFolder {
+            path: Some(std::path::Path::new("/Album")),
+            ..Default::default()
+        },
     );
     assert_eq!(plans[0].status, PlanStatus::FolderUnavailable);
 }
@@ -2318,13 +2330,11 @@ fn applicable_requires_a_change_and_no_problems() {
     assert_eq!(ok.iter().filter(|p| p.status == PlanStatus::Ok).count(), 1);
 }
 
-
 #[test]
 fn legacy_date_stamp_uses_modification_time() {
     let stamp: DateStamp = serde_json::from_str(r#"{"format":"%Y_","position":"Prefix"}"#).unwrap();
     assert_eq!(stamp.source, DateSource::Modified);
 }
-
 
 #[test]
 fn date_insertion_counts_graphemes_from_either_end_and_keeps_extension() {
@@ -2335,16 +2345,28 @@ fn date_insertion_counts_graphemes_from_either_end_and_keeps_extension() {
         prefix: "pre-".into(),
         date_stamp: Some(DateStamp {
             format: "_%Y_".into(),
-            position: DatePosition::Insert { offset: 2, from_end: false },
+            position: DatePosition::Insert {
+                offset: 2,
+                from_end: false,
+            },
             ..Default::default()
         }),
         ..Default::default()
     };
-    let plan = |rule: &RenameRule| plan_batch_rename_with_dates(
-        &names, &HashSet::new(), rule, &HashSet::new(),
-        crate::rename_order::NameFolding::Exact, &dates,
-    );
+    let plan = |rule: &RenameRule| {
+        plan_batch_rename_with_dates(
+            &names,
+            &HashSet::new(),
+            rule,
+            &HashSet::new(),
+            crate::rename_order::NameFolding::Exact,
+            &dates,
+        )
+    };
     assert_eq!(plan(&rule)[0].to, "pre-a👩‍💻_1970_b.txt");
-    rule.date_stamp.as_mut().unwrap().position = DatePosition::Insert { offset: 1, from_end: true };
+    rule.date_stamp.as_mut().unwrap().position = DatePosition::Insert {
+        offset: 1,
+        from_end: true,
+    };
     assert_eq!(plan(&rule)[0].to, "pre-a👩‍💻_1970_b.txt");
 }

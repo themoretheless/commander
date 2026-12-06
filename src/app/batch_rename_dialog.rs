@@ -3,9 +3,7 @@
 //! `crate::rename`; this file is only the egui shell.
 
 use super::*;
-use crate::rename::{
-    PlanStatus, RenamePlan, RenameRule, plan_is_applicable,
-};
+use crate::rename::{PlanStatus, RenamePlan, RenameRule, plan_is_applicable};
 use crate::rename_order::{RenameOrder, safe_rename_order_with};
 use crate::workspace::BatchRenameContext;
 
@@ -111,7 +109,11 @@ fn invalid_character_controls(
     (toggle, replacement)
 }
 
-type PhotoResults = Vec<(String, crate::image_metadata::Identity, crate::image_metadata::PhotoMetadata)>;
+type PhotoResults = Vec<(
+    String,
+    crate::image_metadata::Identity,
+    crate::image_metadata::PhotoMetadata,
+)>;
 
 #[derive(Default)]
 pub(crate) struct PhotoDateLoad {
@@ -141,7 +143,11 @@ fn photo_date_preview_text(
         let date = chrono::DateTime::<chrono::Utc>::from(timestamp);
         return date.format("%Y-%m-%d %H:%M:%S%.f").to_string().into();
     }
-    if checked { "No photo date".into() } else { "Photo date not read".into() }
+    if checked {
+        "No photo date".into()
+    } else {
+        "Photo date not read".into()
+    }
 }
 
 impl PhotoDateLoad {
@@ -158,11 +164,10 @@ impl PhotoDateLoad {
                 return false;
             }
         };
-        let same_items = task.targets.len() == context.targets.len()
-            && {
-                let captured: std::collections::HashSet<_> = task.targets.iter().collect();
-                context.targets.iter().all(|name| captured.contains(name))
-            };
+        let same_items = task.targets.len() == context.targets.len() && {
+            let captured: std::collections::HashSet<_> = task.targets.iter().collect();
+            context.targets.iter().all(|name| captured.contains(name))
+        };
         let completed = self.task.take().expect("photo task was just polled");
         if !same_items {
             self.notice = Some("Batch changed. Read photo dates again.".into());
@@ -182,16 +187,29 @@ impl PhotoDateLoad {
         }
         self.notice = Some(format!(
             "EXIF dates: {} of {} · Camera models: {}",
-            context.photo_dates.len(), context.targets.len(), context.camera_models.len()
+            context.photo_dates.len(),
+            context.targets.len(),
+            context.camera_models.len()
         ));
         true
     }
 
     fn missing_targets(&self, context: &BatchRenameContext) -> Option<Vec<bool>> {
-        if self.task.is_some() || !context.targets.iter().all(|name| self.checked_targets.contains(name)) {
+        if self.task.is_some()
+            || !context
+                .targets
+                .iter()
+                .all(|name| self.checked_targets.contains(name))
+        {
             return None;
         }
-        Some(context.targets.iter().map(|name| !context.photo_dates.contains_key(name)).collect())
+        Some(
+            context
+                .targets
+                .iter()
+                .map(|name| !context.photo_dates.contains_key(name))
+                .collect(),
+        )
     }
 
     fn controls(
@@ -203,46 +221,69 @@ impl PhotoDateLoad {
         nonce: u64,
     ) -> (bool, bool) {
         let mut changed = false;
-        let panel = panel.filter(|panel| panel.current_path == context.dir && panel.can_save_selection());
+        let panel =
+            panel.filter(|panel| panel.current_path == context.dir && panel.can_save_selection());
         let read = ui.add_enabled(
             self.task.is_none() && panel.is_some() && !context.targets.is_empty(),
             egui::Button::new("Read photo metadata"),
         ).on_hover_text("Reads EXIF capture time, or digitization time if capture time is unavailable. With no EXIF offset, the camera's clock value is kept as written.");
         let mut interaction = read.has_focus() || read.lost_focus() || read.clicked();
-        if read.clicked() && let Some(panel) = panel {
+        if read.clicked()
+            && let Some(panel) = panel
+        {
             self.checked_targets.clear();
             context.photo_dates.clear();
             context.camera_models.clear();
             context.photo_bindings.clear();
             changed = true;
             self.notice = None;
-            let targets: std::collections::HashSet<_> = context.targets.iter().map(String::as_str).collect();
-            let images: Vec<_> = panel.entries().iter()
-                .filter(|entry| targets.contains(entry.name.as_str())
-                    && entry.path.file_name().and_then(std::ffi::OsStr::to_str) == Some(entry.name.as_str()))
-                .filter_map(|entry| crate::image_metadata::Identity::from_entry(entry)
-                    .map(|binding| (entry.name.clone(), binding)))
+            let targets: std::collections::HashSet<_> =
+                context.targets.iter().map(String::as_str).collect();
+            let images: Vec<_> = panel
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    targets.contains(entry.name.as_str())
+                        && entry.path.file_name().and_then(std::ffi::OsStr::to_str)
+                            == Some(entry.name.as_str())
+                })
+                .filter_map(|entry| {
+                    crate::image_metadata::Identity::from_entry(entry)
+                        .map(|binding| (entry.name.clone(), binding))
+                })
                 .collect();
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let repaint = ui.ctx().clone();
             match workload.submit(
-                crate::workload::TaskSpec::new(crate::workload::TaskKind::Preview, context.dir.clone(), nonce)
-                    .priority(crate::workload::Priority::Interactive),
+                crate::workload::TaskSpec::new(
+                    crate::workload::TaskKind::Preview,
+                    context.dir.clone(),
+                    nonce,
+                )
+                .priority(crate::workload::Priority::Interactive),
                 move |token| {
-                    let dates = images.into_iter().take_while(|_| !token.is_cancelled())
+                    let dates = images
+                        .into_iter()
+                        .take_while(|_| !token.is_cancelled())
                         .filter_map(|(name, binding)| {
-                            let metadata = crate::image_metadata::photo_metadata(&binding, || token.is_cancelled()).ok()?;
+                            let metadata = crate::image_metadata::photo_metadata(&binding, || {
+                                token.is_cancelled()
+                            })
+                            .ok()?;
                             Some((name, binding, metadata))
-                        }).collect();
+                        })
+                        .collect();
                     let _ = sender.send(dates);
                     repaint.request_repaint();
                 },
             ) {
-                Ok(handle) => self.task = Some(PhotoDateTask {
-                    targets: context.targets.clone(),
-                    receiver,
-                    handle,
-                }),
+                Ok(handle) => {
+                    self.task = Some(PhotoDateTask {
+                        targets: context.targets.clone(),
+                        receiver,
+                        handle,
+                    })
+                }
                 Err(error) => self.notice = Some(format!("Could not read photo dates: {error}")),
             }
         }
@@ -442,7 +483,11 @@ fn uuid_v4_text(mut random: [u8; 16]) -> String {
     let hex = format!("{:032x}", u128::from_be_bytes(random));
     format!(
         "{}-{}-{}-{}-{}",
-        &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
     )
 }
 
@@ -457,7 +502,9 @@ fn generate_uuid_names(context: &BatchRenameContext) -> Result<RenameRule, Strin
         let extension = if context.dirs.contains(source) {
             None
         } else {
-            std::path::Path::new(source).extension().and_then(std::ffi::OsStr::to_str)
+            std::path::Path::new(source)
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
         };
         let name = loop {
             let mut name = uuid_v4_text(rand::random());
@@ -481,20 +528,36 @@ fn prefix_camera_models(
     context: &BatchRenameContext,
     validation: &ValidatedBatchRename,
 ) -> Result<RenameRule, String> {
-    if validation.regex_error.is_some() || validation.plans.iter().any(|plan| {
-        !matches!(plan.status, PlanStatus::Ok | PlanStatus::Unchanged | PlanStatus::Collision)
-    }) {
+    if validation.regex_error.is_some()
+        || validation.plans.iter().any(|plan| {
+            !matches!(
+                plan.status,
+                PlanStatus::Ok | PlanStatus::Unchanged | PlanStatus::Collision
+            )
+        })
+    {
         return Err("Fix invalid proposed names before adding camera models".into());
     }
-    let names: Vec<_> = validation.plans.iter().map(|plan| {
-        let Some(model) = context.camera_models.get(&plan.from) else {
-            return plan.to.clone();
-        };
-        let safe: String = model.chars().map(|ch| {
-            if ch.is_control() || "/\\:*?\"<>|".contains(ch) { '_' } else { ch }
-        }).collect();
-        format!("{safe}_{}", plan.to)
-    }).collect();
+    let names: Vec<_> = validation
+        .plans
+        .iter()
+        .map(|plan| {
+            let Some(model) = context.camera_models.get(&plan.from) else {
+                return plan.to.clone();
+            };
+            let safe: String = model
+                .chars()
+                .map(|ch| {
+                    if ch.is_control() || "/\\:*?\"<>|".contains(ch) {
+                        '_'
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            format!("{safe}_{}", plan.to)
+        })
+        .collect();
     Ok(RenameRule {
         name_list: Some(crate::rename::name_list_text(&names)?),
         ..Default::default()
@@ -513,7 +576,11 @@ fn edit_preview_name(
     let Some(index) = validation.plans.iter().position(|plan| plan.from == source) else {
         return Err("The file is no longer in the rename batch".into());
     };
-    let mut names: Vec<_> = validation.plans.iter().map(|plan| plan.to.clone()).collect();
+    let mut names: Vec<_> = validation
+        .plans
+        .iter()
+        .map(|plan| plan.to.clone())
+        .collect();
     names[index] = replacement.to_owned();
     Ok(RenameRule {
         name_list: Some(crate::rename::name_list_text(&names)?),
@@ -531,23 +598,34 @@ fn number_conflicting_names(
 
     if validation.regex_error.is_some()
         || validation.plans.iter().any(|plan| {
-            !matches!(plan.status, PlanStatus::Ok | PlanStatus::Unchanged | PlanStatus::Collision)
+            !matches!(
+                plan.status,
+                PlanStatus::Ok | PlanStatus::Unchanged | PlanStatus::Collision
+            )
         })
     {
         return Err("Fix invalid names before numbering conflicts".into());
     }
     let key = |name: &str| context.folding.key(name);
-    let moving: HashSet<_> = validation.plans.iter()
+    let moving: HashSet<_> = validation
+        .plans
+        .iter()
         .filter(|plan| plan.from != plan.to)
         .map(|plan| key(&plan.from))
         .collect();
-    let mut assigned: HashSet<_> = context.existing.iter()
+    let mut assigned: HashSet<_> = context
+        .existing
+        .iter()
         .map(|name| key(name))
         .filter(|name| !moving.contains(name))
         .collect();
-    assigned.extend(validation.plans.iter()
-        .filter(|plan| plan.status != PlanStatus::Collision)
-        .map(|plan| key(&plan.to)));
+    assigned.extend(
+        validation
+            .plans
+            .iter()
+            .filter(|plan| plan.status != PlanStatus::Collision)
+            .map(|plan| key(&plan.to)),
+    );
     // Numbered alternatives may not take any existing or explicitly proposed name.
     let mut reserved: HashSet<_> = context.existing.iter().map(|name| key(name)).collect();
     reserved.extend(validation.plans.iter().map(|plan| key(&plan.to)));
@@ -563,7 +641,10 @@ fn number_conflicting_names(
         let (stem, ext) = if is_dir {
             (OsStr::new(&plan.to), None)
         } else {
-            (path.file_stem().unwrap_or_else(|| OsStr::new(&plan.to)), path.extension())
+            (
+                path.file_stem().unwrap_or_else(|| OsStr::new(&plan.to)),
+                path.extension(),
+            )
         };
         let counter = counters.entry((key(&plan.to), is_dir)).or_insert(1usize);
         loop {
@@ -594,7 +675,10 @@ fn skip_conflicting_names(
 ) -> Result<RenameRule, String> {
     if validation.regex_error.is_some()
         || validation.plans.iter().any(|plan| {
-            !matches!(plan.status, PlanStatus::Ok | PlanStatus::Unchanged | PlanStatus::Collision)
+            !matches!(
+                plan.status,
+                PlanStatus::Ok | PlanStatus::Unchanged | PlanStatus::Collision
+            )
         })
     {
         return Err("Fix invalid names before skipping conflicts".into());
@@ -623,8 +707,17 @@ fn skip_conflicting_names(
             blocked.push(dependent);
         }
     }
-    let names: Vec<_> = validation.plans.iter().zip(skipped)
-        .map(|(plan, skip)| if skip { plan.from.clone() } else { plan.to.clone() })
+    let names: Vec<_> = validation
+        .plans
+        .iter()
+        .zip(skipped)
+        .map(|(plan, skip)| {
+            if skip {
+                plan.from.clone()
+            } else {
+                plan.to.clone()
+            }
+        })
         .collect();
     let rule = RenameRule {
         name_list: Some(crate::rename::name_list_text(&names)?),
@@ -809,10 +902,17 @@ impl ValidatedBatchRename {
         // only points there instead of repeating it.
         let (applicable, block_reason) = if regex_err.is_some() {
             (false, Some("Fix the rename rule to continue".to_string()))
-        } else if let Some(error) = rule.batch_label.as_ref().and_then(crate::rename::BatchLabel::error) {
+        } else if let Some(error) = rule
+            .batch_label
+            .as_ref()
+            .and_then(crate::rename::BatchLabel::error)
+        {
             (false, Some(error.into()))
         } else if context.camera_counter_needs_metadata(&rule) {
-            (false, Some("Read photo metadata to count by camera model".into()))
+            (
+                false,
+                Some("Read photo metadata to count by camera model".into()),
+            )
         } else if plan_is_applicable(&plans) {
             (true, None)
         } else if plans
@@ -914,7 +1014,11 @@ fn scroll_rename_drag(
         return;
     }
     let Some(pointer) = ui.input(|input| {
-        input.pointer.primary_down().then(|| input.pointer.interact_pos()).flatten()
+        input
+            .pointer
+            .primary_down()
+            .then(|| input.pointer.interact_pos())
+            .flatten()
     }) else {
         return;
     };
@@ -935,7 +1039,8 @@ fn scroll_rename_drag(
     };
     let mut state = output.state;
     let step = direction * 480.0 * ui.input(|input| input.stable_dt).min(0.05);
-    let offset = (state.offset.y + step).clamp(0.0, (output.content_size.y - rect.height()).max(0.0));
+    let offset =
+        (state.offset.y + step).clamp(0.0, (output.content_size.y - rect.height()).max(0.0));
     if offset != state.offset.y {
         state.offset.y = offset;
         state.store(ui.ctx(), output.id);
@@ -1043,7 +1148,9 @@ fn order_batch_targets(
             order_by_measurement(&mut context.targets, &context.photo_dates, true);
         }
         BatchTargetOrder::CameraModelAscending | BatchTargetOrder::CameraModelDescending => {
-            let folded = context.camera_models.iter()
+            let folded = context
+                .camera_models
+                .iter()
                 .map(|(name, model)| (name.clone(), model.to_lowercase()))
                 .collect();
             order_by_measurement(
@@ -1096,7 +1203,8 @@ fn batch_name_filter(query: &str) -> Result<impl Fn(&str, &str) -> bool + use<>,
         .map_err(|error| format!("Invalid filename mask: {error}"))?;
     let needle = query.to_lowercase();
     Ok(move |name: &str, folded: &str| {
-        glob.as_ref().map_or_else(|| folded.contains(&needle), |glob| glob.is_match(name))
+        glob.as_ref()
+            .map_or_else(|| folded.contains(&needle), |glob| glob.is_match(name))
     })
 }
 
@@ -1107,11 +1215,15 @@ fn batch_add_candidates<'a>(
 ) -> Result<Vec<&'a crate::panel::FileEntry>, String> {
     let matches = batch_name_filter(query)?;
     let included: std::collections::HashSet<_> = targets.iter().map(String::as_str).collect();
-    Ok(entries.iter().filter(|entry| {
-        !included.contains(entry.name.as_str())
-            && entry.path.file_name().and_then(std::ffi::OsStr::to_str) == Some(entry.name.as_str())
-            && matches(&entry.name, &entry.name_lower)
-    }).collect())
+    Ok(entries
+        .iter()
+        .filter(|entry| {
+            !included.contains(entry.name.as_str())
+                && entry.path.file_name().and_then(std::ffi::OsStr::to_str)
+                    == Some(entry.name.as_str())
+                && matches(&entry.name, &entry.name_lower)
+        })
+        .collect())
 }
 
 fn append_batch_targets(
@@ -1174,7 +1286,9 @@ fn exclude_matching_targets(
         if rows.len() != context.targets.len() {
             return Err("Match the name list to the current batch before excluding items".into());
         }
-        let remaining: Vec<_> = rows.iter().zip(matching)
+        let remaining: Vec<_> = rows
+            .iter()
+            .zip(matching)
             .filter(|(_, remove)| !**remove)
             .map(|(name, _)| (*name).to_owned())
             .collect();
@@ -1209,7 +1323,11 @@ fn apply_batch_exclusion(state: &mut BatchRenameState, matching: &[bool]) -> Res
     if let Some(text) = exclude_matching_targets(&mut state.context, names, matching)? {
         state.name_list_text = text;
     }
-    if state.preview_name_edit.as_ref().is_some_and(|(name, _)| !state.context.targets.contains(name)) {
+    if state
+        .preview_name_edit
+        .as_ref()
+        .is_some_and(|(name, _)| !state.context.targets.contains(name))
+    {
         state.preview_name_edit = None;
     }
     state.validation = None;
@@ -1223,25 +1341,32 @@ fn show_photo_date_controls(
     workload: &crate::workload::WorkloadHandle,
     panel: Option<&PanelState>,
 ) -> bool {
-    let (mut interaction, changed) = state.photo_date_load.controls(
-        ui, workload, &mut state.context, panel, state.scroll_nonce,
-    );
+    let (mut interaction, changed) =
+        state
+            .photo_date_load
+            .controls(ui, workload, &mut state.context, panel, state.scroll_nonce);
     if changed {
         state.validation = None;
     }
     if let Some(matching) = state.photo_date_load.missing_targets(&state.context) {
         let count = matching.iter().filter(|missing| **missing).count();
         if count > 0 {
-            let button = ui.add_enabled(
-                count < matching.len(),
-                egui::Button::new(format!("Exclude items without photo dates ({count})")),
-            )
-            .on_disabled_hover_text("No items with photo dates would remain.")
-            .on_hover_text("Exclude rows without a readable photo date. Their files stay on disk.");
+            let button = ui
+                .add_enabled(
+                    count < matching.len(),
+                    egui::Button::new(format!("Exclude items without photo dates ({count})")),
+                )
+                .on_disabled_hover_text("No items with photo dates would remain.")
+                .on_hover_text(
+                    "Exclude rows without a readable photo date. Their files stay on disk.",
+                );
             interaction |= button.has_focus() || button.lost_focus() || button.clicked();
             if button.clicked() {
                 match apply_batch_exclusion(state, &matching) {
-                    Ok(()) => state.photo_date_load.notice = Some(format!("Excluded {count} items without photo dates")),
+                    Ok(()) => {
+                        state.photo_date_load.notice =
+                            Some(format!("Excluded {count} items without photo dates"))
+                    }
                     Err(error) => state.error = Some(error),
                 }
             }
@@ -1379,10 +1504,15 @@ impl App {
                     .collect(),
             )
         });
-        let source_panel = self.ui.modals.batch_rename.as_ref().map(|state| match state.context.panel {
-            ActivePanel::Left => &self.ws.left,
-            ActivePanel::Right => &self.ws.right,
-        });
+        let source_panel =
+            self.ui
+                .modals
+                .batch_rename
+                .as_ref()
+                .map(|state| match state.context.panel {
+                    ActivePanel::Left => &self.ws.left,
+                    ActivePanel::Right => &self.ws.right,
+                });
         let workload = &self.workload;
         let Some(state) = &mut self.ui.modals.batch_rename else {
             return;
@@ -2780,8 +2910,13 @@ mod tests {
         use super::prefix_camera_models;
 
         let mut context = context(&["shot.jpg", "other.jpg"], &[]);
-        context.camera_models.insert("shot.jpg".into(), "Model/One:Pro".into());
-        let rule = RenameRule { prefix: "draft-".into(), ..Default::default() };
+        context
+            .camera_models
+            .insert("shot.jpg".into(), "Model/One:Pro".into());
+        let rule = RenameRule {
+            prefix: "draft-".into(),
+            ..Default::default()
+        };
         let before = ValidatedBatchRename::build(&context, rule);
         let prefixed = prefix_camera_models(&context, &before).unwrap();
         let after = ValidatedBatchRename::build(&context, prefixed);
@@ -2794,8 +2929,14 @@ mod tests {
     fn generated_uuid_names_are_fixed_in_preview_and_preserve_file_extensions() {
         use super::{generate_uuid_names, uuid_v4_text};
 
-        assert_eq!(uuid_v4_text([0xff; 16]), "ffffffff-ffff-4fff-bfff-ffffffffffff");
-        let mut context = context(&["photo.JPG", "archive.tar.gz", "folder.txt", ".profile"], &[]);
+        assert_eq!(
+            uuid_v4_text([0xff; 16]),
+            "ffffffff-ffff-4fff-bfff-ffffffffffff"
+        );
+        let mut context = context(
+            &["photo.JPG", "archive.tar.gz", "folder.txt", ".profile"],
+            &[],
+        );
         context.dirs.insert("folder.txt".into());
         let rule = generate_uuid_names(&context).unwrap();
         let preview = ValidatedBatchRename::build(&context, rule.clone());
@@ -2816,7 +2957,10 @@ mod tests {
         use super::edit_preview_name;
 
         let context = context(&["a.txt", "b.txt"], &["occupied.txt"]);
-        let rule = RenameRule { prefix: "draft-".into(), ..Default::default() };
+        let rule = RenameRule {
+            prefix: "draft-".into(),
+            ..Default::default()
+        };
         let preview = ValidatedBatchRename::build(&context, rule);
         assert!(edit_preview_name(&preview, "a.txt", "../bad").is_err());
         assert!(edit_preview_name(&preview, "removed.txt", "final.txt").is_err());
@@ -2845,7 +2989,11 @@ mod tests {
         let after = ValidatedBatchRename::build(&context, skipped);
         assert!(after.applicable);
         assert_eq!(
-            after.plans.iter().map(|plan| plan.to.as_str()).collect::<Vec<_>>(),
+            after
+                .plans
+                .iter()
+                .map(|plan| plan.to.as_str())
+                .collect::<Vec<_>>(),
             ["a.txt", "b.txt", "c.txt", "free.txt"]
         );
     }
@@ -2854,7 +3002,10 @@ mod tests {
     fn numbering_conflicts_reserves_existing_and_explicit_names() {
         use super::number_conflicting_names;
 
-        let context = context(&["a.txt", "b.txt", "c.txt"], &["report.txt", "REPORT (1).txt"]);
+        let context = context(
+            &["a.txt", "b.txt", "c.txt"],
+            &["report.txt", "REPORT (1).txt"],
+        );
         let rule = RenameRule {
             name_list: Some("report.txt\nreport.txt\nreport (2).txt".into()),
             ..Default::default()
@@ -2864,7 +3015,11 @@ mod tests {
         let after = ValidatedBatchRename::build(&context, numbered);
         assert!(after.applicable);
         assert_eq!(
-            after.plans.iter().map(|plan| plan.to.as_str()).collect::<Vec<_>>(),
+            after
+                .plans
+                .iter()
+                .map(|plan| plan.to.as_str())
+                .collect::<Vec<_>>(),
             ["report (3).txt", "report (4).txt", "report (2).txt"]
         );
     }
@@ -3710,7 +3865,12 @@ mod tests {
         use super::batch_add_candidates;
 
         let temp = crate::testutil::TempDir::new();
-        for name in ["photo.JPG", "photo.jpg.bak", "literal[1].jpg", "already.jpg"] {
+        for name in [
+            "photo.JPG",
+            "photo.jpg.bak",
+            "literal[1].jpg",
+            "already.jpg",
+        ] {
             temp.file(name, "fixture");
         }
         let mut panel = crate::panel::PanelState::new(temp.path().to_path_buf());
@@ -3718,7 +3878,10 @@ mod tests {
         let included = ["already.jpg".to_owned()];
         let names = |query| {
             batch_add_candidates(panel.entries(), &included, query).map(|matches| {
-                matches.into_iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>()
+                matches
+                    .into_iter()
+                    .map(|entry| entry.name.as_str())
+                    .collect::<Vec<_>>()
             })
         };
         let mut matches = names("glob:*.jpg").unwrap();
@@ -3740,18 +3903,36 @@ mod tests {
         let mut panel = crate::panel::PanelState::new(temp.path().to_path_buf());
         panel.refresh();
         let mut context = context(&["first.txt"], &["extra-a.txt", "extra-b.txt"]);
-        assert_eq!(append_batch_targets(&mut context, &panel, &["extra-a.txt"]), 0);
+        assert_eq!(
+            append_batch_targets(&mut context, &panel, &["extra-a.txt"]),
+            0
+        );
         context.dir = temp.path().to_path_buf();
-        let expected: Vec<_> = panel.entries().iter()
+        let expected: Vec<_> = panel
+            .entries()
+            .iter()
             .filter(|entry| entry.name.starts_with("extra-"))
             .map(|entry| entry.name.as_str())
             .collect();
         assert_eq!(
-            append_batch_targets(&mut context, &panel, &["extra-b.txt", "first.txt", "missing.txt", "extra-a.txt", "extra-a.txt"]),
+            append_batch_targets(
+                &mut context,
+                &panel,
+                &[
+                    "extra-b.txt",
+                    "first.txt",
+                    "missing.txt",
+                    "extra-a.txt",
+                    "extra-a.txt"
+                ]
+            ),
             2
         );
         assert_eq!(&context.targets[1..], expected);
-        assert_eq!(append_batch_targets(&mut context, &panel, &["extra-a.txt"]), 0);
+        assert_eq!(
+            append_batch_targets(&mut context, &panel, &["extra-a.txt"]),
+            0
+        );
         assert_eq!(context.sizes.get("extra-b.txt"), Some(&4));
         assert!(context.existing.contains("extra-a.txt"));
     }
@@ -3762,14 +3943,19 @@ mod tests {
 
         let mut context = context(&["a.JPG", "b.txt", "c.jpg", "d.txt"], &[]);
         let filter = batch_name_filter("glob:*.jpg").unwrap();
-        let matching: Vec<_> = context.targets.iter()
+        let matching: Vec<_> = context
+            .targets
+            .iter()
             .map(|name| filter(name, &name.to_lowercase()))
             .collect();
         assert!(exclude_matching_targets(&mut context, Some("too-short"), &matching).is_err());
         assert_eq!(context.targets.len(), 4);
         let names = exclude_matching_targets(
-            &mut context, Some("new-a.jpg\nnew-b.txt\nnew-c.jpg\nnew-d.txt"), &matching,
-        ).unwrap();
+            &mut context,
+            Some("new-a.jpg\nnew-b.txt\nnew-c.jpg\nnew-d.txt"),
+            &matching,
+        )
+        .unwrap();
         assert_eq!(context.targets, ["b.txt", "d.txt"]);
         assert_eq!(names.as_deref(), Some("new-b.txt\nnew-d.txt"));
         assert!(context.existing.contains("a.JPG") && context.existing.contains("c.jpg"));
@@ -3856,33 +4042,51 @@ mod tests {
         let mut pointer = egui::Pos2::ZERO;
         let mut offset = 0.0;
         let mut draw = |events, dialog| {
-            let output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                let area = egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
-                    ui.allocate_space(egui::vec2(160.0, 500.0));
-                });
-                pointer = egui::pos2(area.inner_rect.center().x, area.inner_rect.bottom() - 2.0);
-                scroll_rename_drag(ui, &area, dialog, &targets);
-                offset = egui::scroll_area::State::load(ui.ctx(), area.id).unwrap().offset.y;
-            });
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let area = egui::ScrollArea::vertical()
+                        .max_height(100.0)
+                        .show(ui, |ui| {
+                            ui.allocate_space(egui::vec2(160.0, 500.0));
+                        });
+                    pointer =
+                        egui::pos2(area.inner_rect.center().x, area.inner_rect.bottom() - 2.0);
+                    scroll_rename_drag(ui, &area, dialog, &targets);
+                    offset = egui::scroll_area::State::load(ui.ctx(), area.id)
+                        .unwrap()
+                        .offset
+                        .y;
+                },
+            );
             crate::testutil::discard_egui_output(output);
             (pointer, offset)
         };
         let (edge, initial) = draw(vec![], 7);
         assert_eq!(initial, 0.0);
-        egui::DragAndDrop::set_payload(&ctx, RenameTargetDrag {
-            dialog: 7,
-            index: 0,
-            name: targets[0].clone(),
-        });
-        let (_, stale) = draw(vec![
-            egui::Event::PointerMoved(edge),
-            egui::Event::PointerButton {
-                pos: edge,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
+        egui::DragAndDrop::set_payload(
+            &ctx,
+            RenameTargetDrag {
+                dialog: 7,
+                index: 0,
+                name: targets[0].clone(),
             },
-        ], 8);
+        );
+        let (_, stale) = draw(
+            vec![
+                egui::Event::PointerMoved(edge),
+                egui::Event::PointerButton {
+                    pos: edge,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            8,
+        );
         assert_eq!(stale, 0.0);
         let (_, moved) = draw(vec![egui::Event::PointerMoved(edge)], 7);
         assert!(moved > 0.0);
@@ -3896,10 +4100,22 @@ mod tests {
         let mut cache = None;
         let mut error = None;
         let after_last = rename_drop_index(0, 3, true);
-        assert!(reorder_targets(&mut context, &mut cache, &mut error, 0, after_last));
+        assert!(reorder_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            0,
+            after_last
+        ));
         assert_eq!(context.targets, ["b.txt", "c.txt", "d.txt", "a.txt"]);
         let before_first = rename_drop_index(3, 0, false);
-        assert!(reorder_targets(&mut context, &mut cache, &mut error, 3, before_first));
+        assert!(reorder_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            3,
+            before_first
+        ));
         assert_eq!(context.targets, ["a.txt", "b.txt", "c.txt", "d.txt"]);
         assert_eq!(rename_drop_index(1, 2, false), 1);
     }
@@ -3909,25 +4125,60 @@ mod tests {
         use super::{BatchTargetOrder, order_batch_targets};
 
         let mut context = context(
-            &["folder.mp3", "z.TXT", ".profile", "music.mp3", "a.txt", "trailing."],
+            &[
+                "folder.mp3",
+                "z.TXT",
+                ".profile",
+                "music.mp3",
+                "a.txt",
+                "trailing.",
+            ],
             &[],
         );
         context.dirs.insert("folder.mp3".to_owned());
         let mut cache = None;
         let mut error = None;
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::ExtensionAscending);
-        assert_eq!(
-            context.targets,
-            ["music.mp3", "z.TXT", "a.txt", "folder.mp3", ".profile", "trailing."]
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::ExtensionAscending,
         );
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::ExtensionDescending);
         assert_eq!(
             context.targets,
-            ["z.TXT", "a.txt", "music.mp3", "folder.mp3", ".profile", "trailing."]
+            [
+                "music.mp3",
+                "z.TXT",
+                "a.txt",
+                "folder.mp3",
+                ".profile",
+                "trailing."
+            ]
+        );
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::ExtensionDescending,
+        );
+        assert_eq!(
+            context.targets,
+            [
+                "z.TXT",
+                "a.txt",
+                "music.mp3",
+                "folder.mp3",
+                ".profile",
+                "trailing."
+            ]
         );
 
         let rule = RenameRule {
-            numbering: Some(crate::rename::Numbering { start: 1, step: 1, pad: 2 }),
+            numbering: Some(crate::rename::Numbering {
+                start: 1,
+                step: 1,
+                pad: 2,
+            }),
             number_position: crate::rename::NumberPosition::CounterOnly,
             ..Default::default()
         };
@@ -3944,14 +4195,23 @@ mod tests {
         let mut context = context(&names, &["other.txt"]);
         let existing = context.existing.clone();
         let rule = RenameRule {
-            numbering: Some(crate::rename::Numbering { start: 1, step: 1, pad: 2 }),
+            numbering: Some(crate::rename::Numbering {
+                start: 1,
+                step: 1,
+                pad: 2,
+            }),
             number_position: crate::rename::NumberPosition::CounterOnly,
             ..Default::default()
         };
         let mut cache = Some(ValidatedBatchRename::build(&context, rule.clone()));
         let mut error = Some("old error".to_owned());
 
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::Shuffle);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::Shuffle,
+        );
         assert!(cache.is_none() && error.is_none());
         let mut actual = context.targets.clone();
         actual.sort();
@@ -3972,7 +4232,10 @@ mod tests {
     fn batch_size_order_preserves_ties_and_distinguishes_zero_from_unknown() {
         use super::{BatchTargetOrder, order_batch_targets};
 
-        let mut context = context(&["unknown", "big.txt", "tie.txt", "zero.txt", "small.txt"], &[]);
+        let mut context = context(
+            &["unknown", "big.txt", "tie.txt", "zero.txt", "small.txt"],
+            &[],
+        );
         context.sizes.extend([
             ("big.txt".into(), 200),
             ("tie.txt".into(), 1),
@@ -3981,10 +4244,26 @@ mod tests {
         ]);
         let mut cache = None;
         let mut error = None;
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::SmallestFirst);
-        assert_eq!(context.targets, ["zero.txt", "tie.txt", "small.txt", "big.txt", "unknown"]);
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::LargestFirst);
-        assert_eq!(context.targets, ["big.txt", "tie.txt", "small.txt", "zero.txt", "unknown"]);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::SmallestFirst,
+        );
+        assert_eq!(
+            context.targets,
+            ["zero.txt", "tie.txt", "small.txt", "big.txt", "unknown"]
+        );
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::LargestFirst,
+        );
+        assert_eq!(
+            context.targets,
+            ["big.txt", "tie.txt", "small.txt", "zero.txt", "unknown"]
+        );
     }
 
     #[test]
@@ -3993,9 +4272,14 @@ mod tests {
 
         let mut context = context(&["first.txt", "second.txt"], &[]);
         context.opened_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(86400);
-        context.modified.insert("first.txt".into(), std::time::UNIX_EPOCH);
+        context
+            .modified
+            .insert("first.txt".into(), std::time::UNIX_EPOCH);
         let rule = RenameRule {
-            date_stamp: Some(DateStamp { source: DateSource::BatchStart, ..Default::default() }),
+            date_stamp: Some(DateStamp {
+                source: DateSource::BatchStart,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let preview = ValidatedBatchRename::build(&context, rule.clone());
@@ -4012,11 +4296,16 @@ mod tests {
         let mut context = context(&["without.jpg", "with.jpg"], &[]);
         let mut loader = PhotoDateLoad::default();
         assert!(loader.missing_targets(&context).is_none());
-        loader.checked_targets.extend(context.targets.iter().cloned());
-        context.photo_dates.insert("with.jpg".into(), std::time::UNIX_EPOCH);
+        loader
+            .checked_targets
+            .extend(context.targets.iter().cloned());
+        context
+            .photo_dates
+            .insert("with.jpg".into(), std::time::UNIX_EPOCH);
         let matching = loader.missing_targets(&context).unwrap();
         assert_eq!(matching, [true, false]);
-        let names = exclude_matching_targets(&mut context, Some("one.jpg\ntwo.jpg"), &matching).unwrap();
+        let names =
+            exclude_matching_targets(&mut context, Some("one.jpg\ntwo.jpg"), &matching).unwrap();
         assert_eq!(names.as_deref(), Some("two.jpg"));
         assert_eq!(context.targets, ["with.jpg"]);
         assert!(context.existing.contains("without.jpg"));
@@ -4049,18 +4338,41 @@ mod tests {
         ]);
         let mut cache = None;
         let mut error = None;
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::CameraModelAscending);
-        assert_eq!(context.targets, ["a2.jpg", "a1.jpg", "b1.jpg", "unknown.jpg"]);
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::CameraModelDescending);
-        assert_eq!(context.targets, ["b1.jpg", "a2.jpg", "a1.jpg", "unknown.jpg"]);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::CameraModelAscending,
+        );
+        assert_eq!(
+            context.targets,
+            ["a2.jpg", "a1.jpg", "b1.jpg", "unknown.jpg"]
+        );
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::CameraModelDescending,
+        );
+        assert_eq!(
+            context.targets,
+            ["b1.jpg", "a2.jpg", "a1.jpg", "unknown.jpg"]
+        );
     }
 
     #[test]
     fn camera_counter_groups_interleaved_models_without_reordering_name_seeds() {
-        let mut context = context(&["a1.jpg", "b1.jpg", "unknown.jpg", "a2.jpg", "other.jpg"], &[]);
+        let mut context = context(
+            &["a1.jpg", "b1.jpg", "unknown.jpg", "a2.jpg", "other.jpg"],
+            &[],
+        );
         let mut rule = RenameRule {
             name_list: Some("first.jpg\nsecond.jpg\nthird.jpg\nfourth.jpg\nfifth.jpg".into()),
-            numbering: Some(crate::rename::Numbering { start: 7, step: 2, pad: 2 }),
+            numbering: Some(crate::rename::Numbering {
+                start: 7,
+                step: 2,
+                pad: 2,
+            }),
             number_by_camera: true,
             ..Default::default()
         };
@@ -4074,7 +4386,16 @@ mod tests {
         let preview = ValidatedBatchRename::build(&context, rule.clone());
         assert!(preview.applicable);
         let names: Vec<_> = preview.plans.iter().map(|plan| plan.to.as_str()).collect();
-        assert_eq!(names, ["first07.jpg", "second07.jpg", "third07.jpg", "fourth09.jpg", "fifth09.jpg"]);
+        assert_eq!(
+            names,
+            [
+                "first07.jpg",
+                "second07.jpg",
+                "third07.jpg",
+                "fourth09.jpg",
+                "fifth09.jpg"
+            ]
+        );
 
         let saved = serde_json::to_string(&rule).unwrap();
         assert_eq!(serde_json::from_str::<RenameRule>(&saved).unwrap(), rule);
@@ -4095,13 +4416,27 @@ mod tests {
         ]);
         let mut cache = None;
         let mut error = None;
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::OldestPhotoFirst);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::OldestPhotoFirst,
+        );
         assert_eq!(context.targets, ["early.jpg", "later.jpg", "no-exif.jpg"]);
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::NewestPhotoFirst);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::NewestPhotoFirst,
+        );
         assert_eq!(context.targets, ["later.jpg", "early.jpg", "no-exif.jpg"]);
 
         let rule = RenameRule {
-            numbering: Some(crate::rename::Numbering { start: 1, step: 1, pad: 2 }),
+            numbering: Some(crate::rename::Numbering {
+                start: 1,
+                step: 1,
+                pad: 2,
+            }),
             number_position: crate::rename::NumberPosition::CounterOnly,
             ..Default::default()
         };
@@ -4121,16 +4456,32 @@ mod tests {
         context.modified.insert("missing.txt".into(), UNIX_EPOCH);
         context.accessed.extend([
             ("first.txt".into(), UNIX_EPOCH + Duration::from_secs(86400)),
-            ("second.txt".into(), UNIX_EPOCH + Duration::from_secs(172800)),
+            (
+                "second.txt".into(),
+                UNIX_EPOCH + Duration::from_secs(172800),
+            ),
         ]);
         let mut cache = None;
         let mut error = None;
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::NewestAccessedFirst);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::NewestAccessedFirst,
+        );
         assert_eq!(context.targets, ["second.txt", "first.txt", "missing.txt"]);
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::OldestAccessedFirst);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::OldestAccessedFirst,
+        );
         assert_eq!(context.targets, ["first.txt", "second.txt", "missing.txt"]);
         let rule = RenameRule {
-            date_stamp: Some(DateStamp { source: DateSource::Accessed, ..Default::default() }),
+            date_stamp: Some(DateStamp {
+                source: DateSource::Accessed,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let preview = ValidatedBatchRename::build(&context, rule);
@@ -4145,8 +4496,13 @@ mod tests {
 
         let mut context = context(&["first.txt", "second.txt"], &[]);
         let epoch = std::time::UNIX_EPOCH;
-        context.modified.extend([("first.txt".into(), epoch), ("second.txt".into(), epoch)]);
-        context.created.insert("first.txt".into(), epoch + std::time::Duration::from_secs(86400));
+        context
+            .modified
+            .extend([("first.txt".into(), epoch), ("second.txt".into(), epoch)]);
+        context.created.insert(
+            "first.txt".into(),
+            epoch + std::time::Duration::from_secs(86400),
+        );
         let rule = RenameRule {
             date_stamp: Some(DateStamp {
                 format: "%Y-%m-%d_".into(),
@@ -4174,21 +4530,46 @@ mod tests {
             ("old-b.txt".into(), early),
             ("old-a.txt".into(), early),
         ]);
-        context.modified.extend([("unknown".into(), early), ("new.txt".into(), early)]);
+        context
+            .modified
+            .extend([("unknown".into(), early), ("new.txt".into(), early)]);
         let mut cache = None;
         let mut error = None;
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::OldestCreatedFirst);
-        assert_eq!(context.targets, ["old-b.txt", "old-a.txt", "new.txt", "unknown"]);
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::NewestCreatedFirst);
-        assert_eq!(context.targets, ["new.txt", "old-b.txt", "old-a.txt", "unknown"]);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::OldestCreatedFirst,
+        );
+        assert_eq!(
+            context.targets,
+            ["old-b.txt", "old-a.txt", "new.txt", "unknown"]
+        );
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::NewestCreatedFirst,
+        );
+        assert_eq!(
+            context.targets,
+            ["new.txt", "old-b.txt", "old-a.txt", "unknown"]
+        );
 
         let rule = RenameRule {
-            numbering: Some(crate::rename::Numbering { start: 1, step: 1, pad: 2 }),
+            numbering: Some(crate::rename::Numbering {
+                start: 1,
+                step: 1,
+                pad: 2,
+            }),
             number_position: crate::rename::NumberPosition::CounterOnly,
             ..Default::default()
         };
         let preview = ValidatedBatchRename::cached(&mut cache, &context, rule);
-        assert_eq!((preview.plans[0].from.as_str(), preview.plans[0].to.as_str()), ("new.txt", "01.txt"));
+        assert_eq!(
+            (preview.plans[0].from.as_str(), preview.plans[0].to.as_str()),
+            ("new.txt", "01.txt")
+        );
         assert_eq!(preview.plans[3].from, "unknown");
     }
 
@@ -4205,13 +4586,33 @@ mod tests {
         ]);
         let mut cache = None;
         let mut error = None;
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::OldestFirst);
-        assert_eq!(context.targets, ["old-b.txt", "old-a.txt", "new.txt", "unknown"]);
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::NewestFirst);
-        assert_eq!(context.targets, ["new.txt", "old-b.txt", "old-a.txt", "unknown"]);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::OldestFirst,
+        );
+        assert_eq!(
+            context.targets,
+            ["old-b.txt", "old-a.txt", "new.txt", "unknown"]
+        );
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::NewestFirst,
+        );
+        assert_eq!(
+            context.targets,
+            ["new.txt", "old-b.txt", "old-a.txt", "unknown"]
+        );
 
         let rule = RenameRule {
-            numbering: Some(crate::rename::Numbering { start: 1, step: 1, pad: 2 }),
+            numbering: Some(crate::rename::Numbering {
+                start: 1,
+                step: 1,
+                pad: 2,
+            }),
             number_position: crate::rename::NumberPosition::CounterOnly,
             ..Default::default()
         };
@@ -4227,13 +4628,22 @@ mod tests {
         let mut context = context(&["file10.txt", "file2.txt", "file1.txt"], &[]);
         let existing = context.existing.clone();
         let rule = RenameRule {
-            numbering: Some(crate::rename::Numbering { start: 1, step: 1, pad: 2 }),
+            numbering: Some(crate::rename::Numbering {
+                start: 1,
+                step: 1,
+                pad: 2,
+            }),
             number_position: crate::rename::NumberPosition::CounterOnly,
             ..Default::default()
         };
         let mut cache = Some(ValidatedBatchRename::build(&context, rule.clone()));
         let mut error = Some("stale".to_owned());
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::NameAscending);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::NameAscending,
+        );
         assert!(cache.is_none() && error.is_none());
         let preview = ValidatedBatchRename::cached(&mut cache, &context, rule);
         assert_eq!(preview.plans[0].from, "file1.txt");
@@ -4241,9 +4651,19 @@ mod tests {
         assert_eq!(preview.plans[1].to, "02.txt");
         assert_eq!(preview.plans[2].from, "file10.txt");
 
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::NameDescending);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::NameDescending,
+        );
         assert_eq!(context.targets, ["file10.txt", "file2.txt", "file1.txt"]);
-        order_batch_targets(&mut context, &mut cache, &mut error, BatchTargetOrder::Reverse);
+        order_batch_targets(
+            &mut context,
+            &mut cache,
+            &mut error,
+            BatchTargetOrder::Reverse,
+        );
         assert_eq!(context.targets, ["file1.txt", "file2.txt", "file10.txt"]);
         assert_eq!(context.existing, existing);
     }
@@ -4472,10 +4892,8 @@ mod tests {
     fn batch_rename_label_is_required_for_each_run_and_matches_the_preview() {
         let dir = crate::testutil::TempDir::new();
         let original = dir.file("shot.jpg", "photo");
-        let mut workspace = crate::workspace::Workspace::new(
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-        );
+        let mut workspace =
+            crate::workspace::Workspace::new(dir.path().to_path_buf(), dir.path().to_path_buf());
         workspace.left.refresh();
         workspace.left.select_path(original.clone());
         let context = workspace.batch_rename_context().unwrap();
@@ -4484,7 +4902,11 @@ mod tests {
                 suffix: true,
                 value: "Prior session".into(),
             }),
-            numbering: Some(crate::rename::Numbering { start: 1, step: 1, pad: 2 }),
+            numbering: Some(crate::rename::Numbering {
+                start: 1,
+                step: 1,
+                pad: 2,
+            }),
             number_position: crate::rename::NumberPosition::CounterOnly,
             ..Default::default()
         };
@@ -4494,7 +4916,10 @@ mod tests {
         assert!(rule.batch_label.as_ref().unwrap().suffix);
         let mut cache = None;
         let missing = ValidatedBatchRename::cached(&mut cache, &context, rule.clone());
-        assert_eq!(missing.block_reason.as_deref(), Some("Enter a batch label to continue"));
+        assert_eq!(
+            missing.block_reason.as_deref(),
+            Some("Enter a batch label to continue")
+        );
         assert!(workspace.apply_batch_rename_in(&context, &rule).is_err());
         rule.batch_label.as_mut().unwrap().value = "path/segment".into();
         assert!(workspace.apply_batch_rename_in(&context, &rule).is_err());
@@ -4507,8 +4932,16 @@ mod tests {
         let preview = ValidatedBatchRename::cached(&mut cache, &context, rule);
         assert_eq!(preview.plans[0].to, "01_Outdoors.jpg");
         let submitted = preview.rule_for_submit(true).unwrap();
-        assert_eq!(workspace.apply_batch_rename_in(&context, &submitted).unwrap(), 1);
-        assert_eq!(std::fs::read(dir.path().join("01_Outdoors.jpg")).unwrap(), b"photo");
+        assert_eq!(
+            workspace
+                .apply_batch_rename_in(&context, &submitted)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("01_Outdoors.jpg")).unwrap(),
+            b"photo"
+        );
     }
 
     #[test]
@@ -4516,10 +4949,8 @@ mod tests {
         let dir = crate::testutil::TempDir::new();
         let original = dir.file("=old, café.txt", "payload");
         let existing = dir.file("Rename log.json", "previous log");
-        let mut workspace = crate::workspace::Workspace::new(
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-        );
+        let mut workspace =
+            crate::workspace::Workspace::new(dir.path().to_path_buf(), dir.path().to_path_buf());
         workspace.left.refresh();
         workspace.left.select_path(original.clone());
         let context = workspace.batch_rename_context().unwrap();
@@ -4533,11 +4964,15 @@ mod tests {
         let log_path = save_committed_rename_log(&workspace, dir.path(), count).unwrap();
         assert_eq!(log_path, dir.path().join("Rename log 1.json"));
         assert_eq!(std::fs::read_to_string(existing).unwrap(), "previous log");
-        let log: serde_json::Value = serde_json::from_slice(&std::fs::read(log_path).unwrap()).unwrap();
-        assert_eq!(log["changes"], serde_json::json!([{
-            "old_name": "=old, café.txt",
-            "new_name": "new =old, café.txt",
-        }]));
+        let log: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(log_path).unwrap()).unwrap();
+        assert_eq!(
+            log["changes"],
+            serde_json::json!([{
+                "old_name": "=old, café.txt",
+                "new_name": "new =old, café.txt",
+            }])
+        );
         assert!(!original.exists());
         assert_eq!(
             std::fs::read_to_string(dir.path().join("new =old, café.txt")).unwrap(),

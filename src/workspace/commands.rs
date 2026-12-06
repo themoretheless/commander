@@ -106,7 +106,10 @@ impl Workspace {
         let page = panel.page_rows().max(1);
         let step = if half { page.div_ceil(2) } else { page };
         let cursor = if down {
-            panel.cursor().saturating_add(step).min(panel.filtered_count())
+            panel
+                .cursor()
+                .saturating_add(step)
+                .min(panel.filtered_count())
         } else {
             panel.cursor().saturating_sub(step)
         };
@@ -463,7 +466,9 @@ impl Workspace {
 
     pub(super) fn sort_active_panel(&mut self, cmd: Command) {
         let (column, label) = match cmd {
-            Command::SortByNameLength => (crate::panel::SortColumn::NameLength, "filename byte length"),
+            Command::SortByNameLength => {
+                (crate::panel::SortColumn::NameLength, "filename byte length")
+            }
             Command::SortByStem => (crate::panel::SortColumn::Stem, "name without extension"),
             Command::SortByName => (crate::panel::SortColumn::Name, "name"),
             Command::SortByHardLinks => (crate::panel::SortColumn::HardLinks, "hard-link count"),

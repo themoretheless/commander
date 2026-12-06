@@ -263,7 +263,10 @@ impl SimilarMember {
             && !member.is_dir
             && !member.is_symlink
             && (!matches!(self, Self::Crc32)
-                || member.zip_info.as_ref().is_some_and(|info| info.crc32.is_some()))
+                || member
+                    .zip_info
+                    .as_ref()
+                    .is_some_and(|info| info.crc32.is_some()))
             && (!matches!(self, Self::ModifiedDay | Self::Older | Self::Newer)
                 || member.modified.is_some())
     }
@@ -2003,7 +2006,8 @@ impl App {
             state.check_recorded_at = None;
             state.check_strict_snapshot = Some(
                 state.strict_zip_headers
-                    || test_member_scope == Some(crate::archive_check::MemberCheckScope::CrcCandidates),
+                    || test_member_scope
+                        == Some(crate::archive_check::MemberCheckScope::CrcCandidates),
             );
             let start = if start_content_groups {
                 crate::archive_check::start_content_groups

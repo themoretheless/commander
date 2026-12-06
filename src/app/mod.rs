@@ -16,7 +16,9 @@ mod diff_dialog;
 mod duplicates_dialog;
 mod file_list;
 mod find_dialog;
-pub(crate) use find_dialog::{RESULT_MASK_PRESET_LIMIT, RESULT_MASK_PRESET_NAME_LIMIT, ResultMaskPreset};
+pub(crate) use find_dialog::{
+    RESULT_MASK_PRESET_LIMIT, RESULT_MASK_PRESET_NAME_LIMIT, ResultMaskPreset,
+};
 pub mod glyphs;
 mod history_dialog;
 mod keyboard_help;
@@ -512,7 +514,9 @@ pub struct DiskUsageState {
     scan_folder_probe: Option<crate::path_probe::PathProbeController>,
     reuse_folder_scan_filters: bool,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    mounted_roots: Option<std::collections::BTreeMap<std::path::PathBuf, crate::native_effect::MountedFilesystem>>,
+    mounted_roots: Option<
+        std::collections::BTreeMap<std::path::PathBuf, crate::native_effect::MountedFilesystem>,
+    >,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     mounted_root_query: String,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1588,14 +1592,24 @@ impl App {
             show_compare: session.as_ref().is_some_and(|s| s.show_compare),
             show_key_bar: session.as_ref().is_some_and(|s| s.show_key_bar),
             double_click_closes_tab: session.as_ref().is_some_and(|s| s.double_click_closes_tab),
-            open_folder_shortcut_in_foreground: session.as_ref().is_some_and(|s| s.open_folder_shortcut_in_foreground),
-            hide_single_folder_tab_bar: session.as_ref().is_some_and(|s| s.hide_single_folder_tab_bar),
+            open_folder_shortcut_in_foreground: session
+                .as_ref()
+                .is_some_and(|s| s.open_folder_shortcut_in_foreground),
+            hide_single_folder_tab_bar: session
+                .as_ref()
+                .is_some_and(|s| s.hide_single_folder_tab_bar),
             folder_tabs_at_bottom: session.as_ref().is_some_and(|s| s.folder_tabs_at_bottom),
             wrap_folder_tabs: session.as_ref().is_some_and(|s| s.wrap_folder_tabs),
             show_tab_close_buttons: session.as_ref().is_some_and(|s| s.show_tab_close_buttons),
-            keep_pane_focus_on_tab_click: session.as_ref().is_some_and(|s| s.keep_pane_focus_on_tab_click),
-            show_transfer_destination_tabs: session.as_ref().is_some_and(|s| s.show_transfer_destination_tabs),
-            select_full_name_on_rename: session.as_ref().is_some_and(|s| s.select_full_name_on_rename),
+            keep_pane_focus_on_tab_click: session
+                .as_ref()
+                .is_some_and(|s| s.keep_pane_focus_on_tab_click),
+            show_transfer_destination_tabs: session
+                .as_ref()
+                .is_some_and(|s| s.show_transfer_destination_tabs),
+            select_full_name_on_rename: session
+                .as_ref()
+                .is_some_and(|s| s.select_full_name_on_rename),
             // A first launch has no saved choice, so it follows the system.
             follow_system_theme: session.as_ref().is_none_or(|s| s.theme_follow_system),
             recent_order: session
@@ -1606,14 +1620,18 @@ impl App {
                 .map_or(crate::panel::RecentMatchMode::Fuzzy, |s| {
                     s.recent_match_mode
                 }),
-            saved_result_masks: session.as_ref().map_or_else(Default::default, |s| s.result_mask_presets()),
+            saved_result_masks: session
+                .as_ref()
+                .map_or_else(Default::default, |s| s.result_mask_presets()),
             recent_archive_outputs: session
                 .as_ref()
                 .map_or_else(Default::default, |s| s.recent_archive_outputs.clone()),
             recent_transfer_destinations: session
                 .as_ref()
                 .map_or_else(Default::default, |s| s.recent_transfer_destinations.clone()),
-            recent_disk_usage_roots: session.as_ref().map_or_else(Default::default, |s| s.recent_disk_usage_roots.clone()),
+            recent_disk_usage_roots: session
+                .as_ref()
+                .map_or_else(Default::default, |s| s.recent_disk_usage_roots.clone()),
             recent_folder_names: session
                 .as_ref()
                 .map_or_else(Vec::new, |s| s.recent_folder_names.clone()),

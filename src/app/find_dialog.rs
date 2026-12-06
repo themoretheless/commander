@@ -9,8 +9,8 @@ use std::time::SystemTime;
 use super::report_export as export;
 mod index_panel;
 pub(super) mod name_import;
-mod results;
 mod result_template;
+mod results;
 mod state;
 pub(crate) use state::{RESULT_MASK_PRESET_LIMIT, RESULT_MASK_PRESET_NAME_LIMIT, ResultMaskPreset};
 
@@ -67,10 +67,14 @@ impl ContentConditionDraft {
                     pattern,
                 }
             }
-            (ContentBoundary::Line, true, false) if self.line_count == MatchingLineCount::Maximum => Predicate::MaxMatchingLines {
-                maximum: self.max_lines.unwrap_or(1),
-                pattern,
-            },
+            (ContentBoundary::Line, true, false)
+                if self.line_count == MatchingLineCount::Maximum =>
+            {
+                Predicate::MaxMatchingLines {
+                    maximum: self.max_lines.unwrap_or(1),
+                    pattern,
+                }
+            }
             (ContentBoundary::Line, true, false) => match self.min_lines {
                 Some(minimum) if minimum > 1 => Predicate::MinMatchingLines { minimum, pattern },
                 _ => Predicate::ContentLineRegex(pattern),
@@ -83,51 +87,89 @@ impl ContentConditionDraft {
         let word = ui.selectable_value(&mut self.boundary, ContentBoundary::Word, "Whole word");
         let line = ui.selectable_value(&mut self.boundary, ContentBoundary::Line, "Whole line");
         let mismatch = ui.selectable_value(
-            &mut self.boundary, ContentBoundary::NonMatchingLine, "Any nonmatching line",
+            &mut self.boundary,
+            ContentBoundary::NonMatchingLine,
+            "Any nonmatching line",
         );
-        let across = ui.selectable_value(&mut self.boundary, ContentBoundary::AcrossLines, "Across lines (regex)");
+        let across = ui.selectable_value(
+            &mut self.boundary,
+            ContentBoundary::AcrossLines,
+            "Across lines (regex)",
+        );
         let regex_changed = self.boundary != ContentBoundary::AcrossLines
             && ui.checkbox(&mut self.regex, "Regular expression").changed();
         let exclude = ui.add_enabled(
             self.boundary != ContentBoundary::NonMatchingLine,
             egui::Checkbox::new(&mut self.exclude, "Exclude files with a match"),
         );
-        let count_changed = if self.boundary == ContentBoundary::Line && self.regex && !self.exclude {
+        let count_changed = if self.boundary == ContentBoundary::Line && self.regex && !self.exclude
+        {
             let mut changed = false;
             for (label, mode) in [
                 ("At least", MatchingLineCount::Minimum),
                 ("At most", MatchingLineCount::Maximum),
                 ("Between", MatchingLineCount::Range),
             ] {
-                changed |= ui.selectable_value(&mut self.line_count, mode, label).changed();
+                changed |= ui
+                    .selectable_value(&mut self.line_count, mode, label)
+                    .changed();
             }
             if self.line_count != MatchingLineCount::Maximum {
                 let lower = usize::from(self.line_count == MatchingLineCount::Minimum);
                 let label = ui.label("Minimum matching lines");
-                changed |= ui.add(egui::DragValue::new(self.min_lines.get_or_insert(1)).range(lower..=usize::MAX))
-                    .labelled_by(label.id).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(self.min_lines.get_or_insert(1))
+                            .range(lower..=usize::MAX),
+                    )
+                    .labelled_by(label.id)
+                    .changed();
             }
             if self.line_count != MatchingLineCount::Minimum {
                 let label = ui.label("Maximum matching lines");
-                changed |= ui.add(egui::DragValue::new(self.max_lines.get_or_insert(1)).range(0..=usize::MAX))
-                    .labelled_by(label.id).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(self.max_lines.get_or_insert(1)).range(0..=usize::MAX),
+                    )
+                    .labelled_by(label.id)
+                    .changed();
             }
             changed
         } else {
             false
         };
-        let label = ui.label(if self.regex || self.boundary == ContentBoundary::AcrossLines { "Pattern" } else { "Text" });
-        let input = ui.add(egui::TextEdit::singleline(&mut self.pattern).desired_width(220.0))
+        let label = ui.label(
+            if self.regex || self.boundary == ContentBoundary::AcrossLines {
+                "Pattern"
+            } else {
+                "Text"
+            },
+        );
+        let input = ui
+            .add(egui::TextEdit::singleline(&mut self.pattern).desired_width(220.0))
             .labelled_by(label.id);
-        if count_changed || word.changed() || line.changed() || mismatch.changed() || across.changed() || regex_changed || exclude.changed() || input.changed() {
+        if count_changed
+            || word.changed()
+            || line.changed()
+            || mismatch.changed()
+            || across.changed()
+            || regex_changed
+            || exclude.changed()
+            || input.changed()
+        {
             self.error = None;
         }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         let can_add = !self.pattern.is_empty()
-            || (!self.regex && matches!(self.boundary, ContentBoundary::Line | ContentBoundary::NonMatchingLine));
-        ui.add_enabled(can_add, egui::Button::new("Add condition")).clicked()
+            || (!self.regex
+                && matches!(
+                    self.boundary,
+                    ContentBoundary::Line | ContentBoundary::NonMatchingLine
+                ));
+        ui.add_enabled(can_add, egui::Button::new("Add condition"))
+            .clicked()
     }
 }
 
@@ -143,10 +185,19 @@ const ENTRY_TYPE_CHOICES: &[(&str, crate::query::TypeCondition)] = {
         ("Broken symbolic links", TypeCondition::BrokenSymlink),
         ("Empty files and folders", TypeCondition::Empty),
         ("Executable files", TypeCondition::Executable),
-        ("Named pipes (FIFOs)", TypeCondition::Special(SpecialFileType::Fifo)),
+        (
+            "Named pipes (FIFOs)",
+            TypeCondition::Special(SpecialFileType::Fifo),
+        ),
         ("Sockets", TypeCondition::Special(SpecialFileType::Socket)),
-        ("Block devices", TypeCondition::Special(SpecialFileType::BlockDevice)),
-        ("Character devices", TypeCondition::Special(SpecialFileType::CharDevice)),
+        (
+            "Block devices",
+            TypeCondition::Special(SpecialFileType::BlockDevice),
+        ),
+        (
+            "Character devices",
+            TypeCondition::Special(SpecialFileType::CharDevice),
+        ),
     ]
 };
 
@@ -3559,12 +3610,25 @@ impl App {
             let session = self.to_session();
             let saved = crate::persistence::report_save(
                 "Session",
-                crate::session::save_with(self.persistence.as_ref(), &session, &mut self.session_gate),
-            ).is_some();
+                crate::session::save_with(
+                    self.persistence.as_ref(),
+                    &session,
+                    &mut self.session_gate,
+                ),
+            )
+            .is_some();
             self.toast(
                 ctx,
-                if saved { crate::toasts::ToastKind::Info } else { crate::toasts::ToastKind::Error },
-                if saved { "Saved mask updated" } else { "Mask changed for this session; could not save settings" },
+                if saved {
+                    crate::toasts::ToastKind::Info
+                } else {
+                    crate::toasts::ToastKind::Error
+                },
+                if saved {
+                    "Saved mask updated"
+                } else {
+                    "Mask changed for this session; could not save settings"
+                },
                 false,
             );
         }

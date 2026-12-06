@@ -43,7 +43,11 @@ impl<'a> From<&'a SearchHit> for Row<'a> {
             owner_uid: hit.entry.owner_uid,
             owner_gid: hit.entry.owner_gid,
             match_text: hit.explanation.first_match_text.as_deref(),
-            first_occurrence: hit.explanation.occurrences.as_deref().and_then(|list| list.rows.first()),
+            first_occurrence: hit
+                .explanation
+                .occurrences
+                .as_deref()
+                .and_then(|list| list.rows.first()),
             position: hit
                 .explanation
                 .components
@@ -95,7 +99,11 @@ pub(super) fn format<'a>(
                     match_text.ok_or("A result has no retained matched text")?,
                 )?,
                 Part::UserId | Part::GroupId => {
-                    let id = if matches!(part, Part::UserId) { owner_uid } else { owner_gid };
+                    let id = if matches!(part, Part::UserId) {
+                        owner_uid
+                    } else {
+                        owner_gid
+                    };
                     if let Some(id) = id {
                         append(&mut output, &id.to_string())?;
                     }
@@ -106,7 +114,8 @@ pub(super) fn format<'a>(
                     let link = match part {
                         Part::Url => super::state::result_file_url(target),
                         _ => super::state::result_markdown_link(path, target),
-                    }.ok_or("Could not resolve the result’s file URL")?;
+                    }
+                    .ok_or("Could not resolve the result’s file URL")?;
                     append(&mut output, &link)?;
                 }
                 Part::RelativePath => {

@@ -259,7 +259,10 @@ pub(super) fn queue_search_match_preview(
     };
     ctx.data_mut(|data| {
         data.insert_temp(egui::Id::new(("document_source", side)), true);
-        data.insert_temp(text_preview_scroll_id(side).with("search-match"), (path, line));
+        data.insert_temp(
+            text_preview_scroll_id(side).with("search-match"),
+            (path, line),
+        );
     });
 }
 
@@ -1105,16 +1108,32 @@ fn metadata_column_label(column: SortColumn) -> &'static str {
 }
 
 fn size_column_label(column: SortColumn) -> &'static str {
-    if column == SortColumn::Allocated { "Allocated" } else { "Size" }
+    if column == SortColumn::Allocated {
+        "Allocated"
+    } else {
+        "Size"
+    }
 }
 
 fn column_preset_summary(view: crate::panel::ViewConfig) -> String {
-    let name = if view.hide_name_extensions() { "Name without extension" } else { "Full filename" };
+    let name = if view.hide_name_extensions() {
+        "Name without extension"
+    } else {
+        "Full filename"
+    };
     if view.names_only() {
         return format!("Names only · {name}");
     }
-    let size_format = if view.exact_sizes() { "exact bytes" } else { "automatic units" };
-    let date_format = if view.absolute_dates() { "calendar dates" } else { "relative dates" };
+    let size_format = if view.exact_sizes() {
+        "exact bytes"
+    } else {
+        "automatic units"
+    };
+    let date_format = if view.absolute_dates() {
+        "calendar dates"
+    } else {
+        "relative dates"
+    };
     format!(
         "{name} · {} · {} · {size_format} · {date_format}",
         size_column_label(view.size_column()),
@@ -1156,14 +1175,15 @@ fn column_headers(
     } else {
         SortColumn::Name
     };
-    let split_names = view.hide_name_extensions()
-        && view.pinned_metadata() == Some(SortColumn::Extension);
+    let split_names =
+        view.hide_name_extensions() && view.pinned_metadata() == Some(SortColumn::Extension);
     let name_label = if view.hide_name_extensions() && (!split_names || show_metadata) {
         "Name (no extension)"
     } else {
         "Name"
     };
-    let name_header = crate::app::glyphs::sort_header(ui, name_label, order_for(name_column), color);
+    let name_header =
+        crate::app::glyphs::sort_header(ui, name_label, order_for(name_column), color);
     if name_header.clicked() {
         clicked = Some(ColumnHeaderAction::Sort(name_column));
     }
@@ -1196,14 +1216,20 @@ fn column_headers(
                 ui.close();
             }
         }
-        if ui.selectable_label(split_names, "Separate name and extension").clicked() {
+        if ui
+            .selectable_label(split_names, "Separate name and extension")
+            .clicked()
+        {
             if !split_names {
                 clicked = Some(ColumnHeaderAction::SplitNameAndExtension);
             }
             ui.close();
         }
         ui.separator();
-        if ui.selectable_label(view.names_only(), "Names only").clicked() {
+        if ui
+            .selectable_label(view.names_only(), "Names only")
+            .clicked()
+        {
             clicked = Some(ColumnHeaderAction::ToggleNamesOnly);
             ui.close();
         }
@@ -1212,7 +1238,10 @@ fn column_headers(
                 ui.push_id(slot, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(format!("Preset {}", slot + 1));
-                        if ui.add_enabled(preset.is_some(), egui::Button::new("Apply")).clicked() {
+                        if ui
+                            .add_enabled(preset.is_some(), egui::Button::new("Apply"))
+                            .clicked()
+                        {
                             clicked = Some(ColumnHeaderAction::ApplyListingColumns(slot));
                             ui.close();
                         }
@@ -1221,20 +1250,35 @@ fn column_headers(
                             clicked = Some(ColumnHeaderAction::SaveListingColumns(slot));
                             ui.close();
                         }
-                        if ui.add_enabled(preset.is_some(), egui::Button::new("Clear")).clicked() {
+                        if ui
+                            .add_enabled(preset.is_some(), egui::Button::new("Clear"))
+                            .clicked()
+                        {
                             clicked = Some(ColumnHeaderAction::ClearListingColumns(slot));
                             ui.close();
                         }
                     });
-                    if ui.add_enabled(preset.is_some(), egui::Button::new("Apply to both panes")).clicked() {
+                    if ui
+                        .add_enabled(preset.is_some(), egui::Button::new("Apply to both panes"))
+                        .clicked()
+                    {
                         clicked = Some(ColumnHeaderAction::ApplyListingColumnsToBoth(slot));
                         ui.close();
                     }
-                    if ui.add_enabled(preset.is_some(), egui::Button::new("Apply to all tabs in this pane")).clicked() {
+                    if ui
+                        .add_enabled(
+                            preset.is_some(),
+                            egui::Button::new("Apply to all tabs in this pane"),
+                        )
+                        .clicked()
+                    {
                         clicked = Some(ColumnHeaderAction::ApplyListingColumnsToPaneTabs(slot));
                         ui.close();
                     }
-                    if ui.add_enabled(preset.is_some(), egui::Button::new("Copy preset JSON")).clicked() {
+                    if ui
+                        .add_enabled(preset.is_some(), egui::Button::new("Copy preset JSON"))
+                        .clicked()
+                    {
                         clicked = Some(ColumnHeaderAction::CopyListingColumns(slot));
                         ui.close();
                     }
@@ -1245,30 +1289,47 @@ fn column_headers(
                                 .desired_width(180.0)
                                 .char_limit(48),
                         );
-                        input.widget_info(|| egui::WidgetInfo::labeled(
-                            egui::WidgetType::TextEdit, true, format!("Name for preset {}", slot + 1),
-                        ));
+                        input.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::TextEdit,
+                                true,
+                                format!("Name for preset {}", slot + 1),
+                            )
+                        });
                         let summary = column_preset_summary(preset.view);
-                        ui.add(egui::Label::new(&summary).wrap()).on_hover_text(&summary);
+                        ui.add(egui::Label::new(&summary).wrap())
+                            .on_hover_text(&summary);
                     }
                 });
             }
             ui.collapsing("Import preset JSON", |ui| {
                 let id = ui.id().with("column-preset-import");
-                let mut text = ui.ctx().data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
-                ui.add(egui::TextEdit::multiline(&mut text)
-                    .hint_text("Paste preset JSON")
-                    .desired_width(240.0)
-                    .desired_rows(3)
-                    .char_limit(4096));
+                let mut text = ui
+                    .ctx()
+                    .data_mut(|data| data.get_temp::<String>(id))
+                    .unwrap_or_default();
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .hint_text("Paste preset JSON")
+                        .desired_width(240.0)
+                        .desired_rows(3)
+                        .char_limit(4096),
+                );
                 if let Some(slot) = presets.iter().position(Option::is_none) {
                     let result = crate::panel::ListingColumnPreset::import(&text);
-                    if ui.add_enabled(result.is_ok(), egui::Button::new(format!("Import into preset {}", slot + 1))).clicked()
+                    if ui
+                        .add_enabled(
+                            result.is_ok(),
+                            egui::Button::new(format!("Import into preset {}", slot + 1)),
+                        )
+                        .clicked()
                         && let Ok(preset) = result
                     {
                         presets[slot] = Some(preset);
                         text.clear();
-                    } else if let Err(error) = result && !text.trim().is_empty() {
+                    } else if let Err(error) = result
+                        && !text.trim().is_empty()
+                    {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
                 } else {
@@ -1312,20 +1373,30 @@ fn column_headers(
             Vec2::new(width, ui.available_height()),
             Layout::left_to_right(Align::Center),
             |ui| {
-                let size_header = crate::app::glyphs::sort_header(ui, size_label, size_order, color);
+                let size_header =
+                    crate::app::glyphs::sort_header(ui, size_label, size_order, color);
                 if size_header.clicked() {
                     clicked = Some(ColumnHeaderAction::Sort(size_column));
                 }
                 size_header.context_menu(|ui| {
                     let pinned = view.pinned_size().is_some();
-                    let pin_label = if pinned { "Follow sorting" } else { "Keep this column visible" };
+                    let pin_label = if pinned {
+                        "Follow sorting"
+                    } else {
+                        "Keep this column visible"
+                    };
                     if ui.button(pin_label).clicked() {
-                        clicked = Some(ColumnHeaderAction::PinSize((!pinned).then_some(size_column)));
+                        clicked = Some(ColumnHeaderAction::PinSize(
+                            (!pinned).then_some(size_column),
+                        ));
                         ui.close();
                     }
                     ui.separator();
                     ui.label("Display column");
-                    for (label, column) in [("Size", SortColumn::Size), ("Allocated", SortColumn::Allocated)] {
+                    for (label, column) in [
+                        ("Size", SortColumn::Size),
+                        ("Allocated", SortColumn::Allocated),
+                    ] {
                         if ui.selectable_label(size_column == column, label).clicked() {
                             clicked = Some(ColumnHeaderAction::PinSize(Some(column)));
                             ui.close();
@@ -1333,7 +1404,10 @@ fn column_headers(
                     }
                     ui.separator();
                     for (label, exact) in [("Automatic units", false), ("Exact bytes", true)] {
-                        if ui.selectable_label(view.exact_sizes() == exact, label).clicked() {
+                        if ui
+                            .selectable_label(view.exact_sizes() == exact, label)
+                            .clicked()
+                        {
                             if view.exact_sizes() != exact {
                                 clicked = Some(ColumnHeaderAction::ToggleExactSizes);
                             }
@@ -1342,15 +1416,22 @@ fn column_headers(
                     }
                 });
                 ui.add_space(GAP);
-                let time_header = crate::app::glyphs::sort_header(ui, time_label, modified_order, color);
+                let time_header =
+                    crate::app::glyphs::sort_header(ui, time_label, modified_order, color);
                 if time_header.clicked() {
                     clicked = Some(ColumnHeaderAction::Sort(time_column));
                 }
                 time_header.context_menu(|ui| {
                     let pinned = view.pinned_metadata().is_some();
-                    let pin_label = if pinned { "Follow sorting" } else { "Keep this column visible" };
+                    let pin_label = if pinned {
+                        "Follow sorting"
+                    } else {
+                        "Keep this column visible"
+                    };
                     if ui.button(pin_label).clicked() {
-                        clicked = Some(ColumnHeaderAction::PinMetadata((!pinned).then_some(time_column)));
+                        clicked = Some(ColumnHeaderAction::PinMetadata(
+                            (!pinned).then_some(time_column),
+                        ));
                         ui.close();
                     }
                     ui.separator();
@@ -1363,7 +1444,10 @@ fn column_headers(
                     }
                     ui.separator();
                     for (label, absolute) in [("Relative dates", false), ("Calendar dates", true)] {
-                        if ui.selectable_label(view.absolute_dates() == absolute, label).clicked() {
+                        if ui
+                            .selectable_label(view.absolute_dates() == absolute, label)
+                            .clicked()
+                        {
                             if view.absolute_dates() != absolute {
                                 clicked = Some(ColumnHeaderAction::ToggleAbsoluteDates);
                             }
@@ -3574,7 +3658,14 @@ mod tests {
     fn column_headers_tab_in_visual_order() {
         let labels = labels_in_tree_order(|ui| {
             ui.horizontal(|ui| {
-                column_headers(ui, |_| None, Color32::WHITE, true, Default::default(), &mut [const { None }; 3]);
+                column_headers(
+                    ui,
+                    |_| None,
+                    Color32::WHITE,
+                    true,
+                    Default::default(),
+                    &mut [const { None }; 3],
+                );
             });
         });
         let position = |name: &str| {
@@ -3641,7 +3732,11 @@ mod tests {
         });
         assert!(labels.iter().any(|label| label.starts_with("Owner ID")));
         assert!(labels.iter().any(|label| label.starts_with("Allocated")));
-        assert!(labels.iter().any(|label| label.starts_with("Name, sorted ascending")));
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.starts_with("Name, sorted ascending"))
+        );
     }
 
     #[test]
@@ -3652,23 +3747,47 @@ mod tests {
         for wide in [false, true] {
             let labels = labels_in_tree_order(|ui| {
                 ui.horizontal(|ui| {
-                    column_headers(ui, |_| None, Color32::WHITE, wide, view, &mut [const { None }; 3]);
+                    column_headers(
+                        ui,
+                        |_| None,
+                        Color32::WHITE,
+                        wide,
+                        view,
+                        &mut [const { None }; 3],
+                    );
                 });
             });
-            assert_eq!(labels.iter().any(|label| label.starts_with("Extension")), wide);
-            assert_eq!(labels.iter().any(|label| label.starts_with("Name (no extension)")), wide);
+            assert_eq!(
+                labels.iter().any(|label| label.starts_with("Extension")),
+                wide
+            );
+            assert_eq!(
+                labels
+                    .iter()
+                    .any(|label| label.starts_with("Name (no extension)")),
+                wide
+            );
         }
     }
 
     #[test]
     fn names_only_hides_metadata_even_in_a_wide_listing() {
         let labels = labels_in_tree_order(|ui| {
-            column_headers(ui, |_| None, Color32::WHITE, true,
+            column_headers(
+                ui,
+                |_| None,
+                Color32::WHITE,
+                true,
                 crate::panel::ViewConfig::default().with_names_only(true),
-                &mut [const { None }; 3]);
+                &mut [const { None }; 3],
+            );
         });
         assert!(labels.iter().any(|label| label.starts_with("Name")));
-        assert!(!labels.iter().any(|label| label.starts_with("Size") || label.starts_with("Modified")));
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label.starts_with("Size") || label.starts_with("Modified"))
+        );
         let row = crate::accessibility::file_row_layout(400.0, true);
         assert!(!row.show_metadata);
         assert_eq!(row.name_width, 400.0);
@@ -3681,7 +3800,14 @@ mod tests {
         // The rows lose their metadata below 160 px of name space.
         assert!(!header_shows_metadata(160.0 + ROW_LEAD_WIDTH - 1.0));
         let labels = labels_in_tree_order(|ui| {
-            column_headers(ui, |_| None, Color32::WHITE, false, Default::default(), &mut [const { None }; 3]);
+            column_headers(
+                ui,
+                |_| None,
+                Color32::WHITE,
+                false,
+                Default::default(),
+                &mut [const { None }; 3],
+            );
         });
         assert!(labels.iter().all(|label| !label.starts_with("Size")));
     }

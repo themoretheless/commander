@@ -822,7 +822,8 @@ impl<E: TextPreviewExecutor> TextPreviewPipeline<E> {
                 if !fingerprint.matches_request(&identity) {
                     return Err(PreviewError::Changed);
                 }
-                if identity.search_read_options.is_none() && fingerprint.has_stable_change_token()
+                if identity.search_read_options.is_none()
+                    && fingerprint.has_stable_change_token()
                     && let Some(content) =
                         crate::lock_util::recover(&store).get_document(&fingerprint)
                 {
@@ -898,7 +899,10 @@ impl<E: TextPreviewExecutor> TextPreviewPipeline<E> {
             self.delivered = false;
             self.phase = match completion.result {
                 Ok(success) => {
-                    if self.active.as_ref().is_some_and(|active| active.identity.search_read_options.is_none())
+                    if self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.identity.search_read_options.is_none())
                         && success.fingerprint.has_stable_change_token()
                     {
                         crate::lock_util::recover(&self.store)

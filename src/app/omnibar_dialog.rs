@@ -66,7 +66,11 @@ enum OmniRow {
         slot: Option<u8>,
     },
     Command(usize),
-    SavedSearch { name: String, root: PathBuf, pinned: bool },
+    SavedSearch {
+        name: String,
+        root: PathBuf,
+        pinned: bool,
+    },
     QuickSlot {
         slot: u8,
         name: String,
@@ -282,7 +286,10 @@ enum OmniAction {
     CopyShownTabPaths(Vec<crate::tab_search::Entry>, bool),
     CopyShownTabsToOtherPane(Vec<crate::tab_search::Entry>),
     CloseTabs(Vec<crate::tab_search::Entry>),
-    EditTabs(Vec<crate::tab_search::Entry>, crate::workspace::tabs::TabBatchEdit),
+    EditTabs(
+        Vec<crate::tab_search::Entry>,
+        crate::workspace::tabs::TabBatchEdit,
+    ),
     CloseTab(crate::tab_search::Entry),
     EditTab(crate::tab_search::Entry, TabEdit),
     UndoTabClose,
@@ -293,8 +300,14 @@ enum OmniAction {
     ImportTabPaths(ActivePanel, Vec<PathBuf>, TabImportMode, u64),
     SortTabs(ActivePanel, crate::workspace::tabs::TabSort, u64),
     Go(std::path::PathBuf),
-    RevealPath { path: PathBuf, side: ActivePanel },
-    RevealPathInTab { path: PathBuf, activate: bool },
+    RevealPath {
+        path: PathBuf,
+        side: ActivePanel,
+    },
+    RevealPathInTab {
+        path: PathBuf,
+        activate: bool,
+    },
     OpenFolderInOtherPane(PathBuf),
     CopyFolderLocation(PathBuf, bool),
     CopyEntryLocation(PathBuf, crate::clipboard::PathStyle),
@@ -353,7 +366,10 @@ fn enter_target(selected: usize, focused: Option<usize>, enabled: &[bool]) -> Op
 }
 
 fn consume_folder_tab_shortcut(ctx: &egui::Context, mode: &OmnibarMode<'_>) -> Option<bool> {
-    if !matches!(mode, OmnibarMode::Jump(_) | OmnibarMode::Favorites(_) | OmnibarMode::Path(_)) {
+    if !matches!(
+        mode,
+        OmnibarMode::Jump(_) | OmnibarMode::Favorites(_) | OmnibarMode::Path(_)
+    ) {
         return None;
     }
     ctx.input_mut(|input| {
@@ -365,7 +381,8 @@ fn consume_folder_tab_shortcut(ctx: &egui::Context, mode: &OmnibarMode<'_>) -> O
                 repeat,
                 modifiers,
                 ..
-            } = event else {
+            } = event
+            else {
                 return true;
             };
             if !modifiers.command {
@@ -470,10 +487,14 @@ fn path_submit(
     validated: Option<&std::path::Path>,
 ) -> Option<(PathBuf, PathDestination)> {
     use crate::path_probe::ProbeStatus;
-    if pending.as_ref().is_some_and(|(pending, _)| pending != input) {
+    if pending
+        .as_ref()
+        .is_some_and(|(pending, _)| pending != input)
+    {
         *pending = None;
     }
-    let destination = destination.or_else(|| pending.as_ref().map(|(_, destination)| *destination))?;
+    let destination =
+        destination.or_else(|| pending.as_ref().map(|(_, destination)| *destination))?;
     if let Some(path) = validated {
         *pending = None;
         return Some((path.to_path_buf(), destination));
@@ -494,7 +515,10 @@ fn typed_path_action(
 ) -> OmniAction {
     match (destination, is_entry) {
         (PathDestination::Current, true) => OmniAction::RevealPath { path, side: source },
-        (PathDestination::OtherPane, true) => OmniAction::RevealPath { path, side: source.other() },
+        (PathDestination::OtherPane, true) => OmniAction::RevealPath {
+            path,
+            side: source.other(),
+        },
         (PathDestination::Tab { activate }, true) => OmniAction::RevealPathInTab { path, activate },
         (PathDestination::Current, false) => OmniAction::Go(path),
         (PathDestination::OtherPane, false) => OmniAction::OpenFolderInOtherPane(path),
@@ -619,7 +643,10 @@ impl App {
         use crate::toasts::ToastKind;
 
         let (message, kind) = match self.ws.bookmark_folder(path) {
-            Ok(0) => ("This folder is already in Favorites".into(), ToastKind::Info),
+            Ok(0) => (
+                "This folder is already in Favorites".into(),
+                ToastKind::Info,
+            ),
             Ok(_) => ("Folder added to Favorites".into(), ToastKind::Success),
             Err(message) => (message, ToastKind::Error),
         };
@@ -632,7 +659,10 @@ impl App {
         path: &std::path::Path,
         ctx: &egui::Context,
     ) -> bool {
-        if !self.ws.open_folder_at(source, path, crate::workspace::FavoriteTarget::OtherPanel) {
+        if !self
+            .ws
+            .open_folder_at(source, path, crate::workspace::FavoriteTarget::OtherPanel)
+        {
             self.toast(
                 ctx,
                 crate::toasts::ToastKind::Info,
@@ -730,11 +760,7 @@ impl App {
         Self::mark_modal_opened(ctx, UiModal::Palette);
     }
 
-    pub(super) fn show_tabs_for_folder(
-        &mut self,
-        ctx: &egui::Context,
-        path: std::path::PathBuf,
-    ) {
+    pub(super) fn show_tabs_for_folder(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
         self.open_omnibar(ctx, "#".into());
         if let Some(state) = &mut self.ui.modals.palette_input {
             state.tab_folder = Some(path);
@@ -828,7 +854,10 @@ impl App {
             .filter(|_| shown_commands > 0)
             .map(|q| {
                 let names = self.ws.listing_column_presets.each_ref().map(|preset| {
-                    preset.as_ref().map(|preset| preset.name.trim()).filter(|name| !name.is_empty())
+                    preset
+                        .as_ref()
+                        .map(|preset| preset.name.trim())
+                        .filter(|name| !name.is_empty())
                 });
                 if names.iter().any(Option::is_some) {
                     crate::command::rank_with_preset_names(
@@ -870,9 +899,7 @@ impl App {
                 } else {
                     m.shortcut
                 };
-                self.custom_shortcuts
-                    .hints(m.command, shortcut)
-                    .join(" / ")
+                self.custom_shortcuts.hints(m.command, shortcut).join(" / ")
             })
             .collect();
         let command_context = self.ws.command_context();
@@ -929,9 +956,12 @@ impl App {
             }
             OmnibarMode::Tabs(query) => {
                 let state = self.ui.modals.palette_input.as_mut().unwrap();
-                state
-                    .tab_search
-                    .refresh_folder(&state.tabs, query, state.tab_options, state.tab_folder.as_deref());
+                state.tab_search.refresh_folder(
+                    &state.tabs,
+                    query,
+                    state.tab_options,
+                    state.tab_folder.as_deref(),
+                );
                 rows = state
                     .tab_search
                     .rows
@@ -965,13 +995,18 @@ impl App {
             }
             OmnibarMode::SavedSearches(query) => {
                 let needle = query.to_lowercase();
-                rows.extend(self.smart_folders_mut().ordered()
-                    .filter(|definition| super::saved_search_dialog::matches_saved_search(definition, &needle))
-                    .map(|definition| OmniRow::SavedSearch {
-                        name: definition.name.clone(),
-                        root: definition.root.clone(),
-                        pinned: definition.pinned,
-                    }));
+                rows.extend(
+                    self.smart_folders_mut()
+                        .ordered()
+                        .filter(|definition| {
+                            super::saved_search_dialog::matches_saved_search(definition, &needle)
+                        })
+                        .map(|definition| OmniRow::SavedSearch {
+                            name: definition.name.clone(),
+                            root: definition.root.clone(),
+                            pinned: definition.pinned,
+                        }),
+                );
             }
             OmnibarMode::Command(_) => rows.extend((0..matches.len()).map(OmniRow::Command)),
             OmnibarMode::Path(_) | OmnibarMode::Search(_) | OmnibarMode::Shell(_) => {}
@@ -1000,17 +1035,22 @@ impl App {
             }
             if matches!(mode, OmnibarMode::Command(_)) && !query.trim().is_empty() {
                 let saved = self.smart_folders_mut();
-                rows.extend(saved.ordered()
-                    .filter(|definition| dynamic_row_matches(
-                        &format!("Run saved search: {}", definition.name),
-                        query,
-                    ))
-                    .take(12)
-                    .map(|definition| OmniRow::SavedSearch {
-                        name: definition.name.clone(),
-                        root: definition.root.clone(),
-                        pinned: definition.pinned,
-                    }));
+                rows.extend(
+                    saved
+                        .ordered()
+                        .filter(|definition| {
+                            dynamic_row_matches(
+                                &format!("Run saved search: {}", definition.name),
+                                query,
+                            )
+                        })
+                        .take(12)
+                        .map(|definition| OmniRow::SavedSearch {
+                            name: definition.name.clone(),
+                            root: definition.root.clone(),
+                            pinned: definition.pinned,
+                        }),
+                );
             }
             let label = "Assign quick-jump slot";
             if dynamic_row_matches(label, query) {
@@ -1033,7 +1073,10 @@ impl App {
             )
         });
         let row_enabled = |row: &OmniRow| match row {
-            OmniRow::Folder { .. } | OmniRow::Favorite { .. } | OmniRow::Tab(_) | OmniRow::SavedSearch { .. } => true,
+            OmniRow::Folder { .. }
+            | OmniRow::Favorite { .. }
+            | OmniRow::Tab(_)
+            | OmniRow::SavedSearch { .. } => true,
             OmniRow::Command(i) => availabilities[*i].enabled,
             OmniRow::QuickSlot { .. } | OmniRow::AssignSlotPrompt | OmniRow::AssignSlot(_) => true,
         };
@@ -1046,7 +1089,10 @@ impl App {
         let (up, down) = consume_selection_arrows(ctx);
         let mut folder_tab_activation = consume_folder_tab_shortcut(ctx, &mode);
         let key_enter = ctx.input(|input| input.key_pressed(egui::Key::Enter));
-        let mut enter = if matches!(mode, OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_) | OmnibarMode::SavedSearches(_)) {
+        let mut enter = if matches!(
+            mode,
+            OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_) | OmnibarMode::SavedSearches(_)
+        ) {
             list_submit_ready(key_enter, &mut state.list_submit, &state.input)
         } else {
             state.list_submit = None;
@@ -2364,7 +2410,9 @@ impl App {
             }
             ctx.request_repaint();
         }
-        if let Some((path, index)) = forget_recent && !cancel {
+        if let Some((path, index)) = forget_recent
+            && !cancel
+        {
             action = None;
             if crate::panel::forget_visit(&path) {
                 if let Some(state) = self.ui.modals.palette_input.as_mut() {
@@ -2839,12 +2887,14 @@ impl App {
             }
             Some(OmniAction::CopyTabReturnPoint(_)) => {}
             Some(OmniAction::ShowTabsForFolder(entry)) => {
-                if !cancel && self.ws.tab_capture_matches(
-                    entry.side,
-                    entry.index,
-                    entry.revision,
-                    &entry.path,
-                ) {
+                if !cancel
+                    && self.ws.tab_capture_matches(
+                        entry.side,
+                        entry.index,
+                        entry.revision,
+                        &entry.path,
+                    )
+                {
                     if let Some(state) = self.ui.modals.palette_input.as_mut() {
                         state.input = "#".into();
                         state.tab_options = Default::default();
@@ -2943,7 +2993,10 @@ impl App {
                     match self.ws.preview_typed_file(opening_panel, path) {
                         Ok(()) => {
                             self.ui.modals.palette_input = None;
-                            if super::update::pane_tool_covers(&self.ui.tools, opening_panel.other()) {
+                            if super::update::pane_tool_covers(
+                                &self.ui.tools,
+                                opening_panel.other(),
+                            ) {
                                 self.ui.tools = super::ui_state::PaneTools::default();
                             }
                             ctx.request_repaint();
@@ -2979,8 +3032,12 @@ impl App {
             Some(OmniAction::CopyEntryLocation(path, style)) => {
                 if !cancel {
                     match format_entry_location(&path, style) {
-                        Ok(text) => self.write_clipboard(&text, crate::clipboard::style_label(style), ctx),
-                        Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
+                        Ok(text) => {
+                            self.write_clipboard(&text, crate::clipboard::style_label(style), ctx)
+                        }
+                        Err(error) => {
+                            self.toast(ctx, crate::toasts::ToastKind::Error, error, false)
+                        }
                     }
                     if let Some(input_id) = input_id {
                         ctx.memory_mut(|memory| memory.request_focus(input_id));
@@ -3038,7 +3095,10 @@ impl App {
             }
             Some(OmniAction::OpenFolderTab { .. }) => {}
             Some(OmniAction::SavedSearch(name)) => {
-                let definition = self.smart_folders_mut().items.iter()
+                let definition = self
+                    .smart_folders_mut()
+                    .items
+                    .iter()
                     .find(|definition| definition.name == name)
                     .cloned();
                 if let Some(mut definition) = definition {
@@ -3078,18 +3138,22 @@ impl App {
                 }
             }
             Some(OmniAction::RevealPathInTab { path, activate }) => {
-                if self.ws.reveal_typed_path_in_tab(opening_panel, path, activate) {
+                if self
+                    .ws
+                    .reveal_typed_path_in_tab(opening_panel, path, activate)
+                {
                     self.ui.modals.palette_input = None;
                     if activate && super::update::pane_tool_covers(&self.ui.tools, opening_panel) {
                         self.ui.tools = super::ui_state::PaneTools::default();
                     }
                     ctx.request_repaint();
                 } else {
-                    let message = if self.ws.tab_count(opening_panel) >= crate::workspace::tabs::MAX_TABS {
-                        "This pane has no free tab slots"
-                    } else {
-                        "Could not show the item in a tab"
-                    };
+                    let message =
+                        if self.ws.tab_count(opening_panel) >= crate::workspace::tabs::MAX_TABS {
+                            "This pane has no free tab slots"
+                        } else {
+                            "Could not show the item in a tab"
+                        };
                     self.toast(ctx, crate::toasts::ToastKind::Info, message, false);
                     if let Some(input_id) = input_id {
                         ctx.memory_mut(|memory| memory.request_focus(input_id));
@@ -3339,7 +3403,13 @@ impl App {
         } else {
             (t.text_muted, t.text_muted)
         };
-        super::file_list::append_highlighted(&mut job, m.display_label(), &m.matched, &fmt(plain), &fmt(hit));
+        super::file_list::append_highlighted(
+            &mut job,
+            m.display_label(),
+            &m.matched,
+            &fmt(plain),
+            &fmt(hit),
+        );
         job
     }
 }
@@ -3399,9 +3469,9 @@ mod tests {
 
     #[test]
     fn copy_typed_file_location_preserves_native_text_and_encodes_file_links() {
+        use super::format_entry_location;
         use crate::clipboard::PathStyle;
         use std::path::Path;
-        use super::format_entry_location;
 
         #[cfg(windows)]
         let (path, parent, url) = (
@@ -3415,8 +3485,14 @@ mod tests {
             "/project",
             "file:///project/file%20%23.txt",
         );
-        assert_eq!(format_entry_location(path, PathStyle::FullPath).as_deref(), Ok(path.to_str().unwrap()));
-        assert_eq!(format_entry_location(path, PathStyle::NameOnly).as_deref(), Ok("file #.txt"));
+        assert_eq!(
+            format_entry_location(path, PathStyle::FullPath).as_deref(),
+            Ok(path.to_str().unwrap())
+        );
+        assert_eq!(
+            format_entry_location(path, PathStyle::NameOnly).as_deref(),
+            Ok("file #.txt")
+        );
         assert_eq!(
             format_entry_location(path, PathStyle::NameWithoutExtension).as_deref(),
             Ok("file #")
@@ -3425,8 +3501,14 @@ mod tests {
             format_entry_location(path, PathStyle::ParentFileUrl).as_deref(),
             Ok(url.rsplit_once('/').unwrap().0)
         );
-        assert_eq!(format_entry_location(path, PathStyle::ParentPath).as_deref(), Ok(parent));
-        assert_eq!(format_entry_location(path, PathStyle::FileUrl).as_deref(), Ok(url));
+        assert_eq!(
+            format_entry_location(path, PathStyle::ParentPath).as_deref(),
+            Ok(parent)
+        );
+        assert_eq!(
+            format_entry_location(path, PathStyle::FileUrl).as_deref(),
+            Ok(url)
+        );
         assert!(format_entry_location(Path::new("relative.txt"), PathStyle::FileUrl).is_err());
     }
 
@@ -3455,7 +3537,12 @@ mod tests {
     fn folder_tab_shortcuts_consume_command_enter_only_in_folder_lists() {
         use egui::Modifiers;
         for (mode, modifiers, expected, ordinary_enter) in [
-            (OmnibarMode::Jump(""), Modifiers::COMMAND, Some(false), false),
+            (
+                OmnibarMode::Jump(""),
+                Modifiers::COMMAND,
+                Some(false),
+                false,
+            ),
             (
                 OmnibarMode::Jump(""),
                 Modifiers::COMMAND | Modifiers::SHIFT,
@@ -3469,7 +3556,12 @@ mod tests {
                 false,
             ),
             (OmnibarMode::Jump(""), Modifiers::NONE, None, true),
-            (OmnibarMode::Favorites(""), Modifiers::COMMAND, Some(false), false),
+            (
+                OmnibarMode::Favorites(""),
+                Modifiers::COMMAND,
+                Some(false),
+                false,
+            ),
             (OmnibarMode::Shell("echo"), Modifiers::COMMAND, None, true),
         ] {
             let ctx = egui::Context::default();
@@ -3515,7 +3607,11 @@ mod tests {
         };
         assert!(matches!(
             super::folder_tab_action(&favorite, side, true),
-            Some(OmniAction::OpenFolderTab { favorite: true, activate: true, .. })
+            Some(OmniAction::OpenFolderTab {
+                favorite: true,
+                activate: true,
+                ..
+            })
         ));
         assert!(super::folder_tab_action(&OmniRow::Command(0), side, false).is_none());
     }
@@ -3929,35 +4025,35 @@ mod tests {
         let checking = Some(&ProbeStatus::Checking);
         let valid = Some(Path::new("/tmp"));
         assert_eq!(
-            path_submit(Some(super::PathDestination::Current), &mut pending, "/tmp", checking, None),
+            path_submit(
+                Some(super::PathDestination::Current),
+                &mut pending,
+                "/tmp",
+                checking,
+                None
+            ),
             None
         );
-        assert_eq!(pending, Some(("/tmp".into(), super::PathDestination::Current)));
+        assert_eq!(
+            pending,
+            Some(("/tmp".into(), super::PathDestination::Current))
+        );
         // Next frames: no Enter, still checking, then valid.
         assert_eq!(
             path_submit(None, &mut pending, "/tmp", checking, None),
             None
         );
         assert_eq!(
-            path_submit(
-                None,
-                &mut pending,
-                "/tmp",
-                Some(&ProbeStatus::Valid),
-                valid
-            ),
-            Some((Path::new("/tmp").to_path_buf(), super::PathDestination::Current))
+            path_submit(None, &mut pending, "/tmp", Some(&ProbeStatus::Valid), valid),
+            Some((
+                Path::new("/tmp").to_path_buf(),
+                super::PathDestination::Current
+            ))
         );
         assert_eq!(pending, None);
         // Without a pending submit, a valid probe alone does nothing.
         assert_eq!(
-            path_submit(
-                None,
-                &mut pending,
-                "/tmp",
-                Some(&ProbeStatus::Valid),
-                valid
-            ),
+            path_submit(None, &mut pending, "/tmp", Some(&ProbeStatus::Valid), valid),
             None
         );
     }
@@ -3971,11 +4067,23 @@ mod tests {
         let destination = PathDestination::Tab { activate: false };
         let url = "file:///tmp";
         assert_eq!(
-            path_submit(Some(destination), &mut pending, url, Some(&ProbeStatus::Checking), None),
+            path_submit(
+                Some(destination),
+                &mut pending,
+                url,
+                Some(&ProbeStatus::Checking),
+                None
+            ),
             None
         );
         assert_eq!(
-            path_submit(None, &mut pending, url, Some(&ProbeStatus::Valid), Some(Path::new("/tmp"))),
+            path_submit(
+                None,
+                &mut pending,
+                url,
+                Some(&ProbeStatus::Valid),
+                Some(Path::new("/tmp"))
+            ),
             Some((Path::new("/tmp").to_path_buf(), destination))
         );
         assert_eq!(pending, None);
@@ -3984,7 +4092,10 @@ mod tests {
     #[test]
     fn pending_path_submit_is_dropped_by_edits_and_errors() {
         use crate::path_probe::ProbeStatus;
-        let mut pending = Some(("/tm".to_string(), super::PathDestination::Tab { activate: false }));
+        let mut pending = Some((
+            "/tm".to_string(),
+            super::PathDestination::Tab { activate: false },
+        ));
         assert_eq!(
             path_submit(
                 None,

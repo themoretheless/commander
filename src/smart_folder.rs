@@ -62,10 +62,14 @@ pub(crate) fn import_template(text: &str, root: PathBuf) -> Result<Definition, S
     if name.is_empty() || name.chars().any(char::is_control) {
         return Err("Enter a template name without control characters.".into());
     }
-    if template.result_limit.is_some_and(|limit| !(1..=crate::search::DEFAULT_RESULT_CAP).contains(&limit)) {
+    if template
+        .result_limit
+        .is_some_and(|limit| !(1..=crate::search::DEFAULT_RESULT_CAP).contains(&limit))
+    {
         return Err("The template's result limit is out of range.".into());
     }
-    let query = Query::parse(&template.expression, template.mode).map_err(|error| error.to_string())?;
+    let query =
+        Query::parse(&template.expression, template.mode).map_err(|error| error.to_string())?;
     Ok(Definition {
         pinned: false,
         name: name.into(),
@@ -94,7 +98,9 @@ impl SmartFolders {
     }
 
     pub fn ordered(&self) -> impl Iterator<Item = &Definition> {
-        self.items.iter().filter(|item| item.pinned)
+        self.items
+            .iter()
+            .filter(|item| item.pinned)
             .chain(self.items.iter().filter(|item| !item.pinned))
     }
 

@@ -40,9 +40,17 @@ pub struct PersistedLeftView {
     hide_name_extensions: bool,
     #[serde(rename = "left_names_only", default)]
     names_only: bool,
-    #[serde(rename = "left_pinned_metadata", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "left_pinned_metadata",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pinned_metadata: Option<SortColumn>,
-    #[serde(rename = "left_pinned_size", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "left_pinned_size",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pinned_size: Option<SortColumn>,
     #[serde(rename = "left_density", default)]
     density: crate::density::Density,
@@ -122,9 +130,17 @@ pub struct PersistedRightView {
     hide_name_extensions: bool,
     #[serde(rename = "right_names_only", default)]
     names_only: bool,
-    #[serde(rename = "right_pinned_metadata", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "right_pinned_metadata",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pinned_metadata: Option<SortColumn>,
-    #[serde(rename = "right_pinned_size", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "right_pinned_size",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pinned_size: Option<SortColumn>,
     #[serde(rename = "right_density", default)]
     density: crate::density::Density,
@@ -348,20 +364,33 @@ const fn default_true() -> bool {
 }
 
 impl Session {
-    pub(crate) fn result_mask_presets(&self) -> std::collections::BTreeMap<String, crate::app::ResultMaskPreset> {
-        let mut presets: std::collections::BTreeMap<_, _> = self.saved_result_masks.iter()
+    pub(crate) fn result_mask_presets(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::app::ResultMaskPreset> {
+        let mut presets: std::collections::BTreeMap<_, _> = self
+            .saved_result_masks
+            .iter()
             .filter(|(name, preset)| {
                 !name.trim().is_empty()
-                    && name.chars().take(crate::app::RESULT_MASK_PRESET_NAME_LIMIT + 1).count() <= crate::app::RESULT_MASK_PRESET_NAME_LIMIT
+                    && name
+                        .chars()
+                        .take(crate::app::RESULT_MASK_PRESET_NAME_LIMIT + 1)
+                        .count()
+                        <= crate::app::RESULT_MASK_PRESET_NAME_LIMIT
                     && preset.fits_editor()
             })
             .take(crate::app::RESULT_MASK_PRESET_LIMIT)
             .map(|(name, preset)| (name.clone(), preset.clone()))
             .collect();
         if presets.len() < crate::app::RESULT_MASK_PRESET_LIMIT
-            && let Some(preset) = self.saved_result_mask.as_ref().filter(|preset| preset.fits_editor())
+            && let Some(preset) = self
+                .saved_result_mask
+                .as_ref()
+                .filter(|preset| preset.fits_editor())
         {
-            presets.entry("Saved mask".into()).or_insert_with(|| preset.clone());
+            presets
+                .entry("Saved mask".into())
+                .or_insert_with(|| preset.clone());
         }
         presets
     }
@@ -682,63 +711,130 @@ mod tests {
         let preset = crate::panel::ViewConfig::default()
             .with_pinned_metadata(Some(SortColumn::Owner))
             .with_exact_sizes(true);
-        let preset = crate::panel::ListingColumnPreset { name: "Review".into(), view: preset };
+        let preset = crate::panel::ListingColumnPreset {
+            name: "Review".into(),
+            view: preset,
+        };
         session.listing_column_presets[1] = Some(preset.clone());
         let mut document = serde_json::to_value(&session).unwrap();
         let restored: Session = serde_json::from_value(document.clone()).unwrap();
         assert_eq!(restored.listing_column_presets, [None, Some(preset), None]);
 
-        document["listing_column_presets"][1].as_object_mut().unwrap().remove("name");
+        document["listing_column_presets"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("name");
         let unnamed: Session = serde_json::from_value(document.clone()).unwrap();
         assert_eq!(unnamed.listing_column_presets[1].as_ref().unwrap().name, "");
 
-        document.as_object_mut().unwrap().remove("listing_column_presets");
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("listing_column_presets");
         let legacy: Session = serde_json::from_value(document).unwrap();
         assert_eq!(legacy.listing_column_presets, [const { None }; 3]);
     }
 
     #[test]
     fn list_display_formats_round_trip_in_both_persisted_panes() {
-        let config = crate::panel::ViewConfig::default().with_absolute_dates(true).with_exact_sizes(true)
+        let config = crate::panel::ViewConfig::default()
+            .with_absolute_dates(true)
+            .with_exact_sizes(true)
             .with_pinned_metadata(Some(SortColumn::Permissions))
             .with_pinned_size(Some(SortColumn::Allocated))
             .with_hidden_name_extensions(true)
             .with_names_only(true);
         let left = serde_json::to_string(&PersistedLeftView::from(config)).unwrap();
         let right = serde_json::to_string(&PersistedRightView::from(config)).unwrap();
-        assert!(serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().absolute_dates());
-        assert!(serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().absolute_dates());
+        assert!(
+            serde_json::from_str::<PersistedLeftView>(&left)
+                .unwrap()
+                .view_config()
+                .absolute_dates()
+        );
+        assert!(
+            serde_json::from_str::<PersistedRightView>(&right)
+                .unwrap()
+                .view_config()
+                .absolute_dates()
+        );
 
-        assert!(serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().exact_sizes());
-        assert!(serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().exact_sizes());
+        assert!(
+            serde_json::from_str::<PersistedLeftView>(&left)
+                .unwrap()
+                .view_config()
+                .exact_sizes()
+        );
+        assert!(
+            serde_json::from_str::<PersistedRightView>(&right)
+                .unwrap()
+                .view_config()
+                .exact_sizes()
+        );
         assert_eq!(
-            serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().metadata_column(),
+            serde_json::from_str::<PersistedLeftView>(&left)
+                .unwrap()
+                .view_config()
+                .metadata_column(),
             SortColumn::Permissions,
         );
         assert_eq!(
-            serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().metadata_column(),
+            serde_json::from_str::<PersistedRightView>(&right)
+                .unwrap()
+                .view_config()
+                .metadata_column(),
             SortColumn::Permissions,
         );
         assert_eq!(
-            serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().size_column(),
+            serde_json::from_str::<PersistedLeftView>(&left)
+                .unwrap()
+                .view_config()
+                .size_column(),
             SortColumn::Allocated,
         );
         assert_eq!(
-            serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().size_column(),
+            serde_json::from_str::<PersistedRightView>(&right)
+                .unwrap()
+                .view_config()
+                .size_column(),
             SortColumn::Allocated,
         );
-        assert!(serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().hide_name_extensions());
-        assert!(serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().hide_name_extensions());
-        assert!(serde_json::from_str::<PersistedLeftView>(&left).unwrap().view_config().names_only());
-        assert!(serde_json::from_str::<PersistedRightView>(&right).unwrap().view_config().names_only());
+        assert!(
+            serde_json::from_str::<PersistedLeftView>(&left)
+                .unwrap()
+                .view_config()
+                .hide_name_extensions()
+        );
+        assert!(
+            serde_json::from_str::<PersistedRightView>(&right)
+                .unwrap()
+                .view_config()
+                .hide_name_extensions()
+        );
+        assert!(
+            serde_json::from_str::<PersistedLeftView>(&left)
+                .unwrap()
+                .view_config()
+                .names_only()
+        );
+        assert!(
+            serde_json::from_str::<PersistedRightView>(&right)
+                .unwrap()
+                .view_config()
+                .names_only()
+        );
         let mut old: serde_json::Value = serde_json::from_str(&left).unwrap();
         old.as_object_mut().unwrap().remove("left_absolute_dates");
         old.as_object_mut().unwrap().remove("left_exact_sizes");
-        old.as_object_mut().unwrap().remove("left_hide_name_extensions");
+        old.as_object_mut()
+            .unwrap()
+            .remove("left_hide_name_extensions");
         old.as_object_mut().unwrap().remove("left_names_only");
         old.as_object_mut().unwrap().remove("left_pinned_metadata");
         old.as_object_mut().unwrap().remove("left_pinned_size");
-        let restored = serde_json::from_value::<PersistedLeftView>(old).unwrap().view_config();
+        let restored = serde_json::from_value::<PersistedLeftView>(old)
+            .unwrap()
+            .view_config();
         assert!(!restored.absolute_dates());
         assert!(!restored.exact_sizes());
         assert!(!restored.hide_name_extensions());
@@ -973,7 +1069,8 @@ mod tests {
             Path::new("relative"),
         );
         session.recent_disk_usage_roots.extend(
-            [PathBuf::from("relative"), expected[0].clone()].into_iter()
+            [PathBuf::from("relative"), expected[0].clone()]
+                .into_iter()
                 .chain(expected.iter().cloned()),
         );
 
@@ -1478,7 +1575,12 @@ mod tests {
         let session = sample("/left".into(), "/right".into());
         let mut value = serde_json::to_value(session).unwrap();
         value.as_object_mut().unwrap().remove("saved_result_mask");
-        assert!(serde_json::from_value::<Session>(value.clone()).unwrap().saved_result_mask.is_none());
+        assert!(
+            serde_json::from_value::<Session>(value.clone())
+                .unwrap()
+                .saved_result_mask
+                .is_none()
+        );
         let preset = serde_json::json!({
             "included": "*.pdf",
             "excluded": "draft-*",
@@ -1490,8 +1592,14 @@ mod tests {
         value["saved_result_mask"] = preset.clone();
         let restored: Session = serde_json::from_value(value).unwrap();
         assert!(restored.saved_result_mask.as_ref().unwrap().fits_editor());
-        assert_eq!(restored.result_mask_presets().get("Saved mask"), restored.saved_result_mask.as_ref());
-        assert_eq!(serde_json::to_value(restored).unwrap()["saved_result_mask"], preset);
+        assert_eq!(
+            restored.result_mask_presets().get("Saved mask"),
+            restored.saved_result_mask.as_ref()
+        );
+        assert_eq!(
+            serde_json::to_value(restored).unwrap()["saved_result_mask"],
+            preset
+        );
 
         let mut named = serde_json::to_value(sample("/left".into(), "/right".into())).unwrap();
         named["saved_result_masks"] = serde_json::json!({"Reports": preset, "Invoices": preset});
@@ -1585,7 +1693,10 @@ mod tests {
         let restored: Session = serde_json::from_value(encoded.clone()).unwrap();
         assert!(restored.open_folder_shortcut_in_foreground);
 
-        encoded.as_object_mut().unwrap().remove("open_folder_shortcut_in_foreground");
+        encoded
+            .as_object_mut()
+            .unwrap()
+            .remove("open_folder_shortcut_in_foreground");
         let restored: Session = serde_json::from_value(encoded).unwrap();
         assert!(!restored.open_folder_shortcut_in_foreground);
     }

@@ -197,10 +197,14 @@ impl View {
             let matches = if node.path == scope {
                 scope.file_name() == Some(name)
             } else {
-                let base = if parent.starts_with(scope) { parent } else { scope };
-                node.path.strip_prefix(base).is_ok_and(|segment| {
-                    segment.components().any(|part| part.as_os_str() == name)
-                })
+                let base = if parent.starts_with(scope) {
+                    parent
+                } else {
+                    scope
+                };
+                node.path
+                    .strip_prefix(base)
+                    .is_ok_and(|segment| segment.components().any(|part| part.as_os_str() == name))
             };
             if matches {
                 self.options.collapsed.insert(node.path.clone());
@@ -278,15 +282,19 @@ impl View {
                 .to_string_lossy();
             self.direct[index] = node.path.starts_with(scope)
                 && (!self.options.require_entries || node.files > 0)
-                && self.options.max_levels.is_none_or(|levels| node.depth.saturating_sub(self.base_depth) < levels)
+                && self
+                    .options
+                    .max_levels
+                    .is_none_or(|levels| node.depth.saturating_sub(self.base_depth) < levels)
                 && node.bytes >= self.options.minimum
-                && (query.is_empty() || if self.options.fuzzy {
-                    crate::fuzzy::is_match_case(query, &path, self.options.match_case)
-                } else if let Some(lower) = &lower {
-                    path.to_lowercase().contains(lower)
-                } else {
-                    path.contains(query)
-                });
+                && (query.is_empty()
+                    || if self.options.fuzzy {
+                        crate::fuzzy::is_match_case(query, &path, self.options.match_case)
+                    } else if let Some(lower) = &lower {
+                        path.to_lowercase().contains(lower)
+                    } else {
+                        path.contains(query)
+                    });
         }
         self.matches = self.direct.iter().filter(|&&matched| matched).count();
         let mut visible = self.direct.clone();
@@ -325,12 +333,17 @@ impl View {
             }
         }
         if let Some(limit) = self.options.top_folders {
-            let mut ranked: Vec<_> = visible.iter().zip(&self.direct).enumerate()
+            let mut ranked: Vec<_> = visible
+                .iter()
+                .zip(&self.direct)
+                .enumerate()
                 .filter_map(|(index, (&visible, &direct))| (visible && direct).then_some(index))
                 .collect();
             if limit < ranked.len() {
                 ranked.select_nth_unstable_by(limit, |&a, &b| {
-                    nodes[b].bytes.cmp(&nodes[a].bytes)
+                    nodes[b]
+                        .bytes
+                        .cmp(&nodes[a].bytes)
                         .then_with(|| nodes[a].path.cmp(&nodes[b].path))
                         .then_with(|| a.cmp(&b))
                 });
@@ -371,7 +384,11 @@ impl View {
                         let a = nodes[a].latest_modified;
                         let b = nodes[b].latest_modified;
                         a.is_none().cmp(&b.is_none()).then_with(|| {
-                            if self.options.sort == Sort::Newest { b.cmp(&a) } else { a.cmp(&b) }
+                            if self.options.sort == Sort::Newest {
+                                b.cmp(&a)
+                            } else {
+                                a.cmp(&b)
+                            }
                         })
                     }
                     Sort::MostFiles => nodes[b].files.cmp(&nodes[a].files),
@@ -449,7 +466,10 @@ mod tests {
         view.refresh(root, &nodes);
         view.collapse_named(root, &nodes, "target");
         view.refresh(root, &nodes);
-        assert_eq!(view.options.collapsed, BTreeSet::from([nodes[1].path.clone()]));
+        assert_eq!(
+            view.options.collapsed,
+            BTreeSet::from([nodes[1].path.clone()])
+        );
         assert_eq!(view.indices, [0, 1, 3, 4]);
         view.options.query = "artifact".into();
         view.refresh(root, &nodes);

@@ -271,7 +271,15 @@ pub(crate) fn spawn_roots_with_exclusions(
     min_copies: MinCopies,
     notify: impl Fn() + Send + 'static,
 ) -> DupScan {
-    spawn_work(None, Some(roots), sizes, names, max_depth, min_copies, notify)
+    spawn_work(
+        None,
+        Some(roots),
+        sizes,
+        names,
+        max_depth,
+        min_copies,
+        notify,
+    )
 }
 
 pub(crate) struct RootScan {

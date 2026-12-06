@@ -111,7 +111,11 @@ impl ModifiedFilter {
     }
 
     pub fn utc_bounds(&self) -> (Option<String>, Option<String>) {
-        let date = |time| chrono::DateTime::<chrono::Utc>::from(time).date_naive().to_string();
+        let date = |time| {
+            chrono::DateTime::<chrono::Utc>::from(time)
+                .date_naive()
+                .to_string()
+        };
         (self.since.map(date), self.before.map(date))
     }
 

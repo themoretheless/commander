@@ -1,38 +1,67 @@
-use crate::app::MatchLocationCoordinates;
-use super::{FindCopyFormat, FindState};
 use super::state::ResultPathListMode::{Full, Mixed, Relative};
+use super::{FindCopyFormat, FindState};
 use super::{
     add_smart_folder, explain_key, explained_hit, fail_find_search_start, history_row_label,
     index_build_refusal, index_skipped_summary, move_result_highlight, pivot_order,
     result_row_height, search_root_error,
 };
+use crate::app::MatchLocationCoordinates;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 #[test]
 fn pasted_path_list_matches_visible_results_exactly() {
     let mut state = FindState {
-        results: vec![hit("one/report.pdf", None), hit("two/report.pdf", None), hit("one/report.pdf.bak", None)],
+        results: vec![
+            hit("one/report.pdf", None),
+            hit("two/report.pdf", None),
+            hit("one/report.pdf.bak", None),
+        ],
         last_query: Some(("".into(), crate::query::MatchMode::Exact, "/x".into())),
         ..FindState::default()
     };
     state.hide_result(state.results[1].location.clone());
     let expected = vec![state.results[0].location.clone()];
-    let preview = state.preview_result_path_list("/x/one/report.pdf\r\n/x/two/report.pdf\r\n/x/one/report.pdf", Full).unwrap();
+    let preview = state
+        .preview_result_path_list(
+            "/x/one/report.pdf\r\n/x/two/report.pdf\r\n/x/one/report.pdf",
+            Full,
+        )
+        .unwrap();
     assert_eq!(preview.matches, expected);
     assert_eq!(preview.missing_paths.len(), 1);
     assert_eq!(preview.reveal_tab_count(), Some(1));
     assert!(preview.can_apply(false));
     assert!(!preview.can_apply(true));
-    assert!(state.path_list_tab_targets(&preview, true, SystemTime::now()).is_empty());
+    assert!(
+        state
+            .path_list_tab_targets(&preview, true, SystemTime::now())
+            .is_empty()
+    );
     assert_eq!(
         state.path_list_tab_targets(&preview, false, SystemTime::now()),
         [PathBuf::from("/x/one/report.pdf")]
     );
-    assert!(state.preview_result_path_list("/x/one/report.pdf", Full).unwrap().can_apply(true));
-    assert!(!state.preview_result_path_list("", Full).unwrap().can_apply(true));
+    assert!(
+        state
+            .preview_result_path_list("/x/one/report.pdf", Full)
+            .unwrap()
+            .can_apply(true)
+    );
+    assert!(
+        !state
+            .preview_result_path_list("", Full)
+            .unwrap()
+            .can_apply(true)
+    );
     assert_eq!(preview.missing_paths, ["/x/two/report.pdf"]);
-    assert_eq!(state.preview_result_path_list("one/report.pdf", Relative).unwrap().matches, expected);
+    assert_eq!(
+        state
+            .preview_result_path_list("one/report.pdf", Relative)
+            .unwrap()
+            .matches,
+        expected
+    );
     let fd_list = "./one/./report.pdf\n";
     assert!(super::name_import::result_path_list_mode(fd_list) == Relative);
     assert!(super::name_import::result_path_list_mode("/x/one/report.pdf\n") == Full);
@@ -42,25 +71,58 @@ fn pasted_path_list_matches_visible_results_exactly() {
     let preview = state.preview_result_path_list(mixed, Mixed).unwrap();
     assert_eq!(preview.matches.len(), 2);
     assert!(preview.missing_paths.is_empty());
-    assert_eq!(state.preview_result_path_list(fd_list, Relative).unwrap().matches, expected);
+    assert_eq!(
+        state
+            .preview_result_path_list(fd_list, Relative)
+            .unwrap()
+            .matches,
+        expected
+    );
     #[cfg(unix)]
     {
         let imported = super::name_import::decode_result_nul_paths(
-            b"./one/report.pdf\0", std::path::Path::new("/x"), &|| false,
-        ).unwrap();
-        assert_eq!(state.preview_result_path_list(&imported, Full).unwrap().matches, expected);
-        let preview = state.preview_result_path_list("file:///x/two/report%2Epdf\n/x/two/report.pdf", Full).unwrap();
+            b"./one/report.pdf\0",
+            std::path::Path::new("/x"),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(
+            state
+                .preview_result_path_list(&imported, Full)
+                .unwrap()
+                .matches,
+            expected
+        );
+        let preview = state
+            .preview_result_path_list("file:///x/two/report%2Epdf\n/x/two/report.pdf", Full)
+            .unwrap();
         assert_eq!(preview.missing_paths, ["file:///x/two/report%2Epdf"]);
         assert_eq!(
-            state.preview_result_path_list("file://localhost/x/one/report%2Epdf\n/x/one/report.pdf", Full).unwrap().matches,
+            state
+                .preview_result_path_list(
+                    "file://localhost/x/one/report%2Epdf\n/x/one/report.pdf",
+                    Full
+                )
+                .unwrap()
+                .matches,
             vec![state.results[0].location.clone()]
         );
-        assert!(state.preview_result_path_list("/x/one/report.pdf\nfile://remote/x/one/report.pdf", Full).is_err());
-        assert!(state.preview_result_path_list("file:///x/one/report.pdf", Relative).is_err());
+        assert!(
+            state
+                .preview_result_path_list("/x/one/report.pdf\nfile://remote/x/one/report.pdf", Full)
+                .is_err()
+        );
+        assert!(
+            state
+                .preview_result_path_list("file:///x/one/report.pdf", Relative)
+                .is_err()
+        );
     }
     state.select_all_visible_results();
     let saved_selection = state.selected_results.clone();
-    let preview = state.preview_result_path_list("/x/one/report.pdf", Full).unwrap();
+    let preview = state
+        .preview_result_path_list("/x/one/report.pdf", Full)
+        .unwrap();
     assert!(state.jump_to_path_list_match(&preview, SystemTime::now(), true));
     let row = state.highlighted_result.unwrap();
     assert_eq!(state.visible_result_order(SystemTime::now())[row], 0);
@@ -71,32 +133,77 @@ fn pasted_path_list_matches_visible_results_exactly() {
         assert_eq!(count, 2);
         assert!(urls.lines().all(|line| line.starts_with("file:///")));
         let restored = state.preview_result_path_list(&urls, Full).unwrap().matches;
-        assert_eq!(restored.into_iter().collect::<std::collections::HashSet<_>>(), state.selected_results);
-        let (bytes, count) = state.result_nul_paths(SystemTime::now(), true, true, false, false).unwrap();
+        assert_eq!(
+            restored
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+            state.selected_results
+        );
+        let (bytes, count) = state
+            .result_nul_paths(SystemTime::now(), true, true, false, false)
+            .unwrap();
         assert_eq!(count, 2);
-        let urls = super::name_import::decode_result_nul_paths(&bytes, std::path::Path::new("/x"), &|| false).unwrap();
+        let urls = super::name_import::decode_result_nul_paths(
+            &bytes,
+            std::path::Path::new("/x"),
+            &|| false,
+        )
+        .unwrap();
         let restored = state.preview_result_path_list(&urls, Full).unwrap().matches;
-        assert_eq!(restored.into_iter().collect::<std::collections::HashSet<_>>(), state.selected_results);
+        assert_eq!(
+            restored
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+            state.selected_results
+        );
     }
     for relative in [false, true] {
-        let (text, count) = state.selected_result_path_list(SystemTime::now(), relative).unwrap();
-        let matches = state.preview_result_path_list(&text, if relative { Relative } else { Full }).unwrap().matches;
+        let (text, count) = state
+            .selected_result_path_list(SystemTime::now(), relative)
+            .unwrap();
+        let matches = state
+            .preview_result_path_list(&text, if relative { Relative } else { Full })
+            .unwrap()
+            .matches;
         assert_eq!(count, 2);
-        assert_eq!(matches.into_iter().collect::<std::collections::HashSet<_>>(), state.selected_results);
+        assert_eq!(
+            matches
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+            state.selected_results
+        );
     }
-    assert!(state.preview_result_path_list(&"x".repeat(super::state::RESULT_PATH_LIST_LIMIT + 1), Full).is_err());
+    assert!(
+        state
+            .preview_result_path_list(&"x".repeat(super::state::RESULT_PATH_LIST_LIMIT + 1), Full)
+            .is_err()
+    );
     use super::state::ResultSelectionSetEdit;
-    let preview = state.preview_result_path_list("one/report.pdf", Relative).unwrap();
+    let preview = state
+        .preview_result_path_list("one/report.pdf", Relative)
+        .unwrap();
     assert!(state.apply_path_list_selection(preview, true, ResultSelectionSetEdit::Subtract));
-    assert_eq!(state.selected_results, [state.results[2].location.clone()].into());
-    let preview = state.preview_result_path_list("one/report.pdf\nmissing", Relative).unwrap();
+    assert_eq!(
+        state.selected_results,
+        [state.results[2].location.clone()].into()
+    );
+    let preview = state
+        .preview_result_path_list("one/report.pdf\nmissing", Relative)
+        .unwrap();
     assert!(!state.apply_path_list_selection(preview, true, ResultSelectionSetEdit::Replace));
     assert_eq!(state.visible_selected_result_count(), 1);
-    let preview = state.preview_result_path_list("one/report.pdf", Relative).unwrap();
+    let preview = state
+        .preview_result_path_list("one/report.pdf", Relative)
+        .unwrap();
     assert!(state.apply_path_list_selection(preview, true, ResultSelectionSetEdit::Add));
-    let preview = state.preview_result_path_list("one/report.pdf", Relative).unwrap();
+    let preview = state
+        .preview_result_path_list("one/report.pdf", Relative)
+        .unwrap();
     assert!(state.apply_path_list_selection(preview, true, ResultSelectionSetEdit::Intersect));
-    assert_eq!(state.selected_results, [state.results[0].location.clone()].into());
+    assert_eq!(
+        state.selected_results,
+        [state.results[0].location.clone()].into()
+    );
     let preview = state.preview_result_path_list("", Relative).unwrap();
     assert!(!state.apply_path_list_selection(preview, false, ResultSelectionSetEdit::Replace));
     assert_eq!(state.visible_selected_result_count(), 1);
@@ -110,27 +217,51 @@ fn path_list_opens_only_matching_native_folders() {
         results: vec![folder, hit("file.pdf", None)],
         ..FindState::default()
     };
-    let preview = state.preview_result_path_list("/x/folder\n/x/file.pdf", Full).unwrap();
-    assert_eq!(state.path_list_folder_targets(&preview, true, SystemTime::now()), [PathBuf::from("/x/folder")]);
-    let partial = state.preview_result_path_list("/x/folder\n/x/missing", Full).unwrap();
-    assert!(state.path_list_folder_targets(&partial, true, SystemTime::now()).is_empty());
+    let preview = state
+        .preview_result_path_list("/x/folder\n/x/file.pdf", Full)
+        .unwrap();
+    assert_eq!(
+        state.path_list_folder_targets(&preview, true, SystemTime::now()),
+        [PathBuf::from("/x/folder")]
+    );
+    let partial = state
+        .preview_result_path_list("/x/folder\n/x/missing", Full)
+        .unwrap();
+    assert!(
+        state
+            .path_list_folder_targets(&partial, true, SystemTime::now())
+            .is_empty()
+    );
 }
 
 #[test]
 fn path_list_filter_respects_complete_matching_and_restores_selection() {
     let mut state = FindState {
-        results: vec![hit("a.pdf", None), hit("b.pdf", None), hit("hidden.pdf", None)],
+        results: vec![
+            hit("a.pdf", None),
+            hit("b.pdf", None),
+            hit("hidden.pdf", None),
+        ],
         ..FindState::default()
     };
     let earlier = state.results[2].location.clone();
     state.hide_result(earlier.clone());
     state.select_all_visible_results();
-    let partial = state.preview_result_path_list("/x/a.pdf\n/x/hidden.pdf", Full).unwrap();
+    let partial = state
+        .preview_result_path_list("/x/a.pdf\n/x/hidden.pdf", Full)
+        .unwrap();
     assert_eq!(state.filter_results_from_path_list(partial, true, false), 0);
     for keep_matches in [false, true] {
         let preview = state.preview_result_path_list("/x/a.pdf", Full).unwrap();
-        assert_eq!(state.filter_results_from_path_list(preview, true, keep_matches), 1);
-        assert!(state.hidden_results.contains(&state.results[usize::from(keep_matches)].location));
+        assert_eq!(
+            state.filter_results_from_path_list(preview, true, keep_matches),
+            1
+        );
+        assert!(
+            state
+                .hidden_results
+                .contains(&state.results[usize::from(keep_matches)].location)
+        );
         state.restore_last_hidden_results();
         assert_eq!(state.hidden_results, [earlier.clone()].into());
         assert_eq!(state.visible_selected_result_count(), 2);
@@ -142,36 +273,82 @@ fn applying_a_saved_mask_adds_matches_and_rejects_invalid_exclusions() {
     use super::results::GroupSelectionEdit;
     use super::state::ResultMaskPresetAction::{EditSelection, FilterResults};
     let mut state = FindState {
-        results: vec![hit("keep.txt", None), hit("report.pdf", None), hit("draft.pdf", None)],
+        results: vec![
+            hit("keep.txt", None),
+            hit("report.pdf", None),
+            hit("draft.pdf", None),
+        ],
         ..FindState::default()
     };
-    state.selected_results.insert(state.results[0].location.clone());
+    state
+        .selected_results
+        .insert(state.results[0].location.clone());
     let mut preset = super::state::ResultMaskPreset {
         included: "*.pdf".into(),
         excluded: "[".into(),
         ..Default::default()
     };
-    assert!(state.apply_result_mask_preset(&preset, EditSelection(GroupSelectionEdit::Add)).is_err());
+    assert!(
+        state
+            .apply_result_mask_preset(&preset, EditSelection(GroupSelectionEdit::Add))
+            .is_err()
+    );
     assert_eq!(state.visible_selected_result_count(), 1);
     preset.excluded = "draft*".into();
-    assert!(state.apply_result_mask_preset(&preset, EditSelection(GroupSelectionEdit::Add)).is_ok());
+    assert!(
+        state
+            .apply_result_mask_preset(&preset, EditSelection(GroupSelectionEdit::Add))
+            .is_ok()
+    );
     assert_eq!(
         state.selected_results,
-        [state.results[0].location.clone(), state.results[1].location.clone()].into()
+        [
+            state.results[0].location.clone(),
+            state.results[1].location.clone()
+        ]
+        .into()
     );
-    assert!(state.apply_result_mask_preset(&preset, EditSelection(GroupSelectionEdit::Remove)).is_ok());
-    assert_eq!(state.selected_results, [state.results[0].location.clone()].into());
-    assert!(state.apply_result_mask_preset(&preset, EditSelection(GroupSelectionEdit::Invert)).is_ok());
+    assert!(
+        state
+            .apply_result_mask_preset(&preset, EditSelection(GroupSelectionEdit::Remove))
+            .is_ok()
+    );
     assert_eq!(
         state.selected_results,
-        [state.results[0].location.clone(), state.results[1].location.clone()].into()
+        [state.results[0].location.clone()].into()
     );
-    assert!(state.apply_result_mask_preset(&preset, FilterResults { keep_matches: false }).is_ok());
+    assert!(
+        state
+            .apply_result_mask_preset(&preset, EditSelection(GroupSelectionEdit::Invert))
+            .is_ok()
+    );
+    assert_eq!(
+        state.selected_results,
+        [
+            state.results[0].location.clone(),
+            state.results[1].location.clone()
+        ]
+        .into()
+    );
+    assert!(
+        state
+            .apply_result_mask_preset(
+                &preset,
+                FilterResults {
+                    keep_matches: false
+                }
+            )
+            .is_ok()
+    );
     assert_eq!(state.visible_result_count(), 2);
     assert!(state.hidden_results.contains(&state.results[1].location));
     state.restore_last_hidden_results();
     assert_eq!(state.visible_selected_result_count(), 2);
-    assert!(state.apply_result_mask_preset(&preset, FilterResults { keep_matches: true }).is_ok());
+    assert!(
+        state
+            .apply_result_mask_preset(&preset, FilterResults { keep_matches: true })
+            .is_ok()
+    );
     assert_eq!(state.visible_result_count(), 1);
     assert!(!state.hidden_results.contains(&state.results[1].location));
     state.restore_last_hidden_results();
@@ -183,7 +360,11 @@ fn selected_names_seed_mask_without_duplicates_or_hidden_results() {
     use super::state::ResultMaskField;
     let clock = SystemTime::now();
     let mut state = FindState {
-        results: vec![hit("a/Report[1].pdf", None), hit("b/Report[1].pdf", None), hit("hidden.pdf", None)],
+        results: vec![
+            hit("a/Report[1].pdf", None),
+            hit("b/Report[1].pdf", None),
+            hit("hidden.pdf", None),
+        ],
         ..FindState::default()
     };
     for hit in &mut state.results[..2] {
@@ -191,14 +372,31 @@ fn selected_names_seed_mask_without_duplicates_or_hidden_results() {
     }
     state.hide_result(state.results[2].location.clone());
     state.select_all_visible_results();
-    assert_eq!(state.selected_result_mask_text(clock, ResultMaskField::Name), Ok("Report[1].pdf".into()));
-    let paths = state.selected_result_mask_text(clock, ResultMaskField::FullPath).unwrap();
-    assert_eq!(paths.lines().collect::<std::collections::BTreeSet<_>>(), ["/x/a/Report[1].pdf", "/x/b/Report[1].pdf"].into());
+    assert_eq!(
+        state.selected_result_mask_text(clock, ResultMaskField::Name),
+        Ok("Report[1].pdf".into())
+    );
+    let paths = state
+        .selected_result_mask_text(clock, ResultMaskField::FullPath)
+        .unwrap();
+    assert_eq!(
+        paths.lines().collect::<std::collections::BTreeSet<_>>(),
+        ["/x/a/Report[1].pdf", "/x/b/Report[1].pdf"].into()
+    );
     state.last_query = Some(("".into(), crate::query::MatchMode::Exact, "/x".into()));
-    let relative = state.selected_result_mask_text(clock, ResultMaskField::RelativePath).unwrap();
-    assert_eq!(relative.lines().collect::<std::collections::BTreeSet<_>>(), ["a/Report[1].pdf", "b/Report[1].pdf"].into());
+    let relative = state
+        .selected_result_mask_text(clock, ResultMaskField::RelativePath)
+        .unwrap();
+    assert_eq!(
+        relative.lines().collect::<std::collections::BTreeSet<_>>(),
+        ["a/Report[1].pdf", "b/Report[1].pdf"].into()
+    );
     state.results[0].entry.name = "bad\nname".into();
-    assert!(state.selected_result_mask_text(clock, ResultMaskField::Name).is_err());
+    assert!(
+        state
+            .selected_result_mask_text(clock, ResultMaskField::Name)
+            .is_err()
+    );
 }
 
 #[test]
@@ -207,17 +405,36 @@ fn mask_navigation_wraps_in_display_order_without_selecting() {
     use crate::panel::SelectionTarget;
     let clock = SystemTime::now();
     let mut state = FindState {
-        results: vec![hit("z.pdf", None), hit("hidden.pdf", None), hit("a.pdf", None), hit("other.txt", None)],
+        results: vec![
+            hit("z.pdf", None),
+            hit("hidden.pdf", None),
+            hit("a.pdf", None),
+            hit("other.txt", None),
+        ],
         ..FindState::default()
     };
     state.hide_result(state.results[1].location.clone());
     let masks = [ResultMask::compile("*.pdf", false, ResultMaskMode::Glob).unwrap()];
     let order = state.visible_result_order(clock);
-    let expected: Vec<_> = order.iter().enumerate()
+    let expected: Vec<_> = order
+        .iter()
+        .enumerate()
         .filter_map(|(row, &index)| (index != 3).then_some(row))
         .collect();
-    for (forward, row) in [(true, expected[0]), (true, expected[1]), (true, expected[0]), (false, expected[1])] {
-        assert!(state.jump_to_result_mask_match(&masks, &[], SelectionTarget::Both, ResultMaskField::Name, clock, forward));
+    for (forward, row) in [
+        (true, expected[0]),
+        (true, expected[1]),
+        (true, expected[0]),
+        (false, expected[1]),
+    ] {
+        assert!(state.jump_to_result_mask_match(
+            &masks,
+            &[],
+            SelectionTarget::Both,
+            ResultMaskField::Name,
+            clock,
+            forward
+        ));
         assert_eq!(state.highlighted_result, Some(row));
         assert!(state.highlight_scroll_pending);
     }
@@ -229,7 +446,11 @@ fn hiding_mask_results_is_reversible_and_preserves_earlier_hides() {
     use super::state::{ResultMask, ResultMaskField, ResultMaskMode};
     use crate::panel::SelectionTarget;
     let mut state = FindState {
-        results: vec![hit("report.pdf", None), hit("notes.txt", None), hit("earlier.pdf", None)],
+        results: vec![
+            hit("report.pdf", None),
+            hit("notes.txt", None),
+            hit("earlier.pdf", None),
+        ],
         ..FindState::default()
     };
     let earlier = state.results[2].location.clone();
@@ -237,9 +458,22 @@ fn hiding_mask_results_is_reversible_and_preserves_earlier_hides() {
     state.select_all_visible_results();
     let masks = [ResultMask::compile("*.pdf", false, ResultMaskMode::Glob).unwrap()];
     for keep_matches in [false, true] {
-        assert_eq!(state.hide_results_by_mask(&masks, &[], SelectionTarget::Both, ResultMaskField::Name, keep_matches), 1);
+        assert_eq!(
+            state.hide_results_by_mask(
+                &masks,
+                &[],
+                SelectionTarget::Both,
+                ResultMaskField::Name,
+                keep_matches
+            ),
+            1
+        );
         assert_eq!(state.visible_selected_result_count(), 1);
-        assert!(state.hidden_results.contains(&state.results[usize::from(keep_matches)].location));
+        assert!(
+            state
+                .hidden_results
+                .contains(&state.results[usize::from(keep_matches)].location)
+        );
         state.restore_last_hidden_results();
         assert_eq!(state.visible_selected_result_count(), 2);
         assert_eq!(state.hidden_results, [earlier.clone()].into());
@@ -251,7 +485,11 @@ fn keeping_mask_matches_only_narrows_the_existing_selection() {
     use super::state::{ResultMask, ResultMaskField, ResultMaskMode};
     use crate::panel::SelectionTarget;
     let mut state = FindState {
-        results: vec![hit("keep.pdf", None), hit("unselected.pdf", None), hit("remove.txt", None)],
+        results: vec![
+            hit("keep.pdf", None),
+            hit("unselected.pdf", None),
+            hit("remove.txt", None),
+        ],
         ..FindState::default()
     };
     state.selected_results.extend([
@@ -259,8 +497,16 @@ fn keeping_mask_matches_only_narrows_the_existing_selection() {
         state.results[2].location.clone(),
     ]);
     let masks = [ResultMask::compile("*.pdf", false, ResultMaskMode::Glob).unwrap()];
-    state.keep_selected_result_mask_matches(&masks, &[], SelectionTarget::Both, ResultMaskField::Name);
-    assert_eq!(state.selected_results, [state.results[0].location.clone()].into());
+    state.keep_selected_result_mask_matches(
+        &masks,
+        &[],
+        SelectionTarget::Both,
+        ResultMaskField::Name,
+    );
+    assert_eq!(
+        state.selected_results,
+        [state.results[0].location.clone()].into()
+    );
 }
 
 #[test]
@@ -269,58 +515,100 @@ fn result_selection_mask_only_edits_visible_matching_names() {
     use super::state::{ResultMask, ResultMaskField, ResultMaskMode};
     use crate::panel::SelectionTarget;
     let mut state = FindState {
-        results: vec![hit("REPORT.PDF", None), hit("hidden.pdf", None), hit("notes.txt", None)],
+        results: vec![
+            hit("REPORT.PDF", None),
+            hit("hidden.pdf", None),
+            hit("notes.txt", None),
+        ],
         ..FindState::default()
     };
     state.hide_result(state.results[1].location.clone());
-    let full_path_mask = [ResultMask::compile("**/REPORT.PDF", true, ResultMaskMode::Glob).unwrap()];
+    let full_path_mask =
+        [ResultMask::compile("**/REPORT.PDF", true, ResultMaskMode::Glob).unwrap()];
     assert_eq!(
-        state.visible_result_mask_matches(&full_path_mask, &[], SelectionTarget::Both, ResultMaskField::FullPath).collect::<Vec<_>>(),
+        state
+            .visible_result_mask_matches(
+                &full_path_mask,
+                &[],
+                SelectionTarget::Both,
+                ResultMaskField::FullPath
+            )
+            .collect::<Vec<_>>(),
         [&state.results[0].location]
     );
     state.last_query = Some(("".into(), crate::query::MatchMode::Exact, "/x".into()));
     let relative_mask = [ResultMask::compile("REPORT.PDF", true, ResultMaskMode::Glob).unwrap()];
     assert_eq!(
-        state.visible_result_mask_matches(&relative_mask, &[], SelectionTarget::Both, ResultMaskField::RelativePath).collect::<Vec<_>>(),
+        state
+            .visible_result_mask_matches(
+                &relative_mask,
+                &[],
+                SelectionTarget::Both,
+                ResultMaskField::RelativePath
+            )
+            .collect::<Vec<_>>(),
         [&state.results[0].location]
     );
     let pdf = [ResultMask::compile("*.pdf", false, ResultMaskMode::Glob).unwrap()];
     assert_eq!(
-        state.visible_result_mask_matches(&pdf, &[], SelectionTarget::Both, ResultMaskField::Name).collect::<Vec<_>>(),
+        state
+            .visible_result_mask_matches(&pdf, &[], SelectionTarget::Both, ResultMaskField::Name)
+            .collect::<Vec<_>>(),
         [&state.results[0].location]
     );
-    state.edit_result_selection_by_mask(&pdf, &[], SelectionTarget::Both, ResultMaskField::Name, GroupSelectionEdit::Add);
+    state.edit_result_selection_by_mask(
+        &pdf,
+        &[],
+        SelectionTarget::Both,
+        ResultMaskField::Name,
+        GroupSelectionEdit::Add,
+    );
     assert_eq!(state.visible_selected_result_count(), 1);
     assert!(state.selected_results.contains(&state.results[0].location));
     state.select_all_visible_results();
-    state.edit_result_selection_by_mask(&pdf, &[], SelectionTarget::Both, ResultMaskField::Name, GroupSelectionEdit::Invert);
+    state.edit_result_selection_by_mask(
+        &pdf,
+        &[],
+        SelectionTarget::Both,
+        ResultMaskField::Name,
+        GroupSelectionEdit::Invert,
+    );
     assert_eq!(state.visible_selected_result_count(), 1);
     assert!(state.selected_results.contains(&state.results[2].location));
-    let masks = ["*.pdf", "report.*", "*.txt"].map(|pattern| {
-        ResultMask::compile(pattern, false, ResultMaskMode::Glob).unwrap()
-    });
+    let masks = ["*.pdf", "report.*", "*.txt"]
+        .map(|pattern| ResultMask::compile(pattern, false, ResultMaskMode::Glob).unwrap());
     assert_eq!(
-        state.visible_result_mask_matches(&masks, &[], SelectionTarget::Both, ResultMaskField::Name).collect::<Vec<_>>(),
+        state
+            .visible_result_mask_matches(&masks, &[], SelectionTarget::Both, ResultMaskField::Name)
+            .collect::<Vec<_>>(),
         [&state.results[0].location, &state.results[2].location]
     );
     assert_eq!(
-        state.visible_result_mask_matches(&masks, &pdf, SelectionTarget::Both, ResultMaskField::Name).collect::<Vec<_>>(),
+        state
+            .visible_result_mask_matches(&masks, &pdf, SelectionTarget::Both, ResultMaskField::Name)
+            .collect::<Vec<_>>(),
         [&state.results[2].location]
     );
     assert_eq!(
-        state.visible_result_mask_matches(&[], &pdf, SelectionTarget::Both, ResultMaskField::Name).collect::<Vec<_>>(),
+        state
+            .visible_result_mask_matches(&[], &pdf, SelectionTarget::Both, ResultMaskField::Name)
+            .collect::<Vec<_>>(),
         [&state.results[2].location]
     );
     let regex = [ResultMask::compile(r"^report[.]pdf$", false, ResultMaskMode::Regex).unwrap()];
     assert_eq!(
-        state.visible_result_mask_matches(&regex, &[], SelectionTarget::Both, ResultMaskField::Name).collect::<Vec<_>>(),
+        state
+            .visible_result_mask_matches(&regex, &[], SelectionTarget::Both, ResultMaskField::Name)
+            .collect::<Vec<_>>(),
         [&state.results[0].location]
     );
     assert!(ResultMask::compile("[", true, ResultMaskMode::Regex).is_err());
     state.results.push(hit("Report[1]*.pdf", None));
     let exact = [ResultMask::compile("report[1]*.pdf", false, ResultMaskMode::Exact).unwrap()];
     assert_eq!(
-        state.visible_result_mask_matches(&exact, &[], SelectionTarget::Both, ResultMaskField::Name).collect::<Vec<_>>(),
+        state
+            .visible_result_mask_matches(&exact, &[], SelectionTarget::Both, ResultMaskField::Name)
+            .collect::<Vec<_>>(),
         [&state.results[3].location]
     );
     state.results.pop();
@@ -328,9 +616,21 @@ fn result_selection_mask_only_edits_visible_matching_names() {
     folder.entry.is_dir = true;
     state.results.push(folder);
     let case_sensitive = [ResultMask::compile("*.pdf", true, ResultMaskMode::Glob).unwrap()];
-    state.edit_result_selection_by_mask(&case_sensitive, &[], SelectionTarget::Files, ResultMaskField::Name, GroupSelectionEdit::Add);
+    state.edit_result_selection_by_mask(
+        &case_sensitive,
+        &[],
+        SelectionTarget::Files,
+        ResultMaskField::Name,
+        GroupSelectionEdit::Add,
+    );
     assert_eq!(state.visible_selected_result_count(), 1);
-    state.edit_result_selection_by_mask(&case_sensitive, &[], SelectionTarget::Folders, ResultMaskField::Name, GroupSelectionEdit::Add);
+    state.edit_result_selection_by_mask(
+        &case_sensitive,
+        &[],
+        SelectionTarget::Folders,
+        ResultMaskField::Name,
+        GroupSelectionEdit::Add,
+    );
     assert_eq!(state.visible_selected_result_count(), 2);
     assert!(state.selected_results.contains(&state.results[3].location));
 }
@@ -2907,12 +3207,18 @@ fn relative_nul_export_is_bound_to_the_applied_search_folder() {
     let prefix = if cfg!(windows) { ".\\" } else { "./" };
     let expected = format!("{prefix}report-a\0").into_bytes();
     assert_eq!(
-        state.result_nul_paths(SystemTime::now(), true, true, false, true).unwrap(),
+        state
+            .result_nul_paths(SystemTime::now(), true, true, false, true)
+            .unwrap(),
         (expected, 1),
     );
     assert_eq!(
-        state.result_nul_paths(SystemTime::now(), true, false, false, true).unwrap(),
-        state.result_nul_paths(SystemTime::now(), true, false, false, false).unwrap(),
+        state
+            .result_nul_paths(SystemTime::now(), true, false, false, true)
+            .unwrap(),
+        state
+            .result_nul_paths(SystemTime::now(), true, false, false, false)
+            .unwrap(),
     );
     state.last_query.as_mut().unwrap().2.push("other");
     assert!(
@@ -3535,12 +3841,19 @@ fn exact_result_paths_keep_archive_scope_and_refuse_a_changed_root() {
     let archived = state.result_exact_path(&member).unwrap();
     assert_eq!(native, "Team notes/[draft].txt");
     assert_eq!(archived, "bundles/June.zip!/Team notes/[draft].txt");
-    let condition = Predicate::PathExact { path: archived, exclude: true };
+    let condition = Predicate::PathExact {
+        path: archived,
+        exclude: true,
+    };
     assert!(state.add_result_condition(condition.clone()));
     assert!(!state.add_result_condition(condition.clone()));
     assert!(state.build_query().unwrap().predicates.contains(&condition));
 
-    assert!(state.result_exact_path(&SearchLocation::Native(root.join("../outside"))).is_none());
+    assert!(
+        state
+            .result_exact_path(&SearchLocation::Native(root.join("../outside")))
+            .is_none()
+    );
     state.root.push("different");
     assert!(state.result_exact_path(&path).is_none());
     assert!(state.result_exact_path(&member).is_none());
@@ -3820,7 +4133,6 @@ fn copied_exact_name_list_round_trips_and_refuses_line_breaks() {
     );
 }
 
-
 #[test]
 fn content_condition_menu_composes_with_existing_query_and_preserves_it_on_error() {
     use super::{ContentBoundary, ContentConditionDraft};
@@ -3849,60 +4161,117 @@ fn content_condition_menu_composes_with_existing_query_and_preserves_it_on_error
     assert!(state.add_content_condition(draft.predicate()).unwrap());
     let parsed = state.build_query().unwrap();
     assert!(parsed.predicates.contains(&Predicate::SmartCase));
-    assert!(parsed.predicates.contains(&Predicate::Extension("log".into())));
-    assert!(parsed.predicates.contains(&Predicate::ContentLineRegex("ready [0-9]+".into())));
-    assert!(parsed.predicates.contains(&Predicate::ContentWordRegexExcludes("ERR[0-9]+".into())));
+    assert!(
+        parsed
+            .predicates
+            .contains(&Predicate::Extension("log".into()))
+    );
+    assert!(
+        parsed
+            .predicates
+            .contains(&Predicate::ContentLineRegex("ready [0-9]+".into()))
+    );
+    assert!(
+        parsed
+            .predicates
+            .contains(&Predicate::ContentWordRegexExcludes("ERR[0-9]+".into()))
+    );
 }
-
 
 #[test]
 fn path_mask_editor_keeps_other_filters_and_rejects_invalid_drafts() {
     let mut state = FindState {
-        expression: r#"pathglob:"Team files/**/*.txt" notpathglob:**/old* excludedir:cache ext:txt"#.into(),
+        expression:
+            r#"pathglob:"Team files/**/*.txt" notpathglob:**/old* excludedir:cache ext:txt"#.into(),
         ..Default::default()
     };
     let (include, exclude) = state.path_mask_fields(false, false).unwrap();
     assert_eq!(include, "Team files/**/*.txt");
     assert_eq!(exclude, "**/old*");
-    assert!(!state.set_search_path_masks(&include, &exclude, false, false).unwrap());
+    assert!(
+        !state
+            .set_search_path_masks(&include, &exclude, false, false)
+            .unwrap()
+    );
 
     let previous = state.expression.clone();
-    assert!(state.set_search_path_masks("../*", "", false, false).is_err());
+    assert!(
+        state
+            .set_search_path_masks("../*", "", false, false)
+            .is_err()
+    );
     assert_eq!(state.expression, previous);
-    assert!(state.set_search_path_masks("Work/**/*.txt\n**/Notes?.txt", "**/draft*", false, false).unwrap());
+    assert!(
+        state
+            .set_search_path_masks("Work/**/*.txt\n**/Notes?.txt", "**/draft*", false, false)
+            .unwrap()
+    );
     assert_eq!(
         state.path_mask_fields(false, false).unwrap(),
         ("Work/**/*.txt\n**/Notes?.txt".into(), "**/draft*".into()),
     );
-    assert!(state.set_search_path_masks("**/REPORT.TXT", "", true, false).unwrap());
+    assert!(
+        state
+            .set_search_path_masks("**/REPORT.TXT", "", true, false)
+            .unwrap()
+    );
     assert!(state.set_search_path_masks("", "", false, false).unwrap());
-    assert_eq!(state.path_mask_fields(true, false).unwrap().0, "**/REPORT.TXT");
+    assert_eq!(
+        state.path_mask_fields(true, false).unwrap().0,
+        "**/REPORT.TXT"
+    );
     assert!(state.set_search_path_masks("", "", true, false).unwrap());
     assert_eq!(state.expression, "excludedir:cache ext:txt");
 
-    assert!(state.set_search_path_masks("src/**", "", false, false).unwrap());
-    assert!(state.set_search_path_masks("**/Projects/**", "**/tmp/**", false, true).unwrap());
-    assert!(state.set_search_path_masks("**/REPORT.TXT", "", true, true).unwrap());
+    assert!(
+        state
+            .set_search_path_masks("src/**", "", false, false)
+            .unwrap()
+    );
+    assert!(
+        state
+            .set_search_path_masks("**/Projects/**", "**/tmp/**", false, true)
+            .unwrap()
+    );
+    assert!(
+        state
+            .set_search_path_masks("**/REPORT.TXT", "", true, true)
+            .unwrap()
+    );
     assert_eq!(
         state.path_mask_fields(false, true).unwrap(),
         ("**/Projects/**".into(), "**/tmp/**".into()),
     );
     assert!(state.set_search_path_masks("", "", false, true).unwrap());
     assert_eq!(state.path_mask_fields(false, false).unwrap().0, "src/**");
-    assert_eq!(state.path_mask_fields(true, true).unwrap().0, "**/REPORT.TXT");
-    assert_eq!(state.path_mask_fields(false, true).unwrap(), (String::new(), String::new()));
+    assert_eq!(
+        state.path_mask_fields(true, true).unwrap().0,
+        "**/REPORT.TXT"
+    );
+    assert_eq!(
+        state.path_mask_fields(false, true).unwrap(),
+        (String::new(), String::new())
+    );
 }
-
 
 #[test]
 fn folder_marker_editor_loads_and_replaces_only_markers() {
     let mut state = FindState {
-        expression: r#"ext:rs ignore-contain:.nosearch ignore-contain:"skip marker" excludedir:cache"#.into(),
+        expression:
+            r#"ext:rs ignore-contain:.nosearch ignore-contain:"skip marker" excludedir:cache"#
+                .into(),
         ..Default::default()
     };
-    assert_eq!(state.folder_marker_text().unwrap(), ".nosearch\nskip marker");
+    assert_eq!(
+        state.folder_marker_text().unwrap(),
+        ".nosearch\nskip marker"
+    );
     let before = state.expression.clone();
-    assert!(!state.set_folder_markers(".nosearch\nskip marker\n.nosearch").unwrap());
+    assert!(
+        !state
+            .set_folder_markers(".nosearch\nskip marker\n.nosearch")
+            .unwrap()
+    );
     assert!(state.set_folder_markers("sub/marker").is_err());
     assert_eq!(state.expression, before);
     assert!(state.set_folder_markers(".skip\n leave spaces ").unwrap());
@@ -3916,8 +4285,12 @@ fn search_selected_exact_paths_preserves_namesakes_and_rejects_stale_root() {
     use crate::query::Predicate;
 
     let mut state = json_state();
-    state.selected_results.extend(state.results.iter().map(|hit| hit.location.clone()));
-    state.hidden_results.insert(state.results[1].location.clone());
+    state
+        .selected_results
+        .extend(state.results.iter().map(|hit| hit.location.clone()));
+    state
+        .hidden_results
+        .insert(state.results[1].location.clone());
     assert!(state.search_selected_paths(false).unwrap());
     let query = state.build_query().unwrap();
     assert!(query.predicates.contains(&Predicate::PathExactAny(vec![
@@ -3937,23 +4310,42 @@ fn search_selected_exact_paths_preserves_namesakes_and_rejects_stale_root() {
 #[test]
 fn exact_path_editor_replaces_only_its_list_and_preserves_literal_paths() {
     let mut state = FindState {
-        expression: r#"pathexact:"team notes/report.txt" ext:txt notpathexact:archive/report.txt"#.into(),
+        expression: r#"pathexact:"team notes/report.txt" ext:txt notpathexact:archive/report.txt"#
+            .into(),
         ..Default::default()
     };
-    assert_eq!(state.exact_search_paths_text(false).unwrap(), "team notes/report.txt");
+    assert_eq!(
+        state.exact_search_paths_text(false).unwrap(),
+        "team notes/report.txt"
+    );
     let original = state.expression.clone();
-    assert!(!state.set_exact_search_paths_text("team notes/report.txt", false).unwrap());
-    assert!(state.set_exact_search_paths_text("../report.txt", false).is_err());
+    assert!(
+        !state
+            .set_exact_search_paths_text("team notes/report.txt", false)
+            .unwrap()
+    );
+    assert!(
+        state
+            .set_exact_search_paths_text("../report.txt", false)
+            .is_err()
+    );
     assert_eq!(state.expression, original);
-    assert!(state.set_exact_search_paths_text(
-        "bundles/june.zip!/report.txt\r\nteam notes/[draft].txt\nteam notes/[draft].txt",
-        false,
-    ).unwrap());
+    assert!(
+        state
+            .set_exact_search_paths_text(
+                "bundles/june.zip!/report.txt\r\nteam notes/[draft].txt\nteam notes/[draft].txt",
+                false,
+            )
+            .unwrap()
+    );
     assert_eq!(
         state.exact_search_paths_text(false).unwrap(),
         "bundles/june.zip!/report.txt\nteam notes/[draft].txt",
     );
-    assert_eq!(state.exact_search_paths_text(true).unwrap(), "archive/report.txt");
+    assert_eq!(
+        state.exact_search_paths_text(true).unwrap(),
+        "archive/report.txt"
+    );
     assert!(state.set_exact_search_paths_text("", true).unwrap());
     assert!(state.set_exact_search_paths_text("", false).unwrap());
     assert_eq!(state.expression, "ext:txt");
@@ -3965,15 +4357,29 @@ fn custom_result_template_uses_selected_visible_rows_and_refuses_invalid_output(
     state.result_copy_format = FindCopyFormat::CustomTemplate;
     state.result_template = "{{{/}}} | {/.}".into();
     state.selected_results.clear();
-    state.selected_results.insert(state.results[2].location.clone());
-    let (text, count) = state.prepare_result_copy(SystemTime::UNIX_EPOCH, true).unwrap();
+    state
+        .selected_results
+        .insert(state.results[2].location.clone());
+    let (text, count) = state
+        .prepare_result_copy(SystemTime::UNIX_EPOCH, true)
+        .unwrap();
     assert_eq!(count, 1);
     assert_eq!(text, "{report-a} | report-a");
     assert!(state.result_action_error.is_none());
 
     state.result_template = "{unknown}".into();
-    assert!(state.prepare_result_copy(SystemTime::UNIX_EPOCH, true).is_none());
-    assert!(state.result_action_error.as_deref().unwrap().contains("Unknown template field"));
+    assert!(
+        state
+            .prepare_result_copy(SystemTime::UNIX_EPOCH, true)
+            .is_none()
+    );
+    assert!(
+        state
+            .result_action_error
+            .as_deref()
+            .unwrap()
+            .contains("Unknown template field")
+    );
 }
 
 #[test]
@@ -3984,13 +4390,37 @@ fn custom_result_template_keeps_directory_suffixes_and_caps_output() {
     let directory = Path::new("scope").join("v1.2");
     use super::result_template::Row;
     let rows = [
-        Row { path: path.as_path(), target: path.as_path(), is_dir: false, position: None, match_text: None, first_occurrence: None, owner_uid: None, owner_gid: None },
-        Row { path: directory.as_path(), target: directory.as_path(), is_dir: true, position: None, match_text: None, first_occurrence: None, owner_uid: None, owner_gid: None },
+        Row {
+            path: path.as_path(),
+            target: path.as_path(),
+            is_dir: false,
+            position: None,
+            match_text: None,
+            first_occurrence: None,
+            owner_uid: None,
+            owner_gid: None,
+        },
+        Row {
+            path: directory.as_path(),
+            target: directory.as_path(),
+            is_dir: true,
+            position: None,
+            match_text: None,
+            first_occurrence: None,
+            owner_uid: None,
+            owner_gid: None,
+        },
     ];
-    let (text, count) = super::result_template::format("{/.}", rows.into_iter(), None, false).unwrap().unwrap();
+    let (text, count) = super::result_template::format("{/.}", rows.into_iter(), None, false)
+        .unwrap()
+        .unwrap();
     assert_eq!(count, 2);
     assert_eq!(text, "backup.tar\nv1.2");
-    assert!(super::result_template::format("{//}", rows.into_iter(), None, false).unwrap().is_some());
+    assert!(
+        super::result_template::format("{//}", rows.into_iter(), None, false)
+            .unwrap()
+            .is_some()
+    );
     let repeated = std::iter::repeat_n(rows[0], 300);
     assert!(super::result_template::format(&"x".repeat(4096), repeated, None, false).is_err());
 }
@@ -4001,11 +4431,13 @@ fn relative_template_example_and_export_keep_the_applied_root() {
     state.result_copy_format = FindCopyFormat::CustomTemplate;
     state.result_template = "{relative}".into();
     state.root.push("new draft");
-    state.hidden_results.extend(
-        state.results[..2].iter().map(|hit| hit.location.clone())
-    );
+    state
+        .hidden_results
+        .extend(state.results[..2].iter().map(|hit| hit.location.clone()));
     let example = state.result_template_example().unwrap().unwrap();
-    let (export, count) = state.prepare_result_copy(SystemTime::UNIX_EPOCH, false).unwrap();
+    let (export, count) = state
+        .prepare_result_copy(SystemTime::UNIX_EPOCH, false)
+        .unwrap();
     assert_eq!(count, 1);
     assert_eq!(example, export);
     assert!(export.contains("bundle.zip!"));
@@ -4013,7 +4445,11 @@ fn relative_template_example_and_export_keep_the_applied_root() {
     assert!(!export.contains("new draft"));
     state.last_query = None;
     assert!(state.result_template_example().is_err());
-    assert!(state.prepare_result_copy(SystemTime::UNIX_EPOCH, false).is_none());
+    assert!(
+        state
+            .prepare_result_copy(SystemTime::UNIX_EPOCH, false)
+            .is_none()
+    );
 }
 
 #[test]
@@ -4022,12 +4458,29 @@ fn result_templates_and_json_export_content_match_coordinates() {
     state.result_copy_format = FindCopyFormat::CustomTemplate;
     state.result_template = "{relative}:{line}:{column}".into();
     state.selected_results.clear();
-    state.selected_results.insert(state.results[0].location.clone());
-    assert!(state.prepare_result_copy(SystemTime::UNIX_EPOCH, true).is_none());
-    assert!(state.result_action_error.as_deref().unwrap().contains("no content match location"));
+    state
+        .selected_results
+        .insert(state.results[0].location.clone());
+    assert!(
+        state
+            .prepare_result_copy(SystemTime::UNIX_EPOCH, true)
+            .is_none()
+    );
+    assert!(
+        state
+            .result_action_error
+            .as_deref()
+            .unwrap()
+            .contains("no content match location")
+    );
 
-    state.results[0].explanation.components[0].position =
-        Some(crate::search::MatchPosition { line: 12, column: 4, byte_column: 5, end_line: 15, end_byte_column: 9 });
+    state.results[0].explanation.components[0].position = Some(crate::search::MatchPosition {
+        line: 12,
+        column: 4,
+        byte_column: 5,
+        end_line: 15,
+        end_byte_column: 9,
+    });
     assert_eq!(
         state.prepare_result_copy(SystemTime::UNIX_EPOCH, true),
         Some(("report-a:12:4".into(), 1)),
@@ -4038,15 +4491,27 @@ fn result_templates_and_json_export_content_match_coordinates() {
         Some(("report-a:12:5-15:9".into(), 1)),
     );
     state.result_template = "{match}".into();
-    assert!(state.prepare_result_copy(SystemTime::UNIX_EPOCH, true).is_none());
-    assert!(state.result_action_error.as_deref().unwrap().contains("no retained matched text"));
+    assert!(
+        state
+            .prepare_result_copy(SystemTime::UNIX_EPOCH, true)
+            .is_none()
+    );
+    assert!(
+        state
+            .result_action_error
+            .as_deref()
+            .unwrap()
+            .contains("no retained matched text")
+    );
     state.results[0].explanation.first_match_text = Some("éBEGIN\r\nEND".into());
     assert_eq!(
         state.prepare_result_copy(SystemTime::UNIX_EPOCH, true),
         Some(("éBEGIN\r\nEND".into(), 1)),
     );
     state.result_copy_format = FindCopyFormat::DetailsJson;
-    let (json, _) = state.prepare_result_copy(SystemTime::UNIX_EPOCH, true).unwrap();
+    let (json, _) = state
+        .prepare_result_copy(SystemTime::UNIX_EPOCH, true)
+        .unwrap();
     let report: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(report["rows"][0]["explanation"][0]["line_number"], 12);
     assert_eq!(report["rows"][0]["explanation"][0]["column_number"], 4);
@@ -4068,7 +4533,13 @@ fn match_locations_follow_visible_selection_and_omit_unrepresentable_rows() {
             detail: String::new(),
             score: 0,
             matched_ranges: Vec::new(),
-            position: Some(MatchPosition { line, column, byte_column: column + 1, end_line: line + 2, end_byte_column: 7 }),
+            position: Some(MatchPosition {
+                line,
+                column,
+                byte_column: column + 1,
+                end_line: line + 2,
+                end_byte_column: 7,
+            }),
             line_context: None,
         });
         row
@@ -4112,7 +4583,10 @@ fn match_locations_follow_visible_selection_and_omit_unrepresentable_rows() {
     );
     assert_eq!(
         state.nul_match_locations(clock, false).unwrap(),
-        (b"/x/a.txt\x0012:3\n/x/b.txt\x008:2\n/x/with\nnewline.txt\x001:1\n".to_vec(), 3),
+        (
+            b"/x/a.txt\x0012:3\n/x/b.txt\x008:2\n/x/with\nnewline.txt\x001:1\n".to_vec(),
+            3
+        ),
     );
     assert_eq!(
         state.nul_match_locations(clock, true).unwrap(),
@@ -4140,7 +4614,11 @@ fn match_locations_follow_visible_selection_and_omit_unrepresentable_rows() {
     {
         state.match_locations_relative_paths = true;
         assert!(state.nul_match_locations(clock, true).is_err());
-        state.last_query = Some(("content:needle".into(), crate::query::MatchMode::Exact, PathBuf::from("/x")));
+        state.last_query = Some((
+            "content:needle".into(),
+            crate::query::MatchMode::Exact,
+            PathBuf::from("/x"),
+        ));
         state.root = PathBuf::from("/different-draft-root");
         assert_eq!(
             state.prepare_result_copy(clock, true),
@@ -4180,7 +4658,15 @@ fn match_locations_follow_visible_selection_and_omit_unrepresentable_rows() {
     assert_eq!(&rows[0], &vec!["/x/b.txt", "", "8", "3", "10", "7", ""]);
     assert_eq!(
         &rows[1],
-        &vec!["/bundle.zip", "member.txt", "4", "6", "6", "7", "first\r\nsecond"]
+        &vec![
+            "/bundle.zip",
+            "member.txt",
+            "4",
+            "6",
+            "6",
+            "7",
+            "first\r\nsecond"
+        ]
     );
     state.selected_results.clear();
     assert!(state.prepare_result_copy(clock, true).is_none());
@@ -4216,12 +4702,19 @@ fn match_excerpt_export_reuses_numbered_context_for_visible_and_selected_hits() 
         results: vec![native, member, hidden, hit("metadata.txt", None)],
         ..FindState::default()
     };
-    state.hidden_results.insert(state.results[2].location.clone());
-    state.selected_results.insert(state.results[1].location.clone());
+    state
+        .hidden_results
+        .insert(state.results[2].location.clone());
+    state
+        .selected_results
+        .insert(state.results[1].location.clone());
     let now = SystemTime::now();
     assert_eq!(
         state.prepare_result_copy(now, false),
-        Some(("/x/a␊file.txt\n1  before\n2  match…\n\n/bundle.zip!/dir/b.txt\n4  match".into(), 2))
+        Some((
+            "/x/a␊file.txt\n1  before\n2  match…\n\n/bundle.zip!/dir/b.txt\n4  match".into(),
+            2
+        ))
     );
     assert_eq!(
         state.prepare_result_copy(now, true),
@@ -4278,30 +4771,44 @@ fn unique_match_text_keeps_first_visible_occurrence_and_preserves_exact_text() {
 fn matched_text_counts_rank_groups_and_quote_multiline_values() {
     let mut state = FindState {
         result_copy_format: FindCopyFormat::MatchTextCounts,
-        results: [("a", "later"), ("b", "line\r\nwith,\"quote\""), ("c", "same count"), ("d", "line\r\nwith,\"quote\"")]
-            .into_iter()
-            .map(|(name, text)| {
-                let mut row = hit(name, None);
-                row.explanation.first_match_text = Some(text.into());
-                row
-            })
-            .collect(),
+        results: [
+            ("a", "later"),
+            ("b", "line\r\nwith,\"quote\""),
+            ("c", "same count"),
+            ("d", "line\r\nwith,\"quote\""),
+        ]
+        .into_iter()
+        .map(|(name, text)| {
+            let mut row = hit(name, None);
+            row.explanation.first_match_text = Some(text.into());
+            row
+        })
+        .collect(),
         ..Default::default()
     };
     let now = SystemTime::UNIX_EPOCH;
     let (csv, count) = state.prepare_result_copy(now, false).unwrap();
     assert_eq!(count, 3);
     let mut reader = csv::Reader::from_reader(csv.as_bytes());
-    assert_eq!(reader.headers().unwrap(), &vec!["matched_text", "result_count"]);
+    assert_eq!(
+        reader.headers().unwrap(),
+        &vec!["matched_text", "result_count"]
+    );
     let rows: Vec<_> = reader.records().map(|record| record.unwrap()).collect();
     assert_eq!(&rows[0], &vec!["line\r\nwith,\"quote\"", "2"]);
     assert_eq!(&rows[1], &vec!["later", "1"]);
     assert_eq!(&rows[2], &vec!["same count", "1"]);
 
-    state.selected_results.insert(state.results[1].location.clone());
+    state
+        .selected_results
+        .insert(state.results[1].location.clone());
     let (csv, count) = state.prepare_result_copy(now, true).unwrap();
     assert_eq!(count, 1);
-    let row = csv::Reader::from_reader(csv.as_bytes()).records().next().unwrap().unwrap();
+    let row = csv::Reader::from_reader(csv.as_bytes())
+        .records()
+        .next()
+        .unwrap()
+        .unwrap();
     assert_eq!(&row, &vec!["line\r\nwith,\"quote\"", "1"]);
 }
 
@@ -4336,9 +4843,13 @@ fn grouping_by_matched_text_keeps_exact_values_and_separates_missing_text() {
             (3, "No retained matched text".into()),
         ]
     );
-    state.hidden_results.insert(state.results[0].location.clone());
+    state
+        .hidden_results
+        .insert(state.results[0].location.clone());
     assert_eq!(
-        state.visible_result_locations_where(|hit| Group::MatchedText.key(hit) == GroupKey::MatchedText("A\nB")),
+        state.visible_result_locations_where(
+            |hit| Group::MatchedText.key(hit) == GroupKey::MatchedText("A\nB")
+        ),
         [state.results[3].location.clone()]
     );
 }
@@ -4361,7 +4872,10 @@ fn matched_text_refinement_preserves_query_mode_and_treats_punctuation_literally
     let Predicate::ContentRegex(pattern) = &query.predicates[1] else {
         panic!("expected literal content regex");
     };
-    let regex = regex::RegexBuilder::new(pattern).case_insensitive(true).build().unwrap();
+    let regex = regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .build()
+        .unwrap();
     assert!(regex.is_match(text));
     assert!(!regex.is_match(&text.to_lowercase()));
     assert!(!regex.is_match(&text.replace("\r\n", "\n")));
@@ -4385,20 +4899,32 @@ fn result_mask_matched_text_uses_retained_content_and_skips_missing_rows() {
     };
     state.results[0].explanation.first_match_text = Some("ERR[42]\r\nretry".into());
     state.results[1].explanation.first_match_text = Some("OK".into());
-    let masks = [ResultMask::compile(r"^ERR\[42\]\r\nretry$", true, ResultMaskMode::Regex).unwrap()];
+    let masks =
+        [ResultMask::compile(r"^ERR\[42\]\r\nretry$", true, ResultMaskMode::Regex).unwrap()];
     assert_eq!(
-        state.visible_result_mask_matches(
-            &masks, &[], SelectionTarget::Both, ResultMaskField::MatchedText
-        ).collect::<Vec<_>>(),
+        state
+            .visible_result_mask_matches(
+                &masks,
+                &[],
+                SelectionTarget::Both,
+                ResultMaskField::MatchedText
+            )
+            .collect::<Vec<_>>(),
         [&state.results[0].location]
     );
-    state.selected_results.insert(state.results[1].location.clone());
+    state
+        .selected_results
+        .insert(state.results[1].location.clone());
     assert_eq!(
         state.selected_result_mask_text(SystemTime::UNIX_EPOCH, ResultMaskField::MatchedText),
         Ok(r"\AOK\z".into())
     );
-    state.selected_results.insert(state.results[0].location.clone());
-    let pattern = state.selected_result_mask_text(SystemTime::UNIX_EPOCH, ResultMaskField::MatchedText).unwrap();
+    state
+        .selected_results
+        .insert(state.results[0].location.clone());
+    let pattern = state
+        .selected_result_mask_text(SystemTime::UNIX_EPOCH, ResultMaskField::MatchedText)
+        .unwrap();
     let rows: Vec<_> = pattern.lines().collect();
     assert_eq!(rows, [r"\AERR\[42\]\r\nretry\z", r"\AOK\z"]);
     let seeded = regex::Regex::new(rows[0]).unwrap();
@@ -4407,15 +4933,25 @@ fn result_mask_matched_text_uses_retained_content_and_skips_missing_rows() {
     assert!(!seeded.is_match("ERR[42]\r\nretry\n"));
 }
 
-
 #[test]
 fn preview_encoding_comes_from_the_applied_search() {
     let state = FindState {
         expression: "content:new encoding:windows-1252".into(),
-        last_query: Some(("content:old encoding:sjis".into(), crate::query::MatchMode::Exact, PathBuf::from("/applied"))),
+        last_query: Some((
+            "content:old encoding:sjis".into(),
+            crate::query::MatchMode::Exact,
+            PathBuf::from("/applied"),
+        )),
         ..FindState::default()
     };
-    assert_eq!(state.applied_preview_read_options().unwrap().encoding.label(), "Shift_JIS");
+    assert_eq!(
+        state
+            .applied_preview_read_options()
+            .unwrap()
+            .encoding
+            .label(),
+        "Shift_JIS"
+    );
 }
 
 #[test]
@@ -4458,8 +4994,8 @@ fn occurrence_csv_exports_visible_and_selected_rows_with_archive_identity() {
     };
     member.explanation.occurrences = Some(Box::new(MatchOccurrences {
         rows: vec![MatchOccurrence {
-                start_byte_offset: 12,
-                end_byte_offset: 32,
+            start_byte_offset: 12,
+            end_byte_offset: 32,
             line: 4,
             byte_column: 5,
             end_line: 4,
@@ -4485,20 +5021,56 @@ fn occurrence_csv_exports_visible_and_selected_rows_with_archive_identity() {
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
     };
-    assert!(csv.lines().next().unwrap().ends_with(",byte_column,end_line,end_byte_column,start_byte_offset,end_byte_offset"));
+    assert!(
+        csv.lines()
+            .next()
+            .unwrap()
+            .ends_with(",byte_column,end_line,end_byte_column,start_byte_offset,end_byte_offset")
+    );
     let rows = records(&csv);
-    assert!(rows.iter().any(|row| row == &vec![
-        "/x/a.txt", "", "", "2", "3", "first, \"quoted\"\r\nстрока", "false", "true", "4", "2", "5", "12", "32",
-    ]));
-    assert!(rows.iter().any(|row| row == &vec![
-        "/x/a.txt", "", "", "2", "7", "second", "true", "true", "7", "2", "8", "12", "32",
-    ]));
+    assert!(rows.iter().any(|row| row
+        == &vec![
+            "/x/a.txt",
+            "",
+            "",
+            "2",
+            "3",
+            "first, \"quoted\"\r\nстрока",
+            "false",
+            "true",
+            "4",
+            "2",
+            "5",
+            "12",
+            "32",
+        ]));
+    assert!(rows.iter().any(|row| row
+        == &vec![
+            "/x/a.txt", "", "", "2", "7", "second", "true", "true", "7", "2", "8", "12", "32",
+        ]));
     let (csv, count) = state.prepare_result_copy(clock, true).unwrap();
     assert_eq!(count, 1);
-    assert_eq!(&records(&csv)[0], &vec![
-        "/bundle.zip", "inner/b.txt", "7", "4", "5", "archive text", "false", "false", "5", "4", "6", "12", "32",
-    ]);
-    state.hidden_results.insert(state.results[1].location.clone());
+    assert_eq!(
+        &records(&csv)[0],
+        &vec![
+            "/bundle.zip",
+            "inner/b.txt",
+            "7",
+            "4",
+            "5",
+            "archive text",
+            "false",
+            "false",
+            "5",
+            "4",
+            "6",
+            "12",
+            "32",
+        ]
+    );
+    state
+        .hidden_results
+        .insert(state.results[1].location.clone());
     assert!(state.prepare_result_copy(clock, true).is_none());
 }
 
@@ -4520,13 +5092,19 @@ fn markdown_result_links_escape_labels_and_link_archive_containers() {
     let clock = SystemTime::UNIX_EPOCH;
     let (text, count) = state.prepare_result_copy(clock, false).unwrap();
     assert_eq!(count, 2);
-    assert!(text.lines().any(|line| line ==
-        r"- [/x/a \[b\](c)#.txt](<file:///x/a%20%5Bb%5D%28c%29%23.txt>)"
-    ));
-    state.selected_results.insert(state.results[1].location.clone());
+    assert!(
+        text.lines()
+            .any(|line| line == r"- [/x/a \[b\](c)#.txt](<file:///x/a%20%5Bb%5D%28c%29%23.txt>)")
+    );
+    state
+        .selected_results
+        .insert(state.results[1].location.clone());
     assert_eq!(
         state.prepare_result_copy(clock, true),
-        Some(("- [/x/bundle.zip!/inner/a.txt](<file:///x/bundle%20%281%29.zip>)".into(), 1)),
+        Some((
+            "- [/x/bundle.zip!/inner/a.txt](<file:///x/bundle%20%281%29.zip>)".into(),
+            1
+        )),
     );
     state.result_copy_format = FindCopyFormat::CustomTemplate;
     state.result_template = "{url} | {markdown-link}".into();
@@ -4542,7 +5120,11 @@ fn markdown_result_links_escape_labels_and_link_archive_containers() {
 #[test]
 fn nul_template_export_keeps_embedded_newlines_and_terminates_each_visible_record() {
     let mut state = FindState {
-        results: vec![hit("a\nline.txt", None), hit("b.txt", None), hit("hidden.txt", None)],
+        results: vec![
+            hit("a\nline.txt", None),
+            hit("b.txt", None),
+            hit("hidden.txt", None),
+        ],
         result_template: "{/}".into(),
         ..Default::default()
     };
@@ -4552,7 +5134,9 @@ fn nul_template_export_keeps_embedded_newlines_and_terminates_each_visible_recor
         state.formatted_results(clock, false, true).unwrap(),
         Some(("a\nline.txt\0b.txt\0".into(), 2)),
     );
-    state.selected_results.insert(state.results[1].location.clone());
+    state
+        .selected_results
+        .insert(state.results[1].location.clone());
     assert_eq!(
         state.formatted_results(clock, true, true).unwrap(),
         Some(("b.txt\0".into(), 1)),
@@ -4584,7 +5168,9 @@ fn select_ownership_results_matches_observed_ids_in_visible_rows() {
     use super::results::ResultOwnership;
     let mut state = FindState {
         results: ["owner", "group", "hidden", "unknown"]
-            .into_iter().map(|name| hit(name, None)).collect(),
+            .into_iter()
+            .map(|name| hit(name, None))
+            .collect(),
         ..Default::default()
     };
     state.results[0].entry.owner_uid = Some(0);
@@ -4592,10 +5178,17 @@ fn select_ownership_results_matches_observed_ids_in_visible_rows() {
     state.results[2].entry.owner_uid = Some(0);
     state.hide_result(state.results[2].location.clone());
     let clock = SystemTime::UNIX_EPOCH;
-    for (ownership, index) in [(ResultOwnership::Owner(0), 0), (ResultOwnership::Group(0), 1)] {
+    for (ownership, index) in [
+        (ResultOwnership::Owner(0), 0),
+        (ResultOwnership::Group(0), 1),
+    ] {
         state.select_ownership_results(ownership, clock);
         assert_eq!(state.selected_results.len(), 1);
-        assert!(state.selected_results.contains(&state.results[index].location));
+        assert!(
+            state
+                .selected_results
+                .contains(&state.results[index].location)
+        );
     }
 }
 
@@ -4626,8 +5219,8 @@ fn structured_search_reports_include_retained_match_occurrences() {
     let mut state = json_state();
     state.results[0].explanation.occurrences = Some(Box::new(MatchOccurrences {
         rows: vec![MatchOccurrence {
-                start_byte_offset: 12,
-                end_byte_offset: 32,
+            start_byte_offset: 12,
+            end_byte_offset: 32,
             line: 2,
             byte_column: 4,
             end_line: 2,
@@ -4640,16 +5233,24 @@ fn structured_search_reports_include_retained_match_occurrences() {
     }));
     state.result_copy_format = FindCopyFormat::CustomTemplate;
     state.result_template = "{start-byte-offset}-{end-byte-offset}".into();
-    state.selected_results.insert(state.results[0].location.clone());
+    state
+        .selected_results
+        .insert(state.results[0].location.clone());
     assert_eq!(
         state.prepare_result_copy(SystemTime::UNIX_EPOCH, true),
         Some(("12-32".into(), 1)),
     );
-    assert!(state.prepare_result_copy(SystemTime::UNIX_EPOCH, false).is_none());
+    assert!(
+        state
+            .prepare_result_copy(SystemTime::UNIX_EPOCH, false)
+            .is_none()
+    );
     assert!(state.result_action_error.is_some());
 
     state.result_copy_format = FindCopyFormat::VimQuickfix;
-    let (quickfix, count) = state.prepare_result_copy(SystemTime::UNIX_EPOCH, false).unwrap();
+    let (quickfix, count) = state
+        .prepare_result_copy(SystemTime::UNIX_EPOCH, false)
+        .unwrap();
     let entries: serde_json::Value = serde_json::from_str(&quickfix).unwrap();
     assert_eq!(count, 1);
     assert_eq!(entries[0]["lnum"], 2);
@@ -4669,8 +5270,10 @@ fn structured_search_reports_include_retained_match_occurrences() {
 
     state.result_copy_format = FindCopyFormat::DetailsJsonLines;
     let (text, count) = state.prepare_result_copy(clock, false).unwrap();
-    let lines: Vec<serde_json::Value> = text.lines()
-        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert_eq!(lines.len(), count + 1);
     assert_eq!(lines[1]["match_occurrences"], expected);
     assert!(lines[2].get("match_occurrences").is_none());

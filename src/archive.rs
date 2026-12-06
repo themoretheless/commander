@@ -192,7 +192,11 @@ pub fn visit_members_with_password(
 ) -> Result<VisitSummary, String> {
     visit_members_with_content(
         archive_path,
-        if needs_content { SearchContent::Text(Default::default()) } else { SearchContent::None },
+        if needs_content {
+            SearchContent::Text(Default::default())
+        } else {
+            SearchContent::None
+        },
         budget,
         password,
         cancelled,
@@ -208,7 +212,15 @@ pub(crate) fn visit_members_with_content(
     cancelled: impl Fn() -> bool,
     emit: impl FnMut(SearchMember) -> bool,
 ) -> Result<VisitSummary, String> {
-    visit_archive_members(archive_path, content, budget, password, false, cancelled, emit)
+    visit_archive_members(
+        archive_path,
+        content,
+        budget,
+        password,
+        false,
+        cancelled,
+        emit,
+    )
 }
 
 fn visit_archive_members(
@@ -362,7 +374,9 @@ fn visit_archive_members(
             }
         };
 
-        let content = if let SearchContent::Text(options) = search_content && !member.is_dir {
+        let content = if let SearchContent::Text(options) = search_content
+            && !member.is_dir
+        {
             match read_member_text(&mut archive, &member, budget, password, options) {
                 Ok(Some(content)) => Some(content),
                 Ok(None) | Err(_) => {

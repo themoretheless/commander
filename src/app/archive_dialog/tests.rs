@@ -334,7 +334,14 @@ fn archive_preferred_keepers_rank_without_overriding_counts_protection_or_cutoff
                 ..Default::default()
             };
             let mut selected = BTreeSet::from([4]);
-            apply(&report, &listing, scope.as_ref().map(std::slice::from_ref), &keep, &mut selected).unwrap();
+            apply(
+                &report,
+                &listing,
+                scope.as_ref().map(std::slice::from_ref),
+                &keep,
+                &mut selected,
+            )
+            .unwrap();
             let keeper = if order == O::Last { 1 } else { 2 };
             assert_eq!(
                 selected,
@@ -357,7 +364,14 @@ fn archive_preferred_keepers_rank_without_overriding_counts_protection_or_cutoff
                 ..Default::default()
             };
             let mut selected = BTreeSet::from([4]);
-            apply(&report, &listing, scope.as_ref().map(std::slice::from_ref), &keep, &mut selected).unwrap();
+            apply(
+                &report,
+                &listing,
+                scope.as_ref().map(std::slice::from_ref),
+                &keep,
+                &mut selected,
+            )
+            .unwrap();
             assert_eq!(selected.into_iter().collect::<Vec<_>>(), wanted);
         }
         let keep = ContentKeep {
@@ -366,7 +380,14 @@ fn archive_preferred_keepers_rank_without_overriding_counts_protection_or_cutoff
             ..Default::default()
         };
         let mut selected = BTreeSet::from([2, 4]);
-        apply(&report, &listing, scope.as_ref().map(std::slice::from_ref), &keep, &mut selected).unwrap();
+        apply(
+            &report,
+            &listing,
+            scope.as_ref().map(std::slice::from_ref),
+            &keep,
+            &mut selected,
+        )
+        .unwrap();
         assert_eq!(selected, BTreeSet::from([2, 4]));
     }
 }
@@ -558,8 +579,14 @@ fn archive_priority_chains_resolve_ties_in_order_with_stable_fallback_and_atomic
                 ..Default::default()
             };
             let mut selected = BTreeSet::from([5]);
-            select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
-                .unwrap();
+            select_redundant_content_groups(
+                &report,
+                &listing,
+                group.as_ref().map(std::slice::from_ref),
+                &keep,
+                &mut selected,
+            )
+            .unwrap();
             assert_eq!(selected.into_iter().collect::<Vec<_>>(), wanted, "{keep:?}");
         }
         for chain in [
@@ -573,8 +600,14 @@ fn archive_priority_chains_resolve_ties_in_order_with_stable_fallback_and_atomic
             };
             let mut selected = BTreeSet::from([2, 5]);
             assert!(
-                select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
-                    .is_err()
+                select_redundant_content_groups(
+                    &report,
+                    &listing,
+                    group.as_ref().map(std::slice::from_ref),
+                    &keep,
+                    &mut selected
+                )
+                .is_err()
             );
             assert_eq!(selected, BTreeSet::from([2, 5]));
             assert!(keep.saved().is_null());
@@ -772,8 +805,14 @@ fn archive_candidate_patterns_limit_selection_and_count_other_members_as_keepers
                 ..Default::default()
             };
             let mut selected = BTreeSet::from([0, 1, 2, 3, 4]);
-            select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
-                .unwrap();
+            select_redundant_content_groups(
+                &report,
+                &listing,
+                group.as_ref().map(std::slice::from_ref),
+                &keep,
+                &mut selected,
+            )
+            .unwrap();
             assert_eq!(
                 selected.into_iter().collect::<Vec<_>>(),
                 wanted,
@@ -792,8 +831,14 @@ fn archive_candidate_patterns_limit_selection_and_count_other_members_as_keepers
             };
             let mut selected = BTreeSet::from([1, 4]);
             assert!(
-                select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
-                    .is_err()
+                select_redundant_content_groups(
+                    &report,
+                    &listing,
+                    group.as_ref().map(std::slice::from_ref),
+                    &keep,
+                    &mut selected
+                )
+                .is_err()
             );
             assert_eq!(selected, BTreeSet::from([1, 4]));
         }
@@ -1028,8 +1073,14 @@ fn archive_protection_lists_union_matches_and_refuse_invalid_lines_atomically() 
                 ..Default::default()
             };
             let mut selected = BTreeSet::from([4]);
-            select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
-                .unwrap();
+            select_redundant_content_groups(
+                &report,
+                &listing,
+                group.as_ref().map(std::slice::from_ref),
+                &keep,
+                &mut selected,
+            )
+            .unwrap();
             assert_eq!(selected.into_iter().collect::<Vec<_>>(), wanted, "{glob:?}");
         }
         for (glob, error) in [
@@ -1048,9 +1099,14 @@ fn archive_protection_lists_union_matches_and_refuse_invalid_lines_atomically() 
                 ..Default::default()
             };
             let mut selected = BTreeSet::from([2, 4]);
-            let actual =
-                select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
-                    .unwrap_err();
+            let actual = select_redundant_content_groups(
+                &report,
+                &listing,
+                group.as_ref().map(std::slice::from_ref),
+                &keep,
+                &mut selected,
+            )
+            .unwrap_err();
             assert!(actual.contains(error), "{actual}");
             assert_eq!(selected, BTreeSet::from([2, 4]));
         }
@@ -1126,8 +1182,14 @@ fn archive_protection_can_match_names_at_any_depth_with_explicit_letter_case() {
                 candidate_globs: String::new(),
             };
             let mut selected = BTreeSet::from([0, 1, 2, 3, 4, 5]);
-            select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
-                .unwrap();
+            select_redundant_content_groups(
+                &report,
+                &listing,
+                group.as_ref().map(std::slice::from_ref),
+                &keep,
+                &mut selected,
+            )
+            .unwrap();
             assert_eq!(
                 selected.into_iter().collect::<Vec<_>>(),
                 wanted,
@@ -1197,8 +1259,14 @@ fn protected_archive_paths_are_always_kept_and_fill_the_total_minimum() {
                 candidate_globs: String::new(),
             };
             let mut selected = BTreeSet::from([0, 1, 2, 3, 4, 5]);
-            select_redundant_content_groups(&report, &listing, group.as_ref().map(std::slice::from_ref), &keep, &mut selected)
-                .unwrap();
+            select_redundant_content_groups(
+                &report,
+                &listing,
+                group.as_ref().map(std::slice::from_ref),
+                &keep,
+                &mut selected,
+            )
+            .unwrap();
             assert_eq!(
                 selected.into_iter().collect::<Vec<_>>(),
                 wanted,
@@ -2975,14 +3043,29 @@ fn archive_repeated_crc_candidates_preserve_distinct_ids_zero_and_visible_scope(
     );
     assert!(super::repeated_crc_rows(&listing, &[0, 0, 4, 5, 6, 7, 8, 99]).is_empty());
     assert_eq!(
-        super::similar_member_rows(&listing, &[], &[3, 2, 1, 0, 4, 5, 6, 7], Some(2), super::SimilarMember::Crc32),
+        super::similar_member_rows(
+            &listing,
+            &[],
+            &[3, 2, 1, 0, 4, 5, 6, 7],
+            Some(2),
+            super::SimilarMember::Crc32
+        ),
         [3, 2]
     );
     assert_eq!(
-        super::similar_member_rows(&listing, &[], &[1, 0, 4, 5, 6, 7], Some(0), super::SimilarMember::Crc32),
+        super::similar_member_rows(
+            &listing,
+            &[],
+            &[1, 0, 4, 5, 6, 7],
+            Some(0),
+            super::SimilarMember::Crc32
+        ),
         [1, 0]
     );
-    assert!(super::similar_member_rows(&listing, &[], &[0, 5], Some(5), super::SimilarMember::Crc32).is_empty());
+    assert!(
+        super::similar_member_rows(&listing, &[], &[0, 5], Some(5), super::SimilarMember::Crc32)
+            .is_empty()
+    );
     let mut selected = std::collections::BTreeSet::from([5]);
     selected.extend(super::repeated_crc_rows(&listing, &[0, 1]));
     assert_eq!(selected, std::collections::BTreeSet::from([0, 1, 5]));

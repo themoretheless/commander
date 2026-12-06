@@ -145,7 +145,10 @@ fn apply_folder_plan(
             match action {
                 FolderPlanAction::KeepGroups => *choice = None,
                 FolderPlanAction::PreferCopy => {
-                    if !choice.and_then(|index| group.files.get(index)).is_some_and(matches) {
+                    if !choice
+                        .and_then(|index| group.files.get(index))
+                        .is_some_and(matches)
+                    {
                         *choice = Some(first);
                     }
                 }
@@ -154,14 +157,10 @@ fn apply_folder_plan(
     }
 }
 
-fn file_in_folder(
-    file: &crate::dedup::FileKey,
-    folder: &std::path::Path,
-    recursive: bool,
-) -> bool {
-    file.path.parent().is_some_and(|parent| {
-        parent == folder || (recursive && parent.starts_with(folder))
-    })
+fn file_in_folder(file: &crate::dedup::FileKey, folder: &std::path::Path, recursive: bool) -> bool {
+    file.path
+        .parent()
+        .is_some_and(|parent| parent == folder || (recursive && parent.starts_with(folder)))
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -185,7 +184,9 @@ impl ResultPlanFilter {
         if self == Self::Any {
             return true;
         }
-        let planned = trashed_members(std::slice::from_ref(group), &[keeper]).next().is_some();
+        let planned = trashed_members(std::slice::from_ref(group), &[keeper])
+            .next()
+            .is_some();
         planned == (self == Self::ProposedTrash)
     }
 }
@@ -204,14 +205,16 @@ pub struct ResultLimits {
 
 impl ResultLimits {
     fn active(&self) -> bool {
-        self.plan != ResultPlanFilter::Any || self.folder.is_some() || [
-            &self.min_size,
-            &self.max_size,
-            &self.min_copies,
-            &self.max_copies,
-            &self.modified_since,
-            &self.modified_before,
-        ]
+        self.plan != ResultPlanFilter::Any
+            || self.folder.is_some()
+            || [
+                &self.min_size,
+                &self.max_size,
+                &self.min_copies,
+                &self.max_copies,
+                &self.modified_since,
+                &self.modified_before,
+            ]
             .into_iter()
             .any(|value| !value.trim().is_empty())
     }
@@ -236,7 +239,9 @@ impl ResultLimits {
             if text.is_empty() {
                 Ok(None)
             } else {
-                crate::query::parse_absolute_time(text).map(Some).map_err(|_| error)
+                crate::query::parse_absolute_time(text)
+                    .map(Some)
+                    .map_err(|_| error)
             }
         };
         let modified_since = parse_date(
@@ -247,7 +252,10 @@ impl ResultLimits {
             &self.modified_before,
             "Modified before needs a UTC date or an RFC 3339 timestamp",
         )?;
-        if modified_since.zip(modified_before).is_some_and(|(since, before)| since >= before) {
+        if modified_since
+            .zip(modified_before)
+            .is_some_and(|(since, before)| since >= before)
+        {
             return Err("Modified since must precede modified before");
         }
         Ok(ParsedResultLimits {
@@ -257,7 +265,10 @@ impl ResultLimits {
             modified_since,
             modified_before,
             plan: self.plan,
-            folder: self.folder.as_ref().map(|(path, recursive)| (path.as_path(), *recursive)),
+            folder: self
+                .folder
+                .as_ref()
+                .map(|(path, recursive)| (path.as_path(), *recursive)),
         })
     }
 }
@@ -277,27 +288,42 @@ struct ParsedResultLimits<'a> {
 fn result_filter_matches_any_path_and_preserves_scan_group_ids() {
     let group = |size, files: &[(&str, Option<&str>)]| crate::dedup::DupGroup {
         size,
-        files: files.iter().map(|(path, modified)| crate::dedup::FileKey {
-            path: path.into(),
-            identity: crate::panel::ListingIdentity::Unavailable,
-            size,
-            hash: size,
-            modified: modified.map(|time| crate::query::parse_absolute_time(time).unwrap()),
-        }).collect(),
+        files: files
+            .iter()
+            .map(|(path, modified)| crate::dedup::FileKey {
+                path: path.into(),
+                identity: crate::panel::ListingIdentity::Unavailable,
+                size,
+                hash: size,
+                modified: modified.map(|time| crate::query::parse_absolute_time(time).unwrap()),
+            })
+            .collect(),
     };
     let view = vec![
-        group(1, &[("/Source/first", Some("2026-01-01")), ("/Other/copy", None)]),
+        group(
+            1,
+            &[("/Source/first", Some("2026-01-01")), ("/Other/copy", None)],
+        ),
         group(2, &[("/Backup/second", None), ("/Other/copy", None)]),
-        group(3, &[
-            ("/Other/third", Some("2026-01-01")),
-            ("/Source/copy", Some("2026-02-01")),
-            ("/Source/unknown", None),
-        ]),
+        group(
+            3,
+            &[
+                ("/Other/third", Some("2026-01-01")),
+                ("/Source/copy", Some("2026-02-01")),
+                ("/Source/unknown", None),
+            ],
+        ),
     ];
     let defaults = ResultLimits::default();
     let limits = defaults.parse().unwrap();
-    assert_eq!(filter_group_order(&[2, 1, 0], &view, &[], "/source/", &limits), [2, 0]);
-    assert_eq!(filter_group_order(&[2, 1, 0], &view, &[], "", &limits), [2, 1, 0]);
+    assert_eq!(
+        filter_group_order(&[2, 1, 0], &view, &[], "/source/", &limits),
+        [2, 0]
+    );
+    assert_eq!(
+        filter_group_order(&[2, 1, 0], &view, &[], "", &limits),
+        [2, 1, 0]
+    );
     assert!(filter_group_order(&[2, 1, 0], &view, &[], "/missing/", &limits).is_empty());
     let bounds = ResultLimits {
         min_size: "2".into(),
@@ -310,7 +336,14 @@ fn result_filter_matches_any_path_and_preserves_scan_group_ids() {
         filter_group_order(&[2, 1, 0], &view, &[], "/source/", &bounds.parse().unwrap()),
         [2]
     );
-    assert!(ResultLimits { max_copies: "1".into(), ..bounds }.parse().is_err());
+    assert!(
+        ResultLimits {
+            max_copies: "1".into(),
+            ..bounds
+        }
+        .parse()
+        .is_err()
+    );
     let dates = ResultLimits {
         modified_since: "2025-12-31T19:00:00-05:00".into(),
         modified_before: "2026-02-01".into(),
@@ -320,13 +353,23 @@ fn result_filter_matches_any_path_and_preserves_scan_group_ids() {
         filter_group_order(&[2, 1, 0], &view, &[], "/source/", &dates.parse().unwrap()),
         [0]
     );
-    assert!(ResultLimits { modified_since: "2026-02-01".into(), ..dates }.parse().is_err());
+    assert!(
+        ResultLimits {
+            modified_since: "2026-02-01".into(),
+            ..dates
+        }
+        .parse()
+        .is_err()
+    );
     for recursive in [false, true] {
         let folder = ResultLimits {
             folder: Some(("/Other".into(), recursive)),
             ..Default::default()
         };
-        assert!(filter_group_order(&[2, 1, 0], &view, &[], "/source/", &folder.parse().unwrap()).is_empty());
+        assert!(
+            filter_group_order(&[2, 1, 0], &view, &[], "/source/", &folder.parse().unwrap())
+                .is_empty()
+        );
     }
     let mut root = ResultLimits {
         folder: Some(("/".into(), false)),
@@ -334,7 +377,10 @@ fn result_filter_matches_any_path_and_preserves_scan_group_ids() {
     };
     assert!(filter_group_order(&[2, 1, 0], &view, &[], "", &root.parse().unwrap()).is_empty());
     root.folder.as_mut().unwrap().1 = true;
-    assert_eq!(filter_group_order(&[2, 1, 0], &view, &[], "", &root.parse().unwrap()), [2, 1, 0]);
+    assert_eq!(
+        filter_group_order(&[2, 1, 0], &view, &[], "", &root.parse().unwrap()),
+        [2, 1, 0]
+    );
     let keep = [Some(0), Some(99), None];
     let mut plan = ResultLimits {
         plan: ResultPlanFilter::ProposedTrash,
@@ -364,17 +410,29 @@ fn filter_group_order(
         .copied()
         .filter(|&index| {
             let group = &groups[index];
-            limits.plan.matches(group, keep.get(index).copied().flatten())
+            limits
+                .plan
+                .matches(group, keep.get(index).copied().flatten())
                 && group.size >= limits.size.min
                 && limits.size.max.is_none_or(|max| group.size <= max)
                 && group.files.len() >= limits.min_copies
                 && limits.max_copies.is_none_or(|max| group.files.len() <= max)
-                && ((query.is_empty() && limits.modified_since.is_none() && limits.modified_before.is_none() && limits.folder.is_none())
+                && ((query.is_empty()
+                    && limits.modified_since.is_none()
+                    && limits.modified_before.is_none()
+                    && limits.folder.is_none())
                     || group.files.iter().any(|file| {
-                        limits.folder.is_none_or(|(path, recursive)| file_in_folder(file, path, recursive))
-                            && limits.modified_since.is_none_or(|since| file.modified.is_some_and(|time| time >= since))
-                            && limits.modified_before.is_none_or(|before| file.modified.is_some_and(|time| time < before))
-                            && (query.is_empty() || file.path.to_string_lossy().to_lowercase().contains(&query))
+                        limits
+                            .folder
+                            .is_none_or(|(path, recursive)| file_in_folder(file, path, recursive))
+                            && limits
+                                .modified_since
+                                .is_none_or(|since| file.modified.is_some_and(|time| time >= since))
+                            && limits.modified_before.is_none_or(|before| {
+                                file.modified.is_some_and(|time| time < before)
+                            })
+                            && (query.is_empty()
+                                || file.path.to_string_lossy().to_lowercase().contains(&query))
                     }))
         })
         .collect()
@@ -758,12 +816,18 @@ impl DuplicateReportFormat {
 
     fn render(self, state: &DupState, shown: Option<&[usize]>) -> Result<String, String> {
         match (self, shown) {
-            (Self::Csv, Some(order)) => crate::dedup::plan_csv_for_groups(&state.groups, &state.keep, order),
+            (Self::Csv, Some(order)) => {
+                crate::dedup::plan_csv_for_groups(&state.groups, &state.keep, order)
+            }
             (Self::Csv, None) if state.sort == crate::dedup::GroupSort::Scan => {
                 crate::dedup::plan_csv(&state.groups, &state.keep)
             }
-            (Self::Csv, None) => crate::dedup::plan_csv_in_order(&state.groups, &state.keep, &state.group_order),
-            (Self::Json, Some(order)) => crate::duplicate_report::json_for_shown_groups(state, order),
+            (Self::Csv, None) => {
+                crate::dedup::plan_csv_in_order(&state.groups, &state.keep, &state.group_order)
+            }
+            (Self::Json, Some(order)) => {
+                crate::duplicate_report::json_for_shown_groups(state, order)
+            }
             (Self::Json, None) => crate::duplicate_report::json(state),
         }
     }
@@ -826,7 +890,12 @@ impl App {
                 wake.request_repaint();
             }) {
             Ok(_) => self.duplicate_export_receiver = Some(receiver),
-            Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error.to_string(), false),
+            Err(error) => self.toast(
+                ctx,
+                crate::toasts::ToastKind::Error,
+                error.to_string(),
+                false,
+            ),
         }
     }
 
@@ -1606,7 +1675,9 @@ impl App {
             self.open_external(request, ctx);
         }
         if let Some(paths) = reveal_paths
-            && !self.ws.reveal_grouped_in_background_tabs(self.ws.active, paths)
+            && !self
+                .ws
+                .reveal_grouped_in_background_tabs(self.ws.active, paths)
         {
             self.toast(
                 ctx,
@@ -1656,7 +1727,10 @@ impl App {
                     }
                 }
                 KeepAction::CopyCsv => {
-                    copy_plan = Some(("duplicate CSV plan", DuplicateReportFormat::Csv.render(s, None)));
+                    copy_plan = Some((
+                        "duplicate CSV plan",
+                        DuplicateReportFormat::Csv.render(s, None),
+                    ));
                 }
                 KeepAction::CopyShownCsv => {
                     copy_plan = Some((
@@ -1671,12 +1745,20 @@ impl App {
                     ));
                 }
                 KeepAction::CopyJson => {
-                    copy_plan = Some(("duplicate JSON report", DuplicateReportFormat::Json.render(s, None)));
+                    copy_plan = Some((
+                        "duplicate JSON report",
+                        DuplicateReportFormat::Json.render(s, None),
+                    ));
                 }
                 KeepAction::CopyShownPaths(list) => {
                     copy_plan = Some((
                         "filtered duplicate path list",
-                        crate::dedup::plan_paths_for_groups(&s.groups, &s.keep, &shown_groups, list),
+                        crate::dedup::plan_paths_for_groups(
+                            &s.groups,
+                            &s.keep,
+                            &shown_groups,
+                            list,
+                        ),
                     ));
                 }
                 KeepAction::CopyPaths(list) => {
@@ -1795,7 +1877,10 @@ mod tests {
         let batch = super::duplicate_trash_items(&groups, &keep, [2, 1]);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].path(), std::path::Path::new("/shown/copy"));
-        assert!(matches!(batch[0], crate::ports::TrashBatchItem::CaptureFailed { .. }));
+        assert!(matches!(
+            batch[0],
+            crate::ports::TrashBatchItem::CaptureFailed { .. }
+        ));
     }
 
     #[test]
@@ -1806,8 +1891,14 @@ mod tests {
         };
         let groups = [group(10), group(20), group(30), group(40)];
         let keep = [Some(1), Some(0), None, Some(99)];
-        assert_eq!(super::filtered_trash_totals(&groups, &keep, &[2, 1]), [(2, 40), (2, 20)]);
-        assert_eq!(super::filtered_trash_totals(&groups, &keep, &[]), [(0, 0), (4, 60)]);
+        assert_eq!(
+            super::filtered_trash_totals(&groups, &keep, &[2, 1]),
+            [(2, 40), (2, 20)]
+        );
+        assert_eq!(
+            super::filtered_trash_totals(&groups, &keep, &[]),
+            [(0, 0), (4, 60)]
+        );
     }
 
     #[test]
@@ -1823,9 +1914,21 @@ mod tests {
         ];
         let mut keep = [Some(0), Some(1), Some(0)];
         let folder = std::path::Path::new("/data");
-        super::apply_folder_plan(&groups, &mut keep, folder, false, super::FolderPlanAction::KeepGroups);
+        super::apply_folder_plan(
+            &groups,
+            &mut keep,
+            folder,
+            false,
+            super::FolderPlanAction::KeepGroups,
+        );
         assert_eq!(keep, [None, Some(1), Some(0)]);
-        super::apply_folder_plan(&groups, &mut keep, folder, true, super::FolderPlanAction::KeepGroups);
+        super::apply_folder_plan(
+            &groups,
+            &mut keep,
+            folder,
+            true,
+            super::FolderPlanAction::KeepGroups,
+        );
         assert_eq!(keep, [None, None, Some(0)]);
         assert_eq!(crate::dedup::delete_count(&groups, &keep), 1);
     }
@@ -1844,9 +1947,21 @@ mod tests {
         ];
         let mut keep = [Some(1), Some(0), None];
         let folder = std::path::Path::new("/data");
-        apply_folder_plan(&groups, &mut keep, folder, false, FolderPlanAction::PreferCopy);
+        apply_folder_plan(
+            &groups,
+            &mut keep,
+            folder,
+            false,
+            FolderPlanAction::PreferCopy,
+        );
         assert_eq!(keep, [Some(1), Some(0), None]);
-        apply_folder_plan(&groups, &mut keep, folder, true, FolderPlanAction::PreferCopy);
+        apply_folder_plan(
+            &groups,
+            &mut keep,
+            folder,
+            true,
+            FolderPlanAction::PreferCopy,
+        );
         assert_eq!(keep, [Some(1), Some(1), None]);
     }
 

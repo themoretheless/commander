@@ -301,7 +301,10 @@ impl PathProbeController {
             ProbeStatus::Checking | ProbeStatus::Waiting | ProbeStatus::Busy => {
                 Some(PATH_PROBE_POLL)
             }
-            ProbeStatus::Valid | ProbeStatus::ValidEntry | ProbeStatus::Error(_) | ProbeStatus::WorkerFailed(_) => None,
+            ProbeStatus::Valid
+            | ProbeStatus::ValidEntry
+            | ProbeStatus::Error(_)
+            | ProbeStatus::WorkerFailed(_) => None,
         }
     }
 

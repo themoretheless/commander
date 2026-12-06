@@ -192,7 +192,9 @@ pub(super) fn visit_tar(
             tar_name,
             modified,
         };
-        let content = if let super::SearchContent::Text(options) = search_content && !is_dir {
+        let content = if let super::SearchContent::Text(options) = search_content
+            && !is_dir
+        {
             if !is_regular
                 || size > MAX_MEMBER_TEXT_BYTES
                 || budget.content_bytes.saturating_add(size) > MAX_TOTAL_TEXT_BYTES
@@ -213,10 +215,7 @@ pub(super) fn visit_tar(
                     budget.truncated = true;
                     break;
                 }
-                if result.is_err()
-                    || bytes.len() as u64 != size
-                    || options.rejects(&bytes)
-                {
+                if result.is_err() || bytes.len() as u64 != size || options.rejects(&bytes) {
                     summary.content_skipped += 1;
                     None
                 } else {

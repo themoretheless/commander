@@ -55,7 +55,8 @@ impl ListingColumnPreset {
             format: "commander_column_preset".into(),
             version: 1,
             preset: self.clone(),
-        }).map_err(|error| error.to_string())
+        })
+        .map_err(|error| error.to_string())
     }
 
     pub(crate) fn import(text: &str) -> Result<Self, String> {
@@ -69,7 +70,9 @@ impl ListingColumnPreset {
         }
         let name = document.preset.name.trim();
         if name.chars().count() > 48 || name.chars().any(char::is_control) {
-            return Err("Preset names must be at most 48 characters without control characters".into());
+            return Err(
+                "Preset names must be at most 48 characters without control characters".into(),
+            );
         }
         Ok(Self {
             name: name.to_owned(),
@@ -81,7 +84,12 @@ impl ListingColumnPreset {
         let view = ViewConfig::default().with_listing_columns_from(source);
         match slot {
             Some(preset) => preset.view = view,
-            None => *slot = Some(Self { name: String::new(), view }),
+            None => {
+                *slot = Some(Self {
+                    name: String::new(),
+                    view,
+                })
+            }
         }
     }
 }
@@ -176,7 +184,8 @@ impl ViewConfig {
     }
 
     pub(crate) fn pinned_size(self) -> Option<SortColumn> {
-        self.pinned_size.filter(|column| matches!(column, SortColumn::Size | SortColumn::Allocated))
+        self.pinned_size
+            .filter(|column| matches!(column, SortColumn::Size | SortColumn::Allocated))
     }
 
     pub(crate) fn with_pinned_size(mut self, column: Option<SortColumn>) -> Self {
@@ -186,15 +195,17 @@ impl ViewConfig {
     }
 
     pub(crate) fn size_column(self) -> SortColumn {
-        self.pinned_size().unwrap_or(if self.sort_col == SortColumn::Allocated {
-            SortColumn::Allocated
-        } else {
-            SortColumn::Size
-        })
+        self.pinned_size()
+            .unwrap_or(if self.sort_col == SortColumn::Allocated {
+                SortColumn::Allocated
+            } else {
+                SortColumn::Size
+            })
     }
 
     pub(crate) fn pinned_metadata(self) -> Option<SortColumn> {
-        self.pinned_metadata.filter(|column| column.is_listing_metadata())
+        self.pinned_metadata
+            .filter(|column| column.is_listing_metadata())
     }
 
     pub(crate) fn with_pinned_metadata(mut self, column: Option<SortColumn>) -> Self {
@@ -376,7 +387,8 @@ impl ViewState {
 
     pub(super) fn reset_listing_columns(&mut self) {
         let defaults = ViewConfig::default();
-        self.config = self.config
+        self.config = self
+            .config
             .with_pinned_size(defaults.pinned_size())
             .with_pinned_metadata(defaults.pinned_metadata())
             .with_hidden_name_extensions(defaults.hide_name_extensions())
@@ -394,7 +406,9 @@ impl ViewState {
     }
 
     pub(super) const fn toggle_name_extensions(&mut self) {
-        self.config = self.config.with_hidden_name_extensions(!self.config.hide_name_extensions());
+        self.config = self
+            .config
+            .with_hidden_name_extensions(!self.config.hide_name_extensions());
     }
 
     pub(super) fn set_pinned_size(&mut self, column: Option<SortColumn>) {
@@ -410,7 +424,9 @@ impl ViewState {
     }
 
     pub(super) const fn toggle_absolute_dates(&mut self) {
-        self.config = self.config.with_absolute_dates(!self.config.absolute_dates());
+        self.config = self
+            .config
+            .with_absolute_dates(!self.config.absolute_dates());
     }
 
     pub(super) const fn toggle_case_sensitive_name_sort(&mut self) {
@@ -577,7 +593,9 @@ fn listing_column_preset_exchange_normalizes_layout_and_rejects_invalid_document
     let mut slot = None;
     ListingColumnPreset::save(
         &mut slot,
-        ViewConfig::default().with_sort(SortColumn::Owner, SortOrder::Desc).with_exact_sizes(true),
+        ViewConfig::default()
+            .with_sort(SortColumn::Owner, SortOrder::Desc)
+            .with_exact_sizes(true),
     );
     let mut preset = slot.unwrap();
     preset.name = "Review".into();

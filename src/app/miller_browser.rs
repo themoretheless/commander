@@ -235,19 +235,29 @@ pub(super) fn folder_tab_actions_with_location(
                 #[cfg(test)]
                 ui.ctx().data_mut(|data| {
                     data.insert_temp(
-                        egui::Id::new(("miller-open-menu", &folder, "Open background tab in other pane")),
+                        egui::Id::new((
+                            "miller-open-menu",
+                            &folder,
+                            "Open background tab in other pane",
+                        )),
                         open_background.rect,
                     )
                 });
                 if open_background.clicked() {
-                    *location = Some(FolderLocationAction::OpenBackgroundInOtherPane(folder.clone()));
+                    *location = Some(FolderLocationAction::OpenBackgroundInOtherPane(
+                        folder.clone(),
+                    ));
                     ui.close();
                 }
-                if ui.add_enabled(current, egui::Button::new("Search in this folder")).clicked() {
+                if ui
+                    .add_enabled(current, egui::Button::new("Search in this folder"))
+                    .clicked()
+                {
                     *location = Some(FolderLocationAction::Search(folder.clone()));
                     ui.close();
                 }
-                let find_tabs = ui.add_enabled(current, egui::Button::new("Find tabs for this folder"));
+                let find_tabs =
+                    ui.add_enabled(current, egui::Button::new("Find tabs for this folder"));
                 #[cfg(test)]
                 ui.ctx().data_mut(|data| {
                     data.insert_temp(
@@ -310,7 +320,10 @@ fn visible_name_width(
         rows.filter_map(|row| panel.filtered_get(row))
             .map(|entry| {
                 let name = crate::display_name::visible_controls(&entry.name);
-                fonts.layout_no_wrap(name.into_owned(), font.clone(), egui::Color32::WHITE).size().x
+                fonts
+                    .layout_no_wrap(name.into_owned(), font.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
             })
             .fold(0.0, f32::max)
             .ceil()
@@ -319,21 +332,35 @@ fn visible_name_width(
 }
 
 const WIDTH_KEYS: [egui::Key; 4] = [
-    egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::Home, egui::Key::Enter,
+    egui::Key::ArrowLeft,
+    egui::Key::ArrowRight,
+    egui::Key::Home,
+    egui::Key::Enter,
 ];
 
 pub(super) fn divider_owns_key(ctx: &egui::Context, left: &PanelState, right: &PanelState) -> bool {
     let Some(focused) = ctx.memory(|memory| memory.focused()) else {
         return false;
     };
-    [("left", left), ("right", right)].into_iter().any(|(side, panel)| {
-        panel.preview.is_none()
-            && panel.browser_mode() == crate::panel::BrowserMode::Miller
-            && std::iter::once(&panel.current_path)
-                .chain(panel.miller.columns.iter().map(|column| &column.current_path))
-                .any(|path| focused == egui::Id::new(("miller-divider", side, path)))
-    }) && ctx.input(|input| input.modifiers == egui::Modifiers::NONE
-        && WIDTH_KEYS.into_iter().any(|key| input.key_pressed(key)))
+    [("left", left), ("right", right)]
+        .into_iter()
+        .any(|(side, panel)| {
+            panel.preview.is_none()
+                && panel.browser_mode() == crate::panel::BrowserMode::Miller
+                && std::iter::once(&panel.current_path)
+                    .chain(
+                        panel
+                            .miller
+                            .columns
+                            .iter()
+                            .map(|column| &column.current_path),
+                    )
+                    .any(|path| focused == egui::Id::new(("miller-divider", side, path)))
+        })
+        && ctx.input(|input| {
+            input.modifiers == egui::Modifiers::NONE
+                && WIDTH_KEYS.into_iter().any(|key| input.key_pressed(key))
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -358,10 +385,16 @@ fn column_divider(
             Sense::click_and_drag(),
         )
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-        .on_hover_text("Drag or use Left/Right to resize. Enter fits visible names; Home resets this width.");
-    response.widget_info(|| egui::WidgetInfo::labeled(
-        egui::WidgetType::Button, true, format!("Column width for {}", path.display()),
-    ));
+        .on_hover_text(
+            "Drag or use Left/Right to resize. Enter fits visible names; Home resets this width.",
+        );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Column width for {}", path.display()),
+        )
+    });
     let stroke = if response.hovered() || response.dragged() || response.has_focus() {
         egui::Stroke::new(2.0, ui.visuals().selection.stroke.color)
     } else {
@@ -396,14 +429,26 @@ fn column_divider(
         );
     }
     if response.has_focus() {
-        ui.memory_mut(|memory| memory.set_focus_lock_filter(
-            response.id,
-            egui::EventFilter { horizontal_arrows: true, ..Default::default() },
-        ));
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
     }
-    let key = response.has_focus().then(|| ui.input_mut(|input| {
-        WIDTH_KEYS.into_iter().find(|&key| input.consume_key(egui::Modifiers::NONE, key))
-    })).flatten();
+    let key = response
+        .has_focus()
+        .then(|| {
+            ui.input_mut(|input| {
+                WIDTH_KEYS
+                    .into_iter()
+                    .find(|&key| input.consume_key(egui::Modifiers::NONE, key))
+            })
+        })
+        .flatten();
     let mut fit = key == Some(egui::Key::Enter);
     let mut reset = key == Some(egui::Key::Home);
     response.context_menu(|ui| {
@@ -650,7 +695,10 @@ mod tests {
             let mut input = egui::RawInput::default();
             if let Some(key) = key {
                 input.events.push(egui::Event::Key {
-                    key, physical_key: None, pressed: true, repeat: false,
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
                     modifiers: egui::Modifiers::NONE,
                 });
             }
@@ -663,9 +711,14 @@ mod tests {
                     assert!(divider_owns_key(ui.ctx(), &panel, &panel));
                 }
                 column_divider(
-                    ui, &mut panel, &path,
+                    ui,
+                    &mut panel,
+                    &path,
                     egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 200.0)),
-                    width, 8.0, "left", |_, _| 300.0,
+                    width,
+                    8.0,
+                    "left",
+                    |_, _| 300.0,
                 );
             }));
             assert_eq!(panel.miller_column_width(&path, 220.0), expected);
@@ -1348,7 +1401,10 @@ mod collapsed_crumb_tests {
             }
             if action == Some("Open in other pane") {
                 assert!(request.is_none());
-                assert_eq!(location, Some(FolderLocationAction::OpenInOtherPane("/a".into())));
+                assert_eq!(
+                    location,
+                    Some(FolderLocationAction::OpenInOtherPane("/a".into()))
+                );
                 continue;
             }
             if action == Some("Open background tab in other pane") {

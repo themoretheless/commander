@@ -1932,7 +1932,6 @@ fn decode_timeout_keeps_the_permit_until_the_decoder_returns() {
     .is_ok()));
 }
 
-
 #[test]
 fn text_preview_uses_search_encoding_for_the_same_file() {
     let tmp = crate::testutil::TempDir::new();
@@ -1951,6 +1950,7 @@ fn text_preview_uses_search_encoding_for_the_same_file() {
         encoding: crate::search_text::SearchEncoding::parse("sjis").unwrap(),
         include_binary: false,
     });
-    let text = super::TextPreviewProvider::read(&provider, &request, &fingerprint, &|| false).unwrap();
+    let text =
+        super::TextPreviewProvider::read(&provider, &request, &fingerprint, &|| false).unwrap();
     assert_eq!(text.as_ref(), "first\n日本語\n");
 }

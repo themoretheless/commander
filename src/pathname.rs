@@ -560,10 +560,23 @@ mod tests {
     }
     #[test]
     fn windows_file_url_tail_preserves_ordinary_names_and_refuses_devices() {
-        for path in ["", "/My Project #1/Отчёты", r"\data\.config", "COM10/report"] {
+        for path in [
+            "",
+            "/My Project #1/Отчёты",
+            r"\data\.config",
+            "COM10/report",
+        ] {
             assert!(windows_file_url_tail_is_valid(path), "{path:?}");
         }
-        for path in ["folder./child", "folder /child", " NUL", "aux.txt", "COM¹/file", "data:stream", "a/../b"] {
+        for path in [
+            "folder./child",
+            "folder /child",
+            " NUL",
+            "aux.txt",
+            "COM¹/file",
+            "data:stream",
+            "a/../b",
+        ] {
             assert!(!windows_file_url_tail_is_valid(path), "{path:?}");
         }
     }

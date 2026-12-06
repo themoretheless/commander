@@ -157,17 +157,23 @@ fn folder_tab_button(
     };
     let close_slot = egui::Id::new("folder-tab-close-slot");
     let tab = button
-        .right_text(egui::Atom::custom(close_slot, egui::vec2(TAB_CLOSE_WIDTH, 16.0)))
+        .right_text(egui::Atom::custom(
+            close_slot,
+            egui::vec2(TAB_CLOSE_WIDTH, 16.0),
+        ))
         .atom_ui(ui);
     let Some(close_rect) = tab.rect(close_slot) else {
         return (tab.response, false);
     };
     let close = ui.interact(close_rect, tab.id.with("close"), egui::Sense::click());
     let label = format!("Close folder tab: {name}");
-    close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, close.enabled(), &label));
+    close.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, close.enabled(), &label)
+    });
     let visuals = ui.style().interact(&close);
     if close.hovered() || close.has_focus() {
-        ui.painter().rect_filled(close.rect.shrink(1.0), 3.0, visuals.bg_fill);
+        ui.painter()
+            .rect_filled(close.rect.shrink(1.0), 3.0, visuals.bg_fill);
     }
     ui.painter().text(
         close.rect.center(),
@@ -1242,7 +1248,10 @@ impl App {
             return false;
         }
         if let Some((index, path, point)) = open_return_point {
-            if self.ws.open_tab_return_point_in_background(side, index, revision, &path, point) {
+            if self
+                .ws
+                .open_tab_return_point_in_background(side, index, revision, &path, point)
+            {
                 ui.ctx().request_repaint();
             }
             return false;
@@ -1284,12 +1293,17 @@ impl App {
             if self.ws.tab_revision() != revision {
                 return false;
             }
-            let targets = self.ws.tab_choices().into_iter().filter(|entry| {
-                entry.side == side
-                    && entry.index != index
-                    && entry.path == snapshot.entries[index].path
-                    && !entry.protected
-            }).collect::<Vec<_>>();
+            let targets = self
+                .ws
+                .tab_choices()
+                .into_iter()
+                .filter(|entry| {
+                    entry.side == side
+                        && entry.index != index
+                        && entry.path == snapshot.entries[index].path
+                        && !entry.protected
+                })
+                .collect::<Vec<_>>();
             if let Some((_, changed)) = self.ws.close_captured_tabs(&targets) {
                 let visible_changed = changed[usize::from(side == ActivePanel::Right)];
                 self.ui.cancel_context_menu();
@@ -1718,7 +1732,10 @@ mod closed_menu_tests {
         let frame = |events| {
             let mut result = None;
             crate::testutil::discard_egui_output(ctx.run_ui(
-                egui::RawInput { events, ..Default::default() },
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
                 |ui| {
                     let button = egui::Button::selectable(false, "Folder")
                         .sense(egui::Sense::CLICK | egui::Sense::DRAG);
@@ -1728,7 +1745,11 @@ mod closed_menu_tests {
             result.take().unwrap()
         };
         let (tab, _) = frame(vec![]);
-        let pos = ctx.read_response(tab.id.with("close")).unwrap().rect.center();
+        let pos = ctx
+            .read_response(tab.id.with("close"))
+            .unwrap()
+            .rect
+            .center();
         frame(vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             let (tab, closed) = frame(vec![egui::Event::PointerButton {
@@ -1752,7 +1773,11 @@ mod closed_menu_tests {
             pane.horizontal_wrapped(|ui| {
                 let _ = ui.button("+");
                 let strip = show_folder_tab_strip(ui, ActivePanel::Left, true, |ui| {
-                    for title in ["Project notes", "Reference photos", "A very long folder name that needs to be clipped"] {
+                    for title in [
+                        "Project notes",
+                        "Reference photos",
+                        "A very long folder name that needs to be clipped",
+                    ] {
                         tabs.push(ui.add(egui::Button::new(title).truncate()).rect);
                     }
                 });
@@ -1768,9 +1793,8 @@ mod closed_menu_tests {
     fn single_folder_tab_bar_stays_available_during_drag_and_history_access() {
         let ctx = egui::Context::default();
         let side = ActivePanel::Left;
-        let visible = |side, hide, count, dragging| {
-            folder_tab_bar_visible(&ctx, side, hide, count, dragging)
-        };
+        let visible =
+            |side, hide, count, dragging| folder_tab_bar_visible(&ctx, side, hide, count, dragging);
         assert!(visible(side, false, 1, false));
         assert!(!visible(side, true, 1, false));
         assert!(visible(side, true, 2, false));
@@ -1952,7 +1976,10 @@ mod closed_menu_tests {
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         assert_eq!(indices, [2, 0]);
-        assert_eq!(matching_closed_tabs(&snapshot, "copy", Some(&folder)).count(), 0);
+        assert_eq!(
+            matching_closed_tabs(&snapshot, "copy", Some(&folder)).count(),
+            0
+        );
     }
 }
 

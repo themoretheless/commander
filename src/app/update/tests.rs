@@ -73,7 +73,8 @@ fn bottom_tab_bar_reserves_only_its_rendered_height() {
                     .response
                     .rect;
                 false
-            }).unwrap();
+            })
+            .unwrap();
             assert!((footer_rect.bottom() - viewport.bottom()).abs() < 1.0);
             assert!(body.clip_rect().bottom() < footer_rect.top());
             assert_eq!(body.clip_rect().top(), viewport.top());

@@ -58,7 +58,10 @@ pub enum DatePosition {
     #[default]
     Prefix,
     Suffix,
-    Insert { offset: usize, from_end: bool },
+    Insert {
+        offset: usize,
+        from_end: bool,
+    },
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DateSource {
@@ -713,7 +716,15 @@ pub fn plan_batch_rename_with_dates(
     folding: crate::rename_order::NameFolding,
     modified: &HashMap<String, std::time::SystemTime>,
 ) -> Vec<RenamePlan> {
-    plan_batch_rename_in_folder(names, existing, rule, dirs, folding, RenameTimestamps::PerName(modified), RenameFolder::default())
+    plan_batch_rename_in_folder(
+        names,
+        existing,
+        rule,
+        dirs,
+        folding,
+        RenameTimestamps::PerName(modified),
+        RenameFolder::default(),
+    )
 }
 pub enum RenameTimestamps<'a> {
     PerName(&'a HashMap<String, std::time::SystemTime>),
@@ -754,7 +765,11 @@ pub(crate) fn plan_batch_rename_in_folder(
         _ => None,
     };
     let invalid_rule = name_list_error(rule, names.len()).is_some()
-        || rule.batch_label.as_ref().and_then(BatchLabel::error).is_some();
+        || rule
+            .batch_label
+            .as_ref()
+            .and_then(BatchLabel::error)
+            .is_some();
     let listed = rule
         .name_list
         .as_deref()
@@ -774,7 +789,9 @@ pub(crate) fn plan_batch_rename_in_folder(
         .map(|(index, name)| {
             let counter_index = if group_counters {
                 let model = folder.camera_models.and_then(|models| models.get(name));
-                let next = camera_counters.entry(model.map(|name| name.to_lowercase())).or_insert(0);
+                let next = camera_counters
+                    .entry(model.map(|name| name.to_lowercase()))
+                    .or_insert(0);
                 let current = *next;
                 *next += 1;
                 current

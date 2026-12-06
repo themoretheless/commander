@@ -116,7 +116,10 @@ impl BoundDirectory {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { root, directory: unsafe { File::from_raw_fd(fd) } })
+            Ok(Self {
+                root,
+                directory: unsafe { File::from_raw_fd(fd) },
+            })
         }
         #[cfg(not(unix))]
         {
@@ -135,7 +138,10 @@ impl BoundDirectory {
         {
             relative_name(name)?;
             match std::fs::symlink_metadata(self.root.join(name)) {
-                Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists")),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                )),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error),
             }
@@ -160,7 +166,10 @@ impl BoundDirectory {
             drop(unsafe { File::from_raw_fd(fd) });
         }
         #[cfg(not(unix))]
-        OpenOptions::new().write(true).create_new(true).open(self.root.join(name))?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.root.join(name))?;
         Ok(())
     }
 

@@ -2828,15 +2828,18 @@ fn panel_filter_converts_to_smart_folder_query() {
     );
 }
 
-
 #[test]
 fn search_path_globs_anchor_to_the_root_and_round_trip_quoted_patterns() {
     let root = Path::new("/scope");
     let query = Query::parse(
         r#"case:smart pathglob:"Team files/**/*.txt" notpathglob:**/draft?.txt"#,
         MatchMode::Exact,
-    ).unwrap();
-    assert_eq!(Query::parse(&query.to_expression(), MatchMode::Exact).unwrap(), query);
+    )
+    .unwrap();
+    assert_eq!(
+        Query::parse(&query.to_expression(), MatchMode::Exact).unwrap(),
+        query
+    );
     assert!(query.case_sensitive());
     let direct = compile_search_path_mask("*.txt", false).unwrap();
     assert!(direct.matches_path(Path::new("/scope/REPORT.TXT"), root));
@@ -2846,9 +2849,16 @@ fn search_path_globs_anchor_to_the_root_and_round_trip_quoted_patterns() {
     assert!(recursive.matches_path(Path::new("/scope/sub/report.txt"), root));
     assert!(!recursive.matches_path(Path::new("/outside/report.txt"), root));
     assert!(Query::parse("pathglob:../*.txt", MatchMode::Exact).is_err());
-    let folded = Query::parse("case:smart name:report ipathglob:**/REPORT.TXT notipathglob:**/OLD/**", MatchMode::Exact).unwrap();
+    let folded = Query::parse(
+        "case:smart name:report ipathglob:**/REPORT.TXT notipathglob:**/OLD/**",
+        MatchMode::Exact,
+    )
+    .unwrap();
     assert!(!folded.case_sensitive());
-    assert_eq!(Query::parse(&folded.to_expression(), MatchMode::Exact).unwrap(), folded);
+    assert_eq!(
+        Query::parse(&folded.to_expression(), MatchMode::Exact).unwrap(),
+        folded
+    );
 }
 
 #[test]
@@ -2856,16 +2866,28 @@ fn search_date_accepts_signed_unix_seconds_and_rejects_invalid_values() {
     use std::time::{Duration, UNIX_EPOCH};
 
     assert_eq!(parse_search_time("@0").unwrap(), UNIX_EPOCH);
-    assert_eq!(parse_search_time("@-1").unwrap(), UNIX_EPOCH - Duration::from_secs(1));
-    assert_eq!(parse_search_time("@1").unwrap(), UNIX_EPOCH + Duration::from_secs(1));
+    assert_eq!(
+        parse_search_time("@-1").unwrap(),
+        UNIX_EPOCH - Duration::from_secs(1)
+    );
+    assert_eq!(
+        parse_search_time("@1").unwrap(),
+        UNIX_EPOCH + Duration::from_secs(1)
+    );
     for value in ["@", "@1.5", "@9223372036854775808", "@yesterday"] {
         assert!(Query::parse(&format!("after:{value}"), MatchMode::Exact).is_err());
     }
     let query = Query::parse(
         "after:@-1 before:@1 accessed-after:@0 created-before:@1 changed-after:@0",
         MatchMode::Exact,
-    ).unwrap();
-    assert_eq!(Query::parse(&query.to_expression(), MatchMode::Exact).unwrap().predicates, query.predicates);
+    )
+    .unwrap();
+    assert_eq!(
+        Query::parse(&query.to_expression(), MatchMode::Exact)
+            .unwrap()
+            .predicates,
+        query.predicates
+    );
 }
 
 #[test]
@@ -2874,13 +2896,20 @@ fn compound_age_durations_roundtrip_as_exact_seconds() {
         let query = Query::parse(input, MatchMode::Exact).unwrap();
         assert_eq!(query.to_expression(), "age:<=9000s");
         assert_eq!(
-            Query::parse(&query.to_expression(), MatchMode::Exact).unwrap().predicates,
+            Query::parse(&query.to_expression(), MatchMode::Exact)
+                .unwrap()
+                .predicates,
             query.predicates,
         );
     }
     let query = Query::parse("age:>1w2d3h", MatchMode::Exact).unwrap();
     assert_eq!(query.to_expression(), "age:>788400s");
-    for input in ["age:2h30", "age:2h+30m", "age:18446744073709551615s1s", "age:1h2fortnights"] {
+    for input in [
+        "age:2h30",
+        "age:2h+30m",
+        "age:18446744073709551615s1s",
+        "age:1h2fortnights",
+    ] {
         assert!(Query::parse(input, MatchMode::Exact).is_err(), "{input}");
     }
 }
@@ -2897,8 +2926,16 @@ fn owner_query_combines_user_and_group_and_preserves_negation() {
 #[test]
 fn owner_query_resolves_native_account_names() {
     assert_eq!(
-        Query::parse("owner:root:!20", MatchMode::Exact).unwrap().to_expression(),
+        Query::parse("owner:root:!20", MatchMode::Exact)
+            .unwrap()
+            .to_expression(),
         "uid:0 gid:!20",
     );
-    assert!(Query::parse("owner:__commander_nonexistent_account_231__", MatchMode::Exact).is_err());
+    assert!(
+        Query::parse(
+            "owner:__commander_nonexistent_account_231__",
+            MatchMode::Exact
+        )
+        .is_err()
+    );
 }

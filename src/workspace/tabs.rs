@@ -8,7 +8,9 @@ pub const MAX_TABS: usize = 8;
 pub const MAX_CLOSED_TABS: usize = 8;
 
 fn grouped_reveal_parent(target: &std::path::Path) -> Option<&std::path::Path> {
-    target.parent().filter(|_| target.is_absolute() && target.file_name().is_some())
+    target
+        .parent()
+        .filter(|_| target.is_absolute() && target.file_name().is_some())
 }
 
 pub(crate) fn grouped_reveal_tab_count<'a>(
@@ -187,7 +189,10 @@ impl SavedTab {
             path: panel.current_path.clone(),
             pinned_path: panel.tab_pinned_path.clone(),
             return_point: ((panel.return_point != panel.current_path
-                || panel.tab_pinned_path.as_ref().is_some_and(|path| path != &panel.current_path))
+                || panel
+                    .tab_pinned_path
+                    .as_ref()
+                    .is_some_and(|path| path != &panel.current_path))
                 && pinned_path::valid(&panel.return_point))
             .then(|| panel.return_point.clone()),
             title: panel.tab_title.clone(),
@@ -444,7 +449,10 @@ impl Workspace {
         for panel in tabs.slots.iter_mut().flatten() {
             panel.copy_listing_columns_from(view);
         }
-        self.notice(format!("Applied file list columns preset {} to all tabs in the pane", slot + 1));
+        self.notice(format!(
+            "Applied file list columns preset {} to all tabs in the pane",
+            slot + 1
+        ));
     }
 
     pub(crate) fn apply_profile_tab_layout(
@@ -513,7 +521,8 @@ impl Workspace {
                     protected: p.tab_close_protected,
                     full_path_label: p.tab_full_path_label,
                     pin: p.tab_pinned_path.clone(),
-                    return_point: (p.return_point != p.current_path).then(|| p.return_point.clone()),
+                    return_point: (p.return_point != p.current_path)
+                        .then(|| p.return_point.clone()),
                 });
             }
         }
@@ -1035,8 +1044,7 @@ impl Workspace {
             .into_iter()
             .map(|path| Some(PanelState::new_with_view(path, config)))
             .collect::<Vec<_>>();
-        tabs.slots
-            .splice(index..index, prepared);
+        tabs.slots.splice(index..index, prepared);
         self.tab_revision = self.tab_revision.wrapping_add(1);
         *self.command_capabilities.borrow_mut() = None;
         Ok(count)
@@ -1165,13 +1173,14 @@ impl Workspace {
         if panel.current_path != owner
             || panel.entries_gen() != generation
             || panel.browser_mode() != crate::panel::BrowserMode::Miller
-            || (folder != owner && !panel.miller.columns.iter().any(|column| {
-                column.current_path == folder
-                    || column
-                        .entries()
-                        .iter()
-                        .any(|entry| entry.is_dir && entry.path == folder)
-            }))
+            || (folder != owner
+                && !panel.miller.columns.iter().any(|column| {
+                    column.current_path == folder
+                        || column
+                            .entries()
+                            .iter()
+                            .any(|entry| entry.is_dir && entry.path == folder)
+                }))
         {
             return false;
         }
@@ -1706,7 +1715,11 @@ impl Workspace {
         Some((removed, visible_changed))
     }
 
-    pub(crate) fn reopen_last_closed_tab_group(&mut self, counts: [usize; 2], revision: u64) -> bool {
+    pub(crate) fn reopen_last_closed_tab_group(
+        &mut self,
+        counts: [usize; 2],
+        revision: u64,
+    ) -> bool {
         let sides = [ActivePanel::Left, ActivePanel::Right];
         if self.tab_revision() != revision
             || !self.tabs_can_change()

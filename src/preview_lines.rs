@@ -275,7 +275,11 @@ fn normalize_source_line_endings(content: &str) -> Option<Arc<str>> {
             *byte = b'\n';
         }
     }
-    Some(String::from_utf8(normalized).expect("ASCII substitutions preserve UTF-8").into())
+    Some(
+        String::from_utf8(normalized)
+            .expect("ASCII substitutions preserve UTF-8")
+            .into(),
+    )
 }
 
 fn line_range(content: &str, first: usize, last: usize) -> std::ops::Range<usize> {

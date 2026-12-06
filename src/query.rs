@@ -14,10 +14,10 @@ use std::time::SystemTime;
 mod patterns;
 pub use patterns::*;
 mod literals;
-use literals::*;
 pub(crate) use literals::parse_age_seconds;
 #[cfg(any(unix, test))]
 pub(crate) use literals::parse_owner;
+use literals::*;
 pub use literals::{format_bytes, parse_allocated, parse_bytes, parse_depth, parse_size};
 
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -286,7 +286,10 @@ pub enum Predicate {
         #[serde(default)]
         full: bool,
     },
-    PathExact { path: String, exclude: bool },
+    PathExact {
+        path: String,
+        exclude: bool,
+    },
     PathExactAny(Vec<String>),
     ExcludeGlob(String),
     ExcludeFileGlob(String),
@@ -301,7 +304,10 @@ pub enum Predicate {
     OnlyExtension(String),
     ExcludeExtensionSuffix(String),
     PathContains(String),
-    FullPath { pattern: String, exclude: bool },
+    FullPath {
+        pattern: String,
+        exclude: bool,
+    },
     PathExcludes(String),
     /// Exact lexical immediate parent; independent of text matching mode.
     Parent(String),
@@ -318,10 +324,23 @@ pub enum Predicate {
     ContentLineExcludes(String),
     ContentLineRegex(String),
     ContentLineRegexExcludes(String),
-    ContentLineMismatch { value: String, regex: bool },
-    MinMatchingLines { minimum: usize, pattern: String },
-    MaxMatchingLines { maximum: usize, pattern: String },
-    MatchingLineRange { minimum: usize, maximum: usize, pattern: String },
+    ContentLineMismatch {
+        value: String,
+        regex: bool,
+    },
+    MinMatchingLines {
+        minimum: usize,
+        pattern: String,
+    },
+    MaxMatchingLines {
+        maximum: usize,
+        pattern: String,
+    },
+    MatchingLineRange {
+        minimum: usize,
+        maximum: usize,
+        pattern: String,
+    },
     SearchArchives(bool),
     GitIgnore(bool),
     IgnoreFiles(bool),
@@ -566,7 +585,11 @@ impl Predicate {
             Self::NameExcludes(value) => format!("notname:{value}"),
             Self::PathExcludes(value) => format!("notpath:{value}"),
             Self::PathExact { path, exclude } => {
-                let field = if *exclude { "notpathexact" } else { "pathexact" };
+                let field = if *exclude {
+                    "notpathexact"
+                } else {
+                    "pathexact"
+                };
                 format!("{field}:{path}")
             }
             Self::NameContains(value) => format!("name:{value}"),
@@ -577,7 +600,12 @@ impl Predicate {
             Self::ExcludeDirGlob(value) => format!("excludedir:{value}"),
             Self::ExcludeMarkedDir(value) => format!("ignore-contain:{value}"),
             Self::NameGlob(value) => format!("glob:{value}"),
-            Self::PathGlob { pattern, exclude, ignore_case, full } => {
+            Self::PathGlob {
+                pattern,
+                exclude,
+                ignore_case,
+                full,
+            } => {
                 let field = path_glob_field(*exclude, *ignore_case, *full);
                 format!("{field}:{pattern}")
             }
@@ -620,13 +648,25 @@ impl Predicate {
             Self::ContentLineExcludes(value) => format!("notcontentline:{value}"),
             Self::ContentLineRegex(value) => format!("contentlineregex:{value}"),
             Self::ContentLineRegexExcludes(value) => format!("notcontentlineregex:{value}"),
-            Self::MinMatchingLines { minimum, pattern } => format!("minlineregex:{minimum} {pattern}"),
-            Self::MaxMatchingLines { maximum, pattern } => format!("maxlineregex:{maximum} {pattern}"),
-            Self::MatchingLineRange { minimum, maximum, pattern } => {
+            Self::MinMatchingLines { minimum, pattern } => {
+                format!("minlineregex:{minimum} {pattern}")
+            }
+            Self::MaxMatchingLines { maximum, pattern } => {
+                format!("maxlineregex:{maximum} {pattern}")
+            }
+            Self::MatchingLineRange {
+                minimum,
+                maximum,
+                pattern,
+            } => {
                 format!("lineregexcount:{minimum}..{maximum} {pattern}")
             }
             Self::ContentLineMismatch { value, regex } => {
-                let field = if *regex { "mismatchlineregex" } else { "mismatchline" };
+                let field = if *regex {
+                    "mismatchlineregex"
+                } else {
+                    "mismatchline"
+                };
                 format!("{field}:{value}")
             }
             Self::ContentWord(value) => format!("contentword:{value}"),
@@ -639,16 +679,38 @@ impl Predicate {
             Self::SearchArchives(enabled) => {
                 format!("archives:{}", if *enabled { "on" } else { "off" })
             }
-            Self::GitIgnore(enabled) => format!("gitignore:{}", if *enabled { "on" } else { "off" }),
+            Self::GitIgnore(enabled) => {
+                format!("gitignore:{}", if *enabled { "on" } else { "off" })
+            }
             Self::IgnoreFiles(enabled) => format!("ignore:{}", if *enabled { "on" } else { "off" }),
-            Self::BypassIgnoreFiles(enabled) => format!("ignore-bypass:{}", if *enabled { "on" } else { "off" }),
-            Self::IgnoreFileScope(scope, enabled) => format!("{}:{}", scope.query_field(), if *enabled { "on" } else { "off" }),
-            Self::LocalIgnore(source, enabled) => format!("{}:{}", source.query_field(), if *enabled { "on" } else { "off" }),
-            Self::IgnoreParents(enabled) => format!("ignore-parents:{}", if *enabled { "on" } else { "off" }),
-            Self::GitGlobalIgnore(enabled) => format!("git-global:{}", if *enabled { "on" } else { "off" }),
-            Self::GitRepositoryExclude(enabled) => format!("git-exclude:{}", if *enabled { "on" } else { "off" }),
-            Self::GitRequiredForIgnore(enabled) => format!("git-required:{}", if *enabled { "on" } else { "off" }),
-            Self::IgnoreRulesCaseInsensitive(enabled) => format!("ignore-case:{}", if *enabled { "on" } else { "off" }),
+            Self::BypassIgnoreFiles(enabled) => {
+                format!("ignore-bypass:{}", if *enabled { "on" } else { "off" })
+            }
+            Self::IgnoreFileScope(scope, enabled) => format!(
+                "{}:{}",
+                scope.query_field(),
+                if *enabled { "on" } else { "off" }
+            ),
+            Self::LocalIgnore(source, enabled) => format!(
+                "{}:{}",
+                source.query_field(),
+                if *enabled { "on" } else { "off" }
+            ),
+            Self::IgnoreParents(enabled) => {
+                format!("ignore-parents:{}", if *enabled { "on" } else { "off" })
+            }
+            Self::GitGlobalIgnore(enabled) => {
+                format!("git-global:{}", if *enabled { "on" } else { "off" })
+            }
+            Self::GitRepositoryExclude(enabled) => {
+                format!("git-exclude:{}", if *enabled { "on" } else { "off" })
+            }
+            Self::GitRequiredForIgnore(enabled) => {
+                format!("git-required:{}", if *enabled { "on" } else { "off" })
+            }
+            Self::IgnoreRulesCaseInsensitive(enabled) => {
+                format!("ignore-case:{}", if *enabled { "on" } else { "off" })
+            }
             Self::IgnoreFile(path) => format!("ignore-file:{path}"),
             Self::Hidden(mode) => format!("hidden:{}", mode.label()),
             Self::SmartCase => "case:smart".to_string(),
@@ -725,7 +787,12 @@ impl Predicate {
             Self::ExcludeDirGlob(value) => format!("excludedir:{}", quote_if_needed(value)),
             Self::ExcludeMarkedDir(value) => format!("ignore-contain:{}", quote_if_needed(value)),
             Self::NameGlob(value) => format!("glob:{}", quote_if_needed(value)),
-            Self::PathGlob { pattern, exclude, ignore_case, full } => {
+            Self::PathGlob {
+                pattern,
+                exclude,
+                ignore_case,
+                full,
+            } => {
                 let field = path_glob_field(*exclude, *ignore_case, *full);
                 format!("{field}:{}", quote_if_needed(pattern))
             }
@@ -739,7 +806,11 @@ impl Predicate {
             Self::NameExcludes(value) => format!("notname:{}", quote_if_needed(value)),
             Self::PathExcludes(value) => format!("notpath:{}", quote_if_needed(value)),
             Self::PathExact { path, exclude } => {
-                let field = if *exclude { "notpathexact" } else { "pathexact" };
+                let field = if *exclude {
+                    "notpathexact"
+                } else {
+                    "pathexact"
+                };
                 format!("{field}:{}", quote_if_needed(path))
             }
             Self::PathContains(value) => format!("path:{}", quote_if_needed(value)),
@@ -751,10 +822,14 @@ impl Predicate {
             Self::ContentExcludes(value) => format!("notcontent:{}", quote_if_needed(value)),
             Self::ContentContains(value) => format!("content:{}", quote_if_needed(value)),
             Self::ContentRegex(value) => format!("contentregex:{}", quote_if_needed(value)),
-            Self::ContentRegexExcludes(value) => format!("notcontentregex:{}", quote_if_needed(value)),
-            Self::PathExactAny(values) => values.iter()
+            Self::ContentRegexExcludes(value) => {
+                format!("notcontentregex:{}", quote_if_needed(value))
+            }
+            Self::PathExactAny(values) => values
+                .iter()
                 .map(|value| format!("anypathexact:{}", quote_if_needed(value)))
-                .collect::<Vec<_>>().join(" "),
+                .collect::<Vec<_>>()
+                .join(" "),
             Self::NameExactAny(values) => values
                 .iter()
                 .map(|value| format!("anynameexact:{}", quote_if_needed(value)))
@@ -782,17 +857,34 @@ impl Predicate {
             Self::ContentWordRegexExcludes(value) => {
                 format!("notcontentwordregex:{}", quote_if_needed(value))
             }
-            Self::MatchingLineRange { minimum, maximum, pattern } => {
-                format!("lineregexcount:{}", quote_if_needed(&format!("{minimum}..{maximum} {pattern}")))
+            Self::MatchingLineRange {
+                minimum,
+                maximum,
+                pattern,
+            } => {
+                format!(
+                    "lineregexcount:{}",
+                    quote_if_needed(&format!("{minimum}..{maximum} {pattern}"))
+                )
             }
             Self::MaxMatchingLines { maximum, pattern } => {
-                format!("maxlineregex:{}", quote_if_needed(&format!("{maximum} {pattern}")))
+                format!(
+                    "maxlineregex:{}",
+                    quote_if_needed(&format!("{maximum} {pattern}"))
+                )
             }
             Self::MinMatchingLines { minimum, pattern } => {
-                format!("minlineregex:{}", quote_if_needed(&format!("{minimum} {pattern}")))
+                format!(
+                    "minlineregex:{}",
+                    quote_if_needed(&format!("{minimum} {pattern}"))
+                )
             }
             Self::ContentLineMismatch { value, regex } => {
-                let field = if *regex { "mismatchlineregex" } else { "mismatchline" };
+                let field = if *regex {
+                    "mismatchlineregex"
+                } else {
+                    "mismatchline"
+                };
                 format!("{field}:{}", quote_if_needed(value))
             }
             Self::ContentWord(value) => format!("contentword:{}", quote_if_needed(value)),
@@ -805,16 +897,38 @@ impl Predicate {
             Self::SearchArchives(enabled) => {
                 format!("archives:{}", if *enabled { "on" } else { "off" })
             }
-            Self::GitIgnore(enabled) => format!("gitignore:{}", if *enabled { "on" } else { "off" }),
+            Self::GitIgnore(enabled) => {
+                format!("gitignore:{}", if *enabled { "on" } else { "off" })
+            }
             Self::IgnoreFiles(enabled) => format!("ignore:{}", if *enabled { "on" } else { "off" }),
-            Self::BypassIgnoreFiles(enabled) => format!("ignore-bypass:{}", if *enabled { "on" } else { "off" }),
-            Self::IgnoreFileScope(scope, enabled) => format!("{}:{}", scope.query_field(), if *enabled { "on" } else { "off" }),
-            Self::LocalIgnore(source, enabled) => format!("{}:{}", source.query_field(), if *enabled { "on" } else { "off" }),
-            Self::IgnoreParents(enabled) => format!("ignore-parents:{}", if *enabled { "on" } else { "off" }),
-            Self::GitGlobalIgnore(enabled) => format!("git-global:{}", if *enabled { "on" } else { "off" }),
-            Self::GitRepositoryExclude(enabled) => format!("git-exclude:{}", if *enabled { "on" } else { "off" }),
-            Self::GitRequiredForIgnore(enabled) => format!("git-required:{}", if *enabled { "on" } else { "off" }),
-            Self::IgnoreRulesCaseInsensitive(enabled) => format!("ignore-case:{}", if *enabled { "on" } else { "off" }),
+            Self::BypassIgnoreFiles(enabled) => {
+                format!("ignore-bypass:{}", if *enabled { "on" } else { "off" })
+            }
+            Self::IgnoreFileScope(scope, enabled) => format!(
+                "{}:{}",
+                scope.query_field(),
+                if *enabled { "on" } else { "off" }
+            ),
+            Self::LocalIgnore(source, enabled) => format!(
+                "{}:{}",
+                source.query_field(),
+                if *enabled { "on" } else { "off" }
+            ),
+            Self::IgnoreParents(enabled) => {
+                format!("ignore-parents:{}", if *enabled { "on" } else { "off" })
+            }
+            Self::GitGlobalIgnore(enabled) => {
+                format!("git-global:{}", if *enabled { "on" } else { "off" })
+            }
+            Self::GitRepositoryExclude(enabled) => {
+                format!("git-exclude:{}", if *enabled { "on" } else { "off" })
+            }
+            Self::GitRequiredForIgnore(enabled) => {
+                format!("git-required:{}", if *enabled { "on" } else { "off" })
+            }
+            Self::IgnoreRulesCaseInsensitive(enabled) => {
+                format!("ignore-case:{}", if *enabled { "on" } else { "off" })
+            }
             Self::IgnoreFile(path) => format!("ignore-file:{}", quote_if_needed(path)),
             Self::Hidden(mode) => format!("hidden:{}", mode.label()),
             Self::SmartCase => "case:smart".to_string(),
@@ -882,7 +996,12 @@ pub(crate) fn parse_search_time(value: &str) -> Result<SystemTime, QueryError> {
     let Some(seconds) = value.strip_prefix('@') else {
         return parse_absolute_time(value);
     };
-    let invalid = || QueryError::new(value.to_string(), "expected @ followed by whole Unix seconds");
+    let invalid = || {
+        QueryError::new(
+            value.to_string(),
+            "expected @ followed by whole Unix seconds",
+        )
+    };
     let seconds = seconds.parse::<i64>().map_err(|_| invalid())?;
     let duration = std::time::Duration::from_secs(seconds.unsigned_abs());
     let time = if seconds.is_negative() {
@@ -1005,7 +1124,8 @@ impl Query {
                     exclude: field.eq_ignore_ascii_case("notpathexact"),
                 }),
                 mask @ ("pathglob" | "notpathglob" | "ipathglob" | "notipathglob"
-                    | "fullpathglob" | "notfullpathglob" | "ifullpathglob" | "notifullpathglob") => predicates.push(Predicate::PathGlob {
+                | "fullpathglob" | "notfullpathglob" | "ifullpathglob"
+                | "notifullpathglob") => predicates.push(Predicate::PathGlob {
                     pattern: value.to_string(),
                     exclude: mask.starts_with("not"),
                     ignore_case: mask.trim_start_matches("not").starts_with('i'),
@@ -1134,14 +1254,22 @@ impl Query {
                 "content" => predicates.push(Predicate::ContentContains(value.to_string())),
                 "notcontent" => predicates.push(Predicate::ContentExcludes(value.to_string())),
                 "contentregex" => predicates.push(Predicate::ContentRegex(value.to_string())),
-                "notcontentregex" => predicates.push(Predicate::ContentRegexExcludes(value.to_string())),
+                "notcontentregex" => {
+                    predicates.push(Predicate::ContentRegexExcludes(value.to_string()))
+                }
                 "contentline" => predicates.push(Predicate::ContentLine(value.to_string())),
                 "notcontentline" => {
                     predicates.push(Predicate::ContentLineExcludes(value.to_string()))
                 }
                 "lineregexcount" => {
-                    let invalid = || QueryError::new(&token, "expected a count or a count range followed by a regex");
-                    let (bounds, pattern) = value.split_once(char::is_whitespace).ok_or_else(invalid)?;
+                    let invalid = || {
+                        QueryError::new(
+                            &token,
+                            "expected a count or a count range followed by a regex",
+                        )
+                    };
+                    let (bounds, pattern) =
+                        value.split_once(char::is_whitespace).ok_or_else(invalid)?;
                     let (minimum, maximum) = bounds.split_once("..").unwrap_or((bounds, bounds));
                     predicates.push(Predicate::MatchingLineRange {
                         minimum: minimum.parse().map_err(|_| invalid())?,
@@ -1150,25 +1278,39 @@ impl Query {
                     });
                 }
                 "minlineregex" | "maxlineregex" => {
-                    let invalid = || QueryError::new(&token, "expected a line count followed by a regex");
-                    let (count, pattern) = value.split_once(char::is_whitespace).ok_or_else(invalid)?;
+                    let invalid =
+                        || QueryError::new(&token, "expected a line count followed by a regex");
+                    let (count, pattern) =
+                        value.split_once(char::is_whitespace).ok_or_else(invalid)?;
                     let count = count.parse::<usize>().map_err(|_| invalid())?;
                     let pattern = pattern.to_owned();
                     predicates.push(if field.eq_ignore_ascii_case("maxlineregex") {
-                        Predicate::MaxMatchingLines { maximum: count, pattern }
+                        Predicate::MaxMatchingLines {
+                            maximum: count,
+                            pattern,
+                        }
                     } else {
-                        Predicate::MinMatchingLines { minimum: count, pattern }
+                        Predicate::MinMatchingLines {
+                            minimum: count,
+                            pattern,
+                        }
                     });
                 }
-                "mismatchline" | "mismatchlineregex" => predicates.push(Predicate::ContentLineMismatch {
-                    value: value.to_string(),
-                    regex: field.eq_ignore_ascii_case("mismatchlineregex"),
-                }),
-                "contentlineregex" => predicates.push(Predicate::ContentLineRegex(value.to_string())),
+                "mismatchline" | "mismatchlineregex" => {
+                    predicates.push(Predicate::ContentLineMismatch {
+                        value: value.to_string(),
+                        regex: field.eq_ignore_ascii_case("mismatchlineregex"),
+                    })
+                }
+                "contentlineregex" => {
+                    predicates.push(Predicate::ContentLineRegex(value.to_string()))
+                }
                 "notcontentlineregex" => {
                     predicates.push(Predicate::ContentLineRegexExcludes(value.to_string()))
                 }
-                "contentwordregex" => predicates.push(Predicate::ContentWordRegex(value.to_string())),
+                "contentwordregex" => {
+                    predicates.push(Predicate::ContentWordRegex(value.to_string()))
+                }
                 "notcontentwordregex" => {
                     predicates.push(Predicate::ContentWordRegexExcludes(value.to_string()))
                 }
@@ -1208,7 +1350,9 @@ impl Query {
                 "prune" if value == "matches" => predicates.push(Predicate::PruneMatchingFolders),
                 "follow" if value == "symlinks" => predicates.push(Predicate::FollowSymlinks),
                 "ignore-file" => predicates.push(Predicate::IgnoreFile(value.to_string())),
-                "gitignore" | "ignore" | "ignore-parents" | "ignore-case" | "git-global" | "git-exclude" | "git-required" | "dotignore" | "fdignore" | "rgignore" | "ignore-bypass" | "ignore-auto" | "ignore-custom" => {
+                "gitignore" | "ignore" | "ignore-parents" | "ignore-case" | "git-global"
+                | "git-exclude" | "git-required" | "dotignore" | "fdignore" | "rgignore"
+                | "ignore-bypass" | "ignore-auto" | "ignore-custom" => {
                     let enabled = match value.to_ascii_lowercase().as_str() {
                         "on" => true,
                         "off" => false,
@@ -1220,13 +1364,19 @@ impl Query {
                         "git-global" => Predicate::GitGlobalIgnore(enabled),
                         "git-exclude" => Predicate::GitRepositoryExclude(enabled),
                         "git-required" => Predicate::GitRequiredForIgnore(enabled),
-                        "dotignore" => Predicate::LocalIgnore(LocalIgnoreSource::DotIgnore, enabled),
+                        "dotignore" => {
+                            Predicate::LocalIgnore(LocalIgnoreSource::DotIgnore, enabled)
+                        }
                         "fdignore" => Predicate::LocalIgnore(LocalIgnoreSource::FdIgnore, enabled),
                         "rgignore" => Predicate::LocalIgnore(LocalIgnoreSource::RgIgnore, enabled),
                         "ignore-case" => Predicate::IgnoreRulesCaseInsensitive(enabled),
                         "ignore-bypass" => Predicate::BypassIgnoreFiles(enabled),
-                        "ignore-auto" => Predicate::IgnoreFileScope(IgnoreFileScope::Automatic, enabled),
-                        "ignore-custom" => Predicate::IgnoreFileScope(IgnoreFileScope::Custom, enabled),
+                        "ignore-auto" => {
+                            Predicate::IgnoreFileScope(IgnoreFileScope::Automatic, enabled)
+                        }
+                        "ignore-custom" => {
+                            Predicate::IgnoreFileScope(IgnoreFileScope::Custom, enabled)
+                        }
                         _ => Predicate::IgnoreFiles(enabled),
                     });
                 }
@@ -1281,10 +1431,14 @@ impl Query {
                         _ => Predicate::MatchContext(count),
                     });
                 }
-                "occurrences" if value == "list" => predicates.push(Predicate::ListMatchOccurrences),
-                "stop-after" => predicates.push(Predicate::StopAfter(
-                    value.parse().map_err(|_| QueryError::new(token.clone(), "expected a positive match count"))?,
-                )),
+                "occurrences" if value == "list" => {
+                    predicates.push(Predicate::ListMatchOccurrences)
+                }
+                "stop-after" => {
+                    predicates.push(Predicate::StopAfter(value.parse().map_err(|_| {
+                        QueryError::new(token.clone(), "expected a positive match count")
+                    })?))
+                }
                 "depth" => predicates.extend(
                     parse_depth(value)
                         .map_err(|message| QueryError::new(token.clone(), message))?,
@@ -1347,10 +1501,14 @@ impl Query {
     }
 
     pub(crate) fn search_encoding(&self) -> crate::search_text::SearchEncoding {
-        self.predicates.iter().rev().find_map(|predicate| match predicate {
-            Predicate::SearchEncoding(encoding) => Some(*encoding),
-            _ => None,
-        }).unwrap_or_default()
+        self.predicates
+            .iter()
+            .rev()
+            .find_map(|predicate| match predicate {
+                Predicate::SearchEncoding(encoding) => Some(*encoding),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     pub(crate) fn content_read_options(&self) -> crate::search_text::ReadOptions {
@@ -1362,10 +1520,15 @@ impl Query {
 
     pub(crate) fn requires_live_search(&self) -> bool {
         self.search_encoding() != crate::search_text::SearchEncoding::Auto
-            || self.predicates.iter().any(|predicate| matches!(
-                predicate, Predicate::OneFileSystem | Predicate::FollowSymlinks
-                    | Predicate::PruneMatchingFolders | Predicate::SearchBinaryAsText
-            ))
+            || self.predicates.iter().any(|predicate| {
+                matches!(
+                    predicate,
+                    Predicate::OneFileSystem
+                        | Predicate::FollowSymlinks
+                        | Predicate::PruneMatchingFolders
+                        | Predicate::SearchBinaryAsText
+                )
+            })
     }
 
     pub fn case_sensitive(&self) -> bool {
@@ -1406,7 +1569,11 @@ impl Query {
                     }
                 }
                 Predicate::NameGlob(value)
-                | Predicate::PathGlob { pattern: value, ignore_case: false, .. }
+                | Predicate::PathGlob {
+                    pattern: value,
+                    ignore_case: false,
+                    ..
+                }
                 | Predicate::ExcludeGlob(value)
                 | Predicate::ExcludeFileGlob(value)
                 | Predicate::ExcludeDirGlob(value) => {
@@ -1464,20 +1631,29 @@ impl Query {
             ));
         }
         if self.predicates.contains(&Predicate::StopAfter(0)) {
-            return Err(QueryError::new("stop-after:0", "expected a positive match count"));
+            return Err(QueryError::new(
+                "stop-after:0",
+                "expected a positive match count",
+            ));
         }
         for predicate in &self.predicates {
             if let Predicate::MatchContext(count)
-                | Predicate::MatchContextBefore(count)
-                | Predicate::MatchContextAfter(count) = predicate
+            | Predicate::MatchContextBefore(count)
+            | Predicate::MatchContextAfter(count) = predicate
                 && *count > MAX_MATCH_CONTEXT_LINES
             {
-                return Err(QueryError::new(predicate.expression(), "expected 0–5 context lines"));
+                return Err(QueryError::new(
+                    predicate.expression(),
+                    "expected 0–5 context lines",
+                ));
             }
             if let Predicate::IgnoreFile(path) = predicate
                 && (path.contains(['\0', '\r', '\n']) || Path::new(path).file_name().is_none())
             {
-                return Err(QueryError::new(path, "expected a file path for ignore rules"));
+                return Err(QueryError::new(
+                    path,
+                    "expected a file path for ignore rules",
+                ));
             }
             if let Predicate::ModifiedAfter(value)
             | Predicate::ModifiedBefore(value)
@@ -1609,14 +1785,23 @@ impl Query {
             if let Predicate::PathExact { path, .. } = predicate {
                 compile_search_exact_path(path, case_sensitive)?;
             }
-            if let Predicate::PathGlob { pattern, ignore_case, full, .. } = predicate {
+            if let Predicate::PathGlob {
+                pattern,
+                ignore_case,
+                full,
+                ..
+            } = predicate
+            {
                 compile_query_path_mask(pattern, case_sensitive && !ignore_case, *full)?;
             }
             if let Predicate::ExcludeMarkedDir(value) = predicate
                 && (value.contains(['/', '\\', '\0', '\r', '\n'])
                     || Path::new(value).file_name() != Some(std::ffi::OsStr::new(value)))
             {
-                return Err(QueryError::new(value.clone(), "expected one literal marker name"));
+                return Err(QueryError::new(
+                    value.clone(),
+                    "expected one literal marker name",
+                ));
             }
             if let Predicate::ExcludeDirGlob(value) = predicate {
                 compile_directory_mask(value, case_sensitive)?;
@@ -1625,38 +1810,56 @@ impl Query {
             {
                 compile_content_line(value, case_sensitive)?;
             }
-            if let Predicate::MatchingLineRange { minimum, maximum, pattern } = predicate {
+            if let Predicate::MatchingLineRange {
+                minimum,
+                maximum,
+                pattern,
+            } = predicate
+            {
                 if minimum > maximum || pattern.is_empty() {
-                    return Err(QueryError::new("lineregexcount", "expected an ordered count range followed by a regex"));
+                    return Err(QueryError::new(
+                        "lineregexcount",
+                        "expected an ordered count range followed by a regex",
+                    ));
                 }
                 compile_content_line_regex(pattern, case_sensitive)?;
             }
             if let Predicate::MaxMatchingLines { pattern, .. } = predicate {
                 if pattern.is_empty() {
-                    return Err(QueryError::new("maxlineregex", "expected a line count followed by a regex"));
+                    return Err(QueryError::new(
+                        "maxlineregex",
+                        "expected a line count followed by a regex",
+                    ));
                 }
                 compile_content_line_regex(pattern, case_sensitive)?;
             }
             if let Predicate::MinMatchingLines { minimum, pattern } = predicate {
                 if *minimum == 0 || pattern.is_empty() {
-                    return Err(QueryError::new("minlineregex", "expected a positive line count followed by a regex"));
+                    return Err(QueryError::new(
+                        "minlineregex",
+                        "expected a positive line count followed by a regex",
+                    ));
                 }
                 compile_content_line_regex(pattern, case_sensitive)?;
             }
             if let Predicate::ContentLineMismatch { value, regex } = predicate {
                 compile_content_mismatch_line(value, case_sensitive, *regex)?;
             }
-            if let Predicate::ContentRegex(value) | Predicate::ContentRegexExcludes(value) = predicate {
+            if let Predicate::ContentRegex(value) | Predicate::ContentRegexExcludes(value) =
+                predicate
+            {
                 regex::RegexBuilder::new(value)
                     .case_insensitive(!case_sensitive)
                     .build()
                     .map_err(|error| QueryError::new(value.clone(), error.to_string()))?;
             }
-            if let Predicate::ContentLineRegex(value) | Predicate::ContentLineRegexExcludes(value) = predicate
+            if let Predicate::ContentLineRegex(value) | Predicate::ContentLineRegexExcludes(value) =
+                predicate
             {
                 compile_content_line_regex(value, case_sensitive)?;
             }
-            if let Predicate::ContentWordRegex(value) | Predicate::ContentWordRegexExcludes(value) = predicate
+            if let Predicate::ContentWordRegex(value) | Predicate::ContentWordRegexExcludes(value) =
+                predicate
             {
                 compile_content_word_regex(value, case_sensitive)?;
             }

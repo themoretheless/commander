@@ -2,7 +2,9 @@
 //! Callers own byte limits, EOF proof and cancellation.
 use std::borrow::Cow;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SearchEncoding {
     #[default]
     Auto,
@@ -97,7 +99,9 @@ impl ReadOptions {
         let head = &bytes[..bytes.len().min(8192)];
         match self.encoding {
             SearchEncoding::Auto => binary_head(head),
-            SearchEncoding::Utf16Le | SearchEncoding::Utf16Be => head.as_chunks::<2>().0.contains(&[0; 2]),
+            SearchEncoding::Utf16Le | SearchEncoding::Utf16Be => {
+                head.as_chunks::<2>().0.contains(&[0; 2])
+            }
             _ => head.contains(&0),
         }
     }

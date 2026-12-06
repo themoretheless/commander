@@ -134,7 +134,10 @@ pub(super) fn sort_entries_with_sizes(
             SortColumn::Group => entry.owner_gid,
             _ => None,
         };
-        if matches!(config.sort_column(), SortColumn::Permissions | SortColumn::Owner | SortColumn::Group) {
+        if matches!(
+            config.sort_column(),
+            SortColumn::Permissions | SortColumn::Owner | SortColumn::Group
+        ) {
             match (observed_number(a), observed_number(b)) {
                 (Some(_), None) => return Ordering::Less,
                 (None, Some(_)) => return Ordering::Greater,
@@ -195,19 +198,36 @@ mod tests {
         reversed.reverse();
         assert_eq!(sorted(reversed, config), first);
         assert_ne!(sorted(entries, config.with_random_order_seed(99)), first);
-        assert!(first[..4].iter().all(|name| ["row0", "row1", "row2", "row3"].contains(&name.as_str())));
+        assert!(
+            first[..4]
+                .iter()
+                .all(|name| ["row0", "row1", "row2", "row3"].contains(&name.as_str()))
+        );
     }
 
     #[test]
     fn filename_length_sorts_encoded_bytes_and_keeps_name_ties_ascending() {
-        let rows = vec![named("bbb", false, 1), named("é", false, 1), named("aa", false, 1)];
+        let rows = vec![
+            named("bbb", false, 1),
+            named("é", false, 1),
+            named("aa", false, 1),
+        ];
         for (order, expected) in [
             (SortOrder::Asc, ["aa", "é", "bbb"]),
             (SortOrder::Desc, ["bbb", "aa", "é"]),
         ] {
             let mut entries = rows.clone();
-            sort_entries(&mut entries, ViewConfig::default().with_sort(SortColumn::NameLength, order));
-            assert_eq!(entries.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), expected);
+            sort_entries(
+                &mut entries,
+                ViewConfig::default().with_sort(SortColumn::NameLength, order),
+            );
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
         }
     }
 
@@ -226,7 +246,10 @@ mod tests {
         ] {
             let mut rows = vec![named("unknown", false, 1), a.clone(), b.clone()];
             sort_entries(&mut rows, ViewConfig::default().with_sort(column, order));
-            assert_eq!(rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), expected);
+            assert_eq!(
+                rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+                expected
+            );
         }
     }
 
@@ -250,7 +273,10 @@ mod tests {
                 &mut rows,
                 ViewConfig::default().with_sort(SortColumn::Permissions, order),
             );
-            assert_eq!(rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), expected);
+            assert_eq!(
+                rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+                expected
+            );
         }
     }
 

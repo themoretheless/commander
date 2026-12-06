@@ -789,10 +789,22 @@ mod tests {
         .map(PathBuf::from);
         let stats = VisitStats {
             uses: HashMap::from([
-                (paths[0].clone(), VisitUsage { count: 40, last: 100 }),
+                (
+                    paths[0].clone(),
+                    VisitUsage {
+                        count: 40,
+                        last: 100,
+                    },
+                ),
                 (paths[1].clone(), VisitUsage { count: 41, last: 2 }),
                 (paths[2].clone(), VisitUsage { count: 41, last: 1 }),
-                (paths[3].clone(), VisitUsage { count: 100, last: 50 }),
+                (
+                    paths[3].clone(),
+                    VisitUsage {
+                        count: 100,
+                        last: 50,
+                    },
+                ),
             ]),
             tick: 100,
         };

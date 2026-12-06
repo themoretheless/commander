@@ -226,7 +226,8 @@ fn report_row<E: Error>(index: usize, hit: &SearchHit) -> Result<Row<'_>, E> {
                 column_number: c.position.map(|position| position.column),
                 byte_column_number: c.position.map(|position| position.byte_column),
                 end_byte_column_number: c.position.map(|position| position.end_byte_column),
-                end_line_number: c.position
+                end_line_number: c
+                    .position
                     .filter(|position| position.end_line > position.line)
                     .map(|position| position.end_line),
                 matched_character_ranges: &c.matched_ranges,

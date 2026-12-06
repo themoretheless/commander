@@ -234,7 +234,10 @@ pub(super) fn parse_age(value: &str) -> Result<Predicate, &'static str> {
     })
     .unwrap_or((AgeComparison::AtMost, value));
     let seconds = parse_age_seconds(amount)?;
-    Ok(Predicate::AgeSeconds { comparison, seconds })
+    Ok(Predicate::AgeSeconds {
+        comparison,
+        seconds,
+    })
 }
 
 pub(crate) fn parse_age_seconds(amount: &str) -> Result<u64, &'static str> {
@@ -245,11 +248,16 @@ pub(crate) fn parse_age_seconds(amount: &str) -> Result<u64, &'static str> {
         return Err("age expects an unsigned whole duration");
     }
     while !rest.is_empty() {
-        let split = rest.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(rest.len());
-        let number = rest[..split].parse::<u64>()
+        let split = rest
+            .find(|ch: char| !ch.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let number = rest[..split]
+            .parse::<u64>()
             .map_err(|_| "age expects an unsigned whole duration")?;
         let unit = rest[split..].trim_start();
-        let end = unit.find(|ch: char| !ch.is_ascii_alphabetic()).unwrap_or(unit.len());
+        let end = unit
+            .find(|ch: char| !ch.is_ascii_alphabetic())
+            .unwrap_or(unit.len());
         let multiplier = match &unit[..end] {
             "s" | "sec" | "second" | "seconds" => 1,
             "m" | "min" | "minute" | "minutes" => 60,
@@ -258,7 +266,8 @@ pub(crate) fn parse_age_seconds(amount: &str) -> Result<u64, &'static str> {
             "w" | "week" | "weeks" => 604800,
             _ => return Err("age expects seconds, minutes, hours, days or weeks"),
         };
-        seconds = number.checked_mul(multiplier)
+        seconds = number
+            .checked_mul(multiplier)
             .and_then(|part| seconds.checked_add(part))
             .ok_or("age duration is too large")?;
         rest = unit[end..].trim_start();
@@ -326,24 +335,37 @@ pub(super) fn quote_if_needed(value: &str) -> String {
     }
 }
 
-
 pub(crate) fn parse_owner(value: &str) -> Result<Vec<Predicate>, QueryError> {
     let (user, group) = value.split_once(':').unwrap_or((value, ""));
     if user.is_empty() && group.is_empty() {
         return Err(QueryError::new(value, "expected a user or group"));
     }
-    [(user, false), (group, true)].into_iter()
+    [(user, false), (group, true)]
+        .into_iter()
         .filter(|(part, _)| !part.is_empty())
         .map(|(part, group)| {
-            let (name, exclude) = part.strip_prefix('!').map_or((part, false), |name| (name, true));
+            let (name, exclude) = part
+                .strip_prefix('!')
+                .map_or((part, false), |name| (name, true));
             let id = if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()) {
                 parse_numeric_id(part, if group { "gid" } else { "uid" })?.0
             } else {
-                lookup_owner_name(name, group).ok_or_else(|| QueryError::new(
-                    value, if group { "unknown group name" } else { "unknown user name" }
-                ))?
+                lookup_owner_name(name, group).ok_or_else(|| {
+                    QueryError::new(
+                        value,
+                        if group {
+                            "unknown group name"
+                        } else {
+                            "unknown user name"
+                        },
+                    )
+                })?
             };
-            Ok(if group { Predicate::GroupId { id, exclude } } else { Predicate::OwnerId { id, exclude } })
+            Ok(if group {
+                Predicate::GroupId { id, exclude }
+            } else {
+                Predicate::OwnerId { id, exclude }
+            })
         })
         .collect()
 }
@@ -370,7 +392,10 @@ fn lookup_owner_name(name: &str, group: bool) -> Option<u64> {
     }
     CACHE.with_borrow_mut(|cache| {
         cache.retain(|(_, _, time, _)| time.elapsed() < Duration::from_secs(30));
-        if let Some((_, _, _, id)) = cache.iter().find(|(key, kind, _, _)| key == name && *kind == group) {
+        if let Some((_, _, _, id)) = cache
+            .iter()
+            .find(|(key, kind, _, _)| key == name && *kind == group)
+        {
             return *id;
         }
         let native_name = std::ffi::CString::new(name).ok()?;
@@ -394,18 +419,32 @@ fn resolve_owner_name(name: &std::ffi::CStr, group: bool) -> Option<u64> {
                 let mut entry = std::mem::MaybeUninit::<libc::group>::uninit();
                 let mut result = std::ptr::null_mut();
                 let status = libc::getgrnam_r(
-                    name.as_ptr(), entry.as_mut_ptr(), buffer.as_mut_ptr().cast(),
-                    buffer.len(), &mut result,
+                    name.as_ptr(),
+                    entry.as_mut_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    &mut result,
                 );
-                (status, (status == 0 && !result.is_null()).then(|| u64::from(entry.assume_init().gr_gid)))
+                (
+                    status,
+                    (status == 0 && !result.is_null())
+                        .then(|| u64::from(entry.assume_init().gr_gid)),
+                )
             } else {
                 let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
                 let mut result = std::ptr::null_mut();
                 let status = libc::getpwnam_r(
-                    name.as_ptr(), entry.as_mut_ptr(), buffer.as_mut_ptr().cast(),
-                    buffer.len(), &mut result,
+                    name.as_ptr(),
+                    entry.as_mut_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    &mut result,
                 );
-                (status, (status == 0 && !result.is_null()).then(|| u64::from(entry.assume_init().pw_uid)))
+                (
+                    status,
+                    (status == 0 && !result.is_null())
+                        .then(|| u64::from(entry.assume_init().pw_uid)),
+                )
             }
         };
         if status != libc::ERANGE || buffer.len() >= 1024 * 1024 {

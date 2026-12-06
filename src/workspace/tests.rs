@@ -190,7 +190,10 @@ fn duplicate_selection_copies_visible_files_and_folders_beside_their_originals()
     assert_eq!(transfer.entries.len(), 2);
     assert!(transfer.start_when_ready);
     ws.finish_space_probe();
-    assert!(ws.active_transfer().is_some(), "duplicate starts after preflight");
+    assert!(
+        ws.active_transfer().is_some(),
+        "duplicate starts after preflight"
+    );
     wait_transfer(&mut ws);
 
     assert_eq!(std::fs::read(file).unwrap(), b"source bytes");
@@ -1938,7 +1941,10 @@ fn disk_usage_results_navigate_only_the_requested_pane() {
     assert!(ws.show_disk_usage_result(ActivePanel::Right, folder, true));
     assert!(ws.show_disk_usage_result(ActivePanel::Right, &item, false));
     assert_eq!(ws.right.current_path, folder);
-    assert_eq!(ws.right.cursor_entry().map(|entry| &entry.path), Some(&item));
+    assert_eq!(
+        ws.right.cursor_entry().map(|entry| &entry.path),
+        Some(&item)
+    );
     assert_eq!(ws.tab_count(ActivePanel::Right), 1);
     assert_eq!(ws.active, ActivePanel::Left);
     assert_eq!(ws.left.current_path, left.path());
@@ -1971,7 +1977,10 @@ fn reveal_typed_file_focuses_hidden_item_in_the_requested_pane() {
     ws.dismiss_pending_op();
 
     assert!(ws.reveal_typed_path(ActivePanel::Right, &item));
-    assert_eq!(ws.right.cursor_entry().map(|entry| &entry.path), Some(&item));
+    assert_eq!(
+        ws.right.cursor_entry().map(|entry| &entry.path),
+        Some(&item)
+    );
     assert_eq!(ws.active, ActivePanel::Left);
     assert_eq!(ws.left.current_path, left.path());
     assert!(ws.left.is_selected(&keep));
@@ -1987,17 +1996,31 @@ fn staged_row_marker_tracks_the_captured_file_and_current_transfer_kind() {
     let mut ws = workspace(&left, &right);
     ws.left.replace_selection([source.clone()]);
     let listed = |ws: &Workspace| {
-        ws.left.entries().iter().find(|entry| entry.path == source).unwrap().clone()
+        ws.left
+            .entries()
+            .iter()
+            .find(|entry| entry.path == source)
+            .unwrap()
+            .clone()
     };
 
     ws.execute(Command::StageFilesForCopy);
-    assert_eq!(ws.staged_files.as_ref().unwrap().kind_for(&listed(&ws)), Some(TransferKind::Copy));
+    assert_eq!(
+        ws.staged_files.as_ref().unwrap().kind_for(&listed(&ws)),
+        Some(TransferKind::Copy)
+    );
     ws.execute(Command::StageFilesForMove);
-    assert_eq!(ws.staged_files.as_ref().unwrap().kind_for(&listed(&ws)), Some(TransferKind::Move));
+    assert_eq!(
+        ws.staged_files.as_ref().unwrap().kind_for(&listed(&ws)),
+        Some(TransferKind::Move)
+    );
 
     std::fs::rename(replacement, &source).unwrap();
     ws.left.refresh();
-    assert_eq!(ws.staged_files.as_ref().unwrap().kind_for(&listed(&ws)), None);
+    assert_eq!(
+        ws.staged_files.as_ref().unwrap().kind_for(&listed(&ws)),
+        None
+    );
     ws.execute(Command::ClearStagedFiles);
     assert!(ws.staged_files.is_none());
 }
@@ -2040,7 +2063,10 @@ fn staged_overwrite_requires_confirmation_and_keeps_the_default_collision_policy
     ws.execute(Command::StageFilesForCopy);
 
     ws.execute(Command::PasteStagedFilesOverwrite);
-    assert!(ws.pending_op.is_none(), "cannot overwrite the source itself");
+    assert!(
+        ws.pending_op.is_none(),
+        "cannot overwrite the source itself"
+    );
 
     ws.active = ActivePanel::Right;
     ws.execute(Command::PasteStagedFilesOverwrite);
@@ -2060,7 +2086,10 @@ fn staged_overwrite_requires_confirmation_and_keeps_the_default_collision_policy
     ws.finish_space_probe();
     assert!(ws.confirm_pending_op(|| {}));
     wait_transfer(&mut ws);
-    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "replacement");
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "replacement"
+    );
     assert_eq!(std::fs::read_to_string(source).unwrap(), "replacement");
 
     ws.execute(Command::PasteStagedFiles);
@@ -2106,7 +2135,11 @@ fn staged_copy_link_targets_uses_one_shot_policy_for_preflight_and_transfer() {
     wait_transfer(&mut ws);
 
     let destination = right.path().join("linked");
-    assert!(!std::fs::symlink_metadata(&destination).unwrap().is_symlink());
+    assert!(
+        !std::fs::symlink_metadata(&destination)
+            .unwrap()
+            .is_symlink()
+    );
     assert_eq!(
         std::fs::read_to_string(destination.join("value.bin")).unwrap(),
         "1234567"
@@ -2399,7 +2432,10 @@ fn create_dir_focuses_the_new_folder_and_opens_rename() {
         ws.left.cursor_entry().map(|entry| entry.path.clone()),
         Some(folder.clone())
     );
-    assert!(ws.drain_ui_requests().contains(&UiRequest::NameNewFolder(folder)));
+    assert!(
+        ws.drain_ui_requests()
+            .contains(&UiRequest::NameNewFolder(folder))
+    );
 }
 
 #[test]
@@ -2742,14 +2778,25 @@ fn batch_rename_commit_uses_the_selected_creation_timestamp() {
     let mut ws = workspace(&left, &right);
     ws.left.select_path(path);
     let mut context = ws.batch_rename_context().unwrap();
-    context.modified.insert("file.txt".into(), std::time::UNIX_EPOCH);
-    context.created.insert("file.txt".into(), std::time::UNIX_EPOCH + std::time::Duration::from_secs(86400));
+    context
+        .modified
+        .insert("file.txt".into(), std::time::UNIX_EPOCH);
+    context.created.insert(
+        "file.txt".into(),
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(86400),
+    );
     let rule = RenameRule {
-        date_stamp: Some(DateStamp { source: DateSource::Created, ..Default::default() }),
+        date_stamp: Some(DateStamp {
+            source: DateSource::Created,
+            ..Default::default()
+        }),
         ..Default::default()
     };
     assert_eq!(ws.apply_batch_rename_in(&context, &rule).unwrap(), 1);
-    assert_eq!(std::fs::read_to_string(left.path().join("1970-01-02_file.txt")).unwrap(), "content");
+    assert_eq!(
+        std::fs::read_to_string(left.path().join("1970-01-02_file.txt")).unwrap(),
+        "content"
+    );
 }
 
 #[test]
@@ -2758,7 +2805,12 @@ fn batch_rename_captures_creation_time_from_the_selected_listing() {
     let file = left.file("file.txt", "data");
     let mut ws = workspace(&left, &right);
     ws.left.select_path(file.clone());
-    let listed = ws.left.entries().iter().find(|entry| entry.path == file).unwrap();
+    let listed = ws
+        .left
+        .entries()
+        .iter()
+        .find(|entry| entry.path == file)
+        .unwrap();
     let context = ws.batch_rename_context().unwrap();
     assert_eq!(context.created.get("file.txt").copied(), listed.created);
 }
@@ -5798,7 +5850,8 @@ fn typed_preview_keeps_both_folders_and_does_not_follow_the_cursor() {
     let mut ws = workspace(&left, &right);
     ws.left.set_cursor(1);
     ws.left.select_path(first.clone());
-    ws.preview_typed_file(ActivePanel::Left, typed.clone()).unwrap();
+    ws.preview_typed_file(ActivePanel::Left, typed.clone())
+        .unwrap();
     ws.left.set_cursor(2);
     ws.sync_preview();
 
@@ -5809,7 +5862,10 @@ fn typed_preview_keeps_both_folders_and_does_not_follow_the_cursor() {
         &ws.right.preview,
         Some(PreviewContent::Pending(identity)) if identity.path == typed
     ));
-    assert!(ws.preview_typed_file(ActivePanel::Left, right.path().to_path_buf()).is_err());
+    assert!(
+        ws.preview_typed_file(ActivePanel::Left, right.path().to_path_buf())
+            .is_err()
+    );
     assert!(ws.right.preview_pinned);
 
     ws.toggle_preview_pane();
@@ -7869,7 +7925,12 @@ fn camera_counter_batch_rename_rejects_stale_metadata_and_applies_grouped_plan()
     let mut context = ws.batch_rename_context().unwrap();
     context.targets = ["a.jpg", "b.jpg", "c.jpg"].map(String::from).to_vec();
     for (name, model) in [("a.jpg", "A"), ("b.jpg", "B"), ("c.jpg", "a")] {
-        let entry = ws.left.entries().iter().find(|entry| entry.name == name).unwrap();
+        let entry = ws
+            .left
+            .entries()
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap();
         context.camera_models.insert(name.into(), model.into());
         context.photo_bindings.insert(
             name.into(),
@@ -7877,7 +7938,11 @@ fn camera_counter_batch_rename_rejects_stale_metadata_and_applies_grouped_plan()
         );
     }
     let rule = crate::rename::RenameRule {
-        numbering: Some(crate::rename::Numbering { start: 1, step: 1, pad: 0 }),
+        numbering: Some(crate::rename::Numbering {
+            start: 1,
+            step: 1,
+            pad: 0,
+        }),
         number_by_camera: true,
         ..Default::default()
     };
@@ -7886,14 +7951,19 @@ fn camera_counter_batch_rename_rejects_stale_metadata_and_applies_grouped_plan()
     assert!(error.contains("Camera models are stale"));
     assert!(a.exists());
 
-    context.photo_bindings.insert("a.jpg".into(), original_binding);
+    context
+        .photo_bindings
+        .insert("a.jpg".into(), original_binding);
     assert_eq!(ws.apply_batch_rename_in(&context, &rule).unwrap(), 3);
     for (name, payload) in [
         ("a1.jpg", "camera A first"),
         ("b1.jpg", "camera B first"),
         ("c2.jpg", "camera A second"),
     ] {
-        assert_eq!(std::fs::read_to_string(left.path().join(name)).unwrap(), payload);
+        assert_eq!(
+            std::fs::read_to_string(left.path().join(name)).unwrap(),
+            payload
+        );
     }
 }
 
@@ -10284,8 +10354,11 @@ fn document_template_creation_copies_bytes_into_the_active_pane_and_keeps_collis
     {
         std::os::unix::fs::symlink(&template, templates.path().join("Alias.md")).unwrap();
         std::os::unix::fs::symlink(&category, templates.path().join("Alias category")).unwrap();
-        std::os::unix::fs::symlink(right.path().join("missing"), right.path().join("Notes 2.md"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            right.path().join("missing"),
+            right.path().join("Notes 2.md"),
+        )
+        .unwrap();
     }
     let entries = super::document_templates(templates.path()).unwrap();
     assert_eq!(entries.len(), 2);
@@ -10306,27 +10379,39 @@ fn document_template_creation_copies_bytes_into_the_active_pane_and_keeps_collis
     ws.active = ActivePanel::Right;
     let opposite = ws.tab_snapshot(ActivePanel::Left);
     ws.create_file_from_template(&template);
-    let expected = right.path().join(if cfg!(unix) { "Notes 3.md" } else { "Notes 2.md" });
+    let expected = right.path().join(if cfg!(unix) {
+        "Notes 3.md"
+    } else {
+        "Notes 2.md"
+    });
     assert_eq!(std::fs::read(&expected).unwrap(), b"# Meeting\n");
     assert_eq!(std::fs::read(&template).unwrap(), b"# Meeting\n");
     assert_eq!(std::fs::read(occupied).unwrap(), b"existing");
     assert!(!right.path().join("missing").exists());
     assert_eq!(ws.tab_snapshot(ActivePanel::Left), opposite);
     assert_eq!(ws.right.cursor_entry().unwrap().path, expected);
-    assert!(ws.drain_ui_requests().contains(&UiRequest::Rename(expected)));
+    assert!(
+        ws.drain_ui_requests()
+            .contains(&UiRequest::Rename(expected))
+    );
 
     ws.create_file_from_template(&nested_template);
     let nested_copy = right.path().join("Minutes.md");
     assert_eq!(std::fs::read(&nested_copy).unwrap(), b"nested payload");
-    assert!(ws.drain_ui_requests().contains(&UiRequest::Rename(nested_copy)));
+    assert!(
+        ws.drain_ui_requests()
+            .contains(&UiRequest::Rename(nested_copy))
+    );
 
     #[cfg(unix)]
     {
         ws.create_file_from_template(&templates.path().join("Alias.md"));
         assert!(!right.path().join("Alias.md").exists());
-        assert!(ws.drain_ui_requests().iter().any(|request| {
-            matches!(request, UiRequest::Notice { error: true, .. })
-        }));
+        assert!(
+            ws.drain_ui_requests()
+                .iter()
+                .any(|request| { matches!(request, UiRequest::Notice { error: true, .. }) })
+        );
     }
 }
 
@@ -10971,9 +11056,16 @@ fn search_match_preview_pins_text_and_refuses_a_changed_file() {
     let path = left.file("notes.md", "first\nmatch\n");
     let mut ws = workspace(&left, &right);
     let expected = crate::panel::PreviewIdentity::from_entry(&entry_for(&path));
-    ws.preview_search_match(ActivePanel::Left, expected.clone()).unwrap();
-    assert_eq!(ws.right.preview, Some(PreviewContent::Pending(expected.clone())));
+    ws.preview_search_match(ActivePanel::Left, expected.clone())
+        .unwrap();
+    assert_eq!(
+        ws.right.preview,
+        Some(PreviewContent::Pending(expected.clone()))
+    );
     assert!(ws.right.preview_pinned);
     std::fs::write(path, b"changed").unwrap();
-    assert!(ws.preview_search_match(ActivePanel::Left, expected).is_err());
+    assert!(
+        ws.preview_search_match(ActivePanel::Left, expected)
+            .is_err()
+    );
 }

@@ -1,6 +1,9 @@
 //! Lossless, bounded reports of the existing retained disk-usage snapshot.
 use crate::disk_usage_metric::{Measurement, Metric};
-use crate::{tree_filter::{Share, View, format_share}, tree_overview::OverviewSnapshot};
+use crate::{
+    tree_filter::{Share, View, format_share},
+    tree_overview::OverviewSnapshot,
+};
 use serde::Serialize;
 use std::{
     io::{self, Write},
@@ -54,7 +57,8 @@ fn validate(snapshot: &OverviewSnapshot) -> Result<&str, String> {
         || snapshot.largest_files.len() > crate::tree_overview::LARGEST_FILE_CAP
         || snapshot.smallest_files.files.len() > crate::tree_overview::LARGEST_FILE_CAP
         || snapshot.inaccessible_paths.len() > snapshot.inaccessible_count
-        || snapshot.progress.excluded_directories.len() > crate::tree_overview::EXCLUDED_DIRECTORY_CAP
+        || snapshot.progress.excluded_directories.len()
+            > crate::tree_overview::EXCLUDED_DIRECTORY_CAP
         || snapshot.progress.excluded_files.len() > crate::tree_overview::EXCLUDED_FILE_CAP
     {
         return Err("Scan snapshot exceeds its declared bounds".into());
@@ -62,21 +66,26 @@ fn validate(snapshot: &OverviewSnapshot) -> Result<&str, String> {
     Ok(root)
 }
 fn excluded_directories(snapshot: &OverviewSnapshot) -> Result<Vec<&str>, String> {
-    snapshot.progress.excluded_directories.iter()
+    snapshot
+        .progress
+        .excluded_directories
+        .iter()
         .map(|path| relative(&snapshot.root, path))
         .collect()
 }
 
 fn excluded_files(snapshot: &OverviewSnapshot) -> Result<Vec<&str>, String> {
-    snapshot.progress.excluded_files.iter()
+    snapshot
+        .progress
+        .excluded_files
+        .iter()
         .map(|path| relative(&snapshot.root, path))
         .collect()
 }
 
 fn utc_timestamp(time: Option<std::time::SystemTime>) -> Option<String> {
-    time.and_then(crate::search::utc_datetime).map(|utc| {
-        utc.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
-    })
+    time.and_then(crate::search::utc_datetime)
+        .map(|utc| utc.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
 }
 
 #[derive(Serialize)]
@@ -171,8 +180,14 @@ impl ScanFilters {
             skip_hidden_directories: progress.skip_hidden_directories,
             skip_hidden_files: progress.skip_hidden_files.then_some(true),
             cross_filesystems: progress.cross_filesystems,
-            excluded_directories: excluded_directories(snapshot)?.into_iter().map(str::to_owned).collect(),
-            excluded_files: excluded_files(snapshot)?.into_iter().map(str::to_owned).collect(),
+            excluded_directories: excluded_directories(snapshot)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            excluded_files: excluded_files(snapshot)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             exclusion_patterns: progress.exclusion_patterns.to_vec(),
             gitignore_patterns: progress.gitignore_patterns,
             include_file_extensions: progress.file_types.include.to_vec(),
@@ -192,8 +207,12 @@ impl ScanFilters {
 
 fn metric_scope(snapshot: &OverviewSnapshot) -> &'static str {
     match snapshot.metric {
-        Metric::FileAllocation if snapshot.progress.count_hard_link_aliases => "regular_file_data_blocks_per_path",
-        Metric::Logical if snapshot.progress.count_hard_link_aliases => "non_directory_entry_lengths_per_path",
+        Metric::FileAllocation if snapshot.progress.count_hard_link_aliases => {
+            "regular_file_data_blocks_per_path"
+        }
+        Metric::Logical if snapshot.progress.count_hard_link_aliases => {
+            "non_directory_entry_lengths_per_path"
+        }
         Metric::FileAllocation => "regular_file_data_blocks_once_per_identity",
         Metric::FileCount => "non_directory_entries_including_hard_link_aliases",
         Metric::Logical => "non_directory_entry_lengths_once_per_identity",
@@ -263,8 +282,12 @@ pub struct JsonSections {
 impl Default for JsonSections {
     fn default() -> Self {
         Self {
-            directories: true, map: true, largest_files: true, inaccessible_paths: true,
-            smallest_files: false, extensions: false,
+            directories: true,
+            map: true,
+            largest_files: true,
+            inaccessible_paths: true,
+            smallest_files: false,
+            extensions: false,
         }
     }
 }
@@ -310,91 +333,132 @@ pub fn snapshot_json(snapshot: &OverviewSnapshot) -> Result<String, String> {
     selected_json(snapshot, JsonSections::default())
 }
 
-pub fn selected_json(snapshot: &OverviewSnapshot, sections: JsonSections) -> Result<String, String> {
+pub fn selected_json(
+    snapshot: &OverviewSnapshot,
+    sections: JsonSections,
+) -> Result<String, String> {
     let root = validate(snapshot)?;
-    let directories = sections.directories.then(|| snapshot
-        .nodes
-        .iter()
-        .map(|node| {
-            Ok(Directory {
-                latest_observed_modified_utc: utc_timestamp(node.latest_modified),
-                path: text(&node.path)?,
-                relative_path: relative(&snapshot.root, &node.path)?,
-                label: &node.label,
-                depth: node.depth,
-                logical_bytes: (snapshot.metric == Metric::Logical).then_some(node.bytes),
-                file_allocation_bytes: (snapshot.metric == Metric::FileAllocation
-                    && !snapshot.cancelled
-                    && !node.unreadable)
-                    .then(|| node.measurement.value(node.bytes))
-                    .flatten(),
-                known_bytes: (snapshot.metric != Metric::FileCount).then_some(node.bytes),
-                known_value: node.bytes,
-                file_count: (snapshot.metric == Metric::FileCount
-                    && node.measurement.complete()
-                    && !snapshot.cancelled
-                    && !node.unreadable)
-                    .then(|| node.measurement.value(node.bytes))
-                    .flatten(),
-                measurement: node.measurement,
-                measurement_complete: node.measurement.complete()
-                    && !snapshot.cancelled
-                    && !node.unreadable,
-                files: node.files,
-                unreadable: node.unreadable,
-            })
+    let directories = sections
+        .directories
+        .then(|| {
+            snapshot
+                .nodes
+                .iter()
+                .map(|node| {
+                    Ok(Directory {
+                        latest_observed_modified_utc: utc_timestamp(node.latest_modified),
+                        path: text(&node.path)?,
+                        relative_path: relative(&snapshot.root, &node.path)?,
+                        label: &node.label,
+                        depth: node.depth,
+                        logical_bytes: (snapshot.metric == Metric::Logical).then_some(node.bytes),
+                        file_allocation_bytes: (snapshot.metric == Metric::FileAllocation
+                            && !snapshot.cancelled
+                            && !node.unreadable)
+                            .then(|| node.measurement.value(node.bytes))
+                            .flatten(),
+                        known_bytes: (snapshot.metric != Metric::FileCount).then_some(node.bytes),
+                        known_value: node.bytes,
+                        file_count: (snapshot.metric == Metric::FileCount
+                            && node.measurement.complete()
+                            && !snapshot.cancelled
+                            && !node.unreadable)
+                            .then(|| node.measurement.value(node.bytes))
+                            .flatten(),
+                        measurement: node.measurement,
+                        measurement_complete: node.measurement.complete()
+                            && !snapshot.cancelled
+                            && !node.unreadable,
+                        files: node.files,
+                        unreadable: node.unreadable,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()
         })
-        .collect::<Result<Vec<_>, String>>()).transpose()?;
-    let map_items = sections.map.then(|| snapshot
-        .top_level
-        .iter()
-        .map(|(entry, bytes)| {
-            let link = snapshot.map_link_targets.get(&entry.path);
-            Ok(MapItem {
-                path: text(&entry.path)?,
-                relative_path: relative(&snapshot.root, &entry.path)?,
-                is_directory: entry.is_dir,
-                is_symlink: link.is_some(),
-                link_target: link.and_then(Option::as_deref).and_then(Path::to_str),
-                logical_bytes: (snapshot.metric == Metric::Logical).then_some(*bytes),
-                file_allocation_bytes: (snapshot.metric == Metric::FileAllocation
-                    && !snapshot.cancelled)
-                    .then(|| snapshot.measurement_for(&entry.path).value(*bytes))
-                    .flatten(),
-                known_bytes: (snapshot.metric != Metric::FileCount).then_some(*bytes),
-                known_value: *bytes,
-                file_count: (snapshot.metric == Metric::FileCount
-                    && snapshot.measurement_for(&entry.path).complete()
-                    && !snapshot.cancelled)
-                    .then(|| snapshot.measurement_for(&entry.path).value(*bytes))
-                    .flatten(),
-                measurement: snapshot.measurement_for(&entry.path),
-                measurement_complete: snapshot.measurement_for(&entry.path).complete()
-                    && !snapshot.cancelled,
-            })
+        .transpose()?;
+    let map_items = sections
+        .map
+        .then(|| {
+            snapshot
+                .top_level
+                .iter()
+                .map(|(entry, bytes)| {
+                    let link = snapshot.map_link_targets.get(&entry.path);
+                    Ok(MapItem {
+                        path: text(&entry.path)?,
+                        relative_path: relative(&snapshot.root, &entry.path)?,
+                        is_directory: entry.is_dir,
+                        is_symlink: link.is_some(),
+                        link_target: link.and_then(Option::as_deref).and_then(Path::to_str),
+                        logical_bytes: (snapshot.metric == Metric::Logical).then_some(*bytes),
+                        file_allocation_bytes: (snapshot.metric == Metric::FileAllocation
+                            && !snapshot.cancelled)
+                            .then(|| snapshot.measurement_for(&entry.path).value(*bytes))
+                            .flatten(),
+                        known_bytes: (snapshot.metric != Metric::FileCount).then_some(*bytes),
+                        known_value: *bytes,
+                        file_count: (snapshot.metric == Metric::FileCount
+                            && snapshot.measurement_for(&entry.path).complete()
+                            && !snapshot.cancelled)
+                            .then(|| snapshot.measurement_for(&entry.path).value(*bytes))
+                            .flatten(),
+                        measurement: snapshot.measurement_for(&entry.path),
+                        measurement_complete: snapshot.measurement_for(&entry.path).complete()
+                            && !snapshot.cancelled,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()
         })
-        .collect::<Result<Vec<_>, String>>()).transpose()?;
+        .transpose()?;
     let ranked = |file| ranked_json_row(&snapshot.root, file);
     serialize_json(&JsonReport {
         scan: scan_report(
             snapshot,
             root,
-            if sections == JsonSections::default() { "bounded_disk_usage_snapshot" } else { "selected_disk_usage_sections" },
+            if sections == JsonSections::default() {
+                "bounded_disk_usage_snapshot"
+            } else {
+                "selected_disk_usage_sections"
+            },
             sections.inaccessible_paths,
         )?,
         directory_rows_are_nested_totals: sections.directories.then_some(true),
         map_items,
-        largest_files: sections.largest_files
-            .then(|| snapshot.largest_files.iter().map(ranked).collect::<Result<_, _>>()).transpose()?,
-        smallest_files: sections.smallest_files
-            .then(|| snapshot.smallest_files.files.iter().map(ranked).collect::<Result<_, _>>()).transpose()?,
-        smallest_files_truncated: sections.smallest_files.then_some(snapshot.smallest_files.truncated),
-        extensions: sections.extensions.then(|| extension_report(&snapshot.extensions)),
+        largest_files: sections
+            .largest_files
+            .then(|| {
+                snapshot
+                    .largest_files
+                    .iter()
+                    .map(ranked)
+                    .collect::<Result<_, _>>()
+            })
+            .transpose()?,
+        smallest_files: sections
+            .smallest_files
+            .then(|| {
+                snapshot
+                    .smallest_files
+                    .files
+                    .iter()
+                    .map(ranked)
+                    .collect::<Result<_, _>>()
+            })
+            .transpose()?,
+        smallest_files_truncated: sections
+            .smallest_files
+            .then_some(snapshot.smallest_files.truncated),
+        extensions: sections
+            .extensions
+            .then(|| extension_report(&snapshot.extensions)),
         directories,
     })
 }
 
-fn ranked_json_row<'a>(root: &Path, file: &'a crate::tree_overview::RankedFile) -> Result<RankedFile<'a>, String> {
+fn ranked_json_row<'a>(
+    root: &Path,
+    file: &'a crate::tree_overview::RankedFile,
+) -> Result<RankedFile<'a>, String> {
     Ok(RankedFile {
         path: text(&file.path)?,
         relative_path: relative(root, &file.path)?,
@@ -405,7 +469,9 @@ fn ranked_json_row<'a>(root: &Path, file: &'a crate::tree_overview::RankedFile) 
 
 fn extension_report(usage: &crate::tree_overview::ExtensionUsage) -> ExtensionReport<'_> {
     let known_total = usage.known_total();
-    let groups = usage.rows(crate::tree_overview::ExtensionSort::Value, "").into_iter()
+    let groups = usage
+        .rows(crate::tree_overview::ExtensionSort::Value, "")
+        .into_iter()
         .map(|(extension, total)| ExtensionRow {
             group: extension_group(extension),
             extension: extension.filter(|value| !value.is_empty()),
@@ -413,11 +479,15 @@ fn extension_report(usage: &crate::tree_overview::ExtensionUsage) -> ExtensionRe
             known_value: total.value,
             measurement: total.measurement,
             latest_observed_modified_utc: utc_timestamp(total.latest_modified),
-            share_percent: known_total.and_then(|sum| crate::tree_filter::share_tenths(total.value, sum))
+            share_percent: known_total
+                .and_then(|sum| crate::tree_filter::share_tenths(total.value, sum))
                 .map(|tenths| tenths as f64 / 10.0),
         })
         .collect();
-    ExtensionReport { known_total, groups }
+    ExtensionReport {
+        known_total,
+        groups,
+    }
 }
 
 fn extension_group(extension: Option<&str>) -> &'static str {
@@ -488,9 +558,14 @@ impl SavedDirectoryComparison<'_> {
         if !measurement.complete() {
             return None;
         }
-        let index = self.0.binary_search_by(|item| item.path.as_path().cmp(path)).ok()?;
+        let index = self
+            .0
+            .binary_search_by(|item| item.path.as_path().cmp(path))
+            .ok()?;
         let previous = &self.0[index];
-        previous.measurement_complete.then_some(previous.known_value)
+        previous
+            .measurement_complete
+            .then_some(previous.known_value)
     }
 
     pub fn difference(&self, path: &Path, value: u64, measurement: Measurement) -> Option<i128> {
@@ -520,16 +595,24 @@ impl SavedSummary {
         if !snapshot.measurement_complete() {
             return Err("A baseline requires a complete measurement.".into());
         }
-        let map_items = snapshot.top_level.iter().map(|(entry, value)| SavedMapItem {
-            path: entry.path.clone(),
-            known_value: *value,
-            measurement_complete: snapshot.measurement_for(&entry.path).complete(),
-        }).collect();
-        let mut directories: Vec<_> = snapshot.nodes.iter().map(|node| SavedMapItem {
-            path: node.path.clone(),
-            known_value: node.bytes,
-            measurement_complete: node.measurement.complete() && !node.unreadable,
-        }).collect();
+        let map_items = snapshot
+            .top_level
+            .iter()
+            .map(|(entry, value)| SavedMapItem {
+                path: entry.path.clone(),
+                known_value: *value,
+                measurement_complete: snapshot.measurement_for(&entry.path).complete(),
+            })
+            .collect();
+        let mut directories: Vec<_> = snapshot
+            .nodes
+            .iter()
+            .map(|node| SavedMapItem {
+                path: node.path.clone(),
+                known_value: node.bytes,
+                measurement_complete: node.measurement.complete() && !node.unreadable,
+            })
+            .collect();
         directories.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(Self {
             schema: 1,
@@ -592,23 +675,34 @@ impl SavedSummary {
         self.change_from(current).ok()?;
         let saved = self.map_items.as_ref()?;
         let limited = self.status.map_truncated || current.top_level_truncated;
-        let before: std::collections::BTreeMap<_, _> = saved.iter()
-            .map(|item| (item.path.as_path(), item)).collect();
-        Some(current.top_level.iter().filter_map(|(entry, value)| {
-            if !current.measurement_for(&entry.path).complete() {
-                return None;
-            }
-            let path = entry.path.as_path();
-            let saved = match before.get(path) {
-                Some(item) if item.measurement_complete => item.known_value,
-                None if !limited => 0,
-                _ => return None,
-            };
-            Some((path, i128::from(*value) - i128::from(saved)))
-        }).collect())
+        let before: std::collections::BTreeMap<_, _> = saved
+            .iter()
+            .map(|item| (item.path.as_path(), item))
+            .collect();
+        Some(
+            current
+                .top_level
+                .iter()
+                .filter_map(|(entry, value)| {
+                    if !current.measurement_for(&entry.path).complete() {
+                        return None;
+                    }
+                    let path = entry.path.as_path();
+                    let saved = match before.get(path) {
+                        Some(item) if item.measurement_complete => item.known_value,
+                        None if !limited => 0,
+                        _ => return None,
+                    };
+                    Some((path, i128::from(*value) - i128::from(saved)))
+                })
+                .collect(),
+        )
     }
 
-    pub fn comparable_directories(&self, current: &OverviewSnapshot) -> Option<SavedDirectoryComparison<'_>> {
+    pub fn comparable_directories(
+        &self,
+        current: &OverviewSnapshot,
+    ) -> Option<SavedDirectoryComparison<'_>> {
         self.change_from(current).ok()?;
         self.directories.as_deref().map(SavedDirectoryComparison)
     }
@@ -619,9 +713,16 @@ impl SavedSummary {
         tiles: impl IntoIterator<Item = (&'a Path, u64, Measurement)>,
     ) -> Option<std::collections::BTreeMap<&'a Path, i128>> {
         let comparison = self.comparable_directories(current)?;
-        Some(tiles.into_iter().filter_map(|(path, value, measurement)| {
-            comparison.difference(path, value, measurement).map(|change| (path, change))
-        }).collect())
+        Some(
+            tiles
+                .into_iter()
+                .filter_map(|(path, value, measurement)| {
+                    comparison
+                        .difference(path, value, measurement)
+                        .map(|change| (path, change))
+                })
+                .collect(),
+        )
     }
 
     pub fn top_level_changes<'a>(
@@ -630,8 +731,10 @@ impl SavedSummary {
     ) -> Option<(Vec<ScanChange<'a>>, bool)> {
         let saved = self.map_items.as_ref()?;
         let limited = self.status.map_truncated || current.top_level_truncated;
-        let mut before: std::collections::BTreeMap<_, _> = saved.iter()
-            .map(|item| (item.path.as_path(), item)).collect();
+        let mut before: std::collections::BTreeMap<_, _> = saved
+            .iter()
+            .map(|item| (item.path.as_path(), item))
+            .collect();
         let mut changes = Vec::new();
         for (entry, value) in &current.top_level {
             let previous = before.remove(entry.path.as_path());
@@ -643,19 +746,28 @@ impl SavedSummary {
                 None if !limited => None,
                 _ => continue,
             };
-            let change = ScanChange { path: &entry.path, before, after: Some(*value) };
+            let change = ScanChange {
+                path: &entry.path,
+                before,
+                after: Some(*value),
+            };
             if change.difference() != 0 {
                 changes.push(change);
             }
         }
         if !limited {
             changes.extend(before.into_iter().filter_map(|(path, item)| {
-                (item.measurement_complete && item.known_value != 0)
-                    .then_some(ScanChange { path, before: Some(item.known_value), after: None })
+                (item.measurement_complete && item.known_value != 0).then_some(ScanChange {
+                    path,
+                    before: Some(item.known_value),
+                    after: None,
+                })
             }));
         }
         changes.sort_by(|a, b| {
-            b.difference().unsigned_abs().cmp(&a.difference().unsigned_abs())
+            b.difference()
+                .unsigned_abs()
+                .cmp(&a.difference().unsigned_abs())
                 .then_with(|| a.path.cmp(b.path))
         });
         Some((changes, limited))
@@ -678,24 +790,41 @@ impl SavedSummary {
         let mut writer = csv::WriterBuilder::new()
             .terminator(csv::Terminator::Any(b'\n'))
             .from_writer(Output::default());
-        writer.write_record([
-            "root", "row_type", "path", "metric", "unit", "saved_value",
-            "current_value", "change", "map_scope",
-        ]).map_err(|error| error.to_string())?;
-        let items = top_level.into_iter().flat_map(|(items, _)| items)
+        writer
+            .write_record([
+                "root",
+                "row_type",
+                "path",
+                "metric",
+                "unit",
+                "saved_value",
+                "current_value",
+                "change",
+                "map_scope",
+            ])
+            .map_err(|error| error.to_string())?;
+        let items = top_level
+            .into_iter()
+            .flat_map(|(items, _)| items)
             .map(|item| ("top_level", item));
         for (row_type, change) in std::iter::once(("total", total)).chain(items) {
-            writer.write_record([
-                root.to_owned(),
-                row_type.to_owned(),
-                text(change.path)?.to_owned(),
-                self.metric.key().to_owned(),
-                self.metric.unit().to_owned(),
-                change.before.map_or_else(String::new, |value| value.to_string()),
-                change.after.map_or_else(String::new, |value| value.to_string()),
-                change.difference().to_string(),
-                map_scope.to_owned(),
-            ]).map_err(|error| error.to_string())?;
+            writer
+                .write_record([
+                    root.to_owned(),
+                    row_type.to_owned(),
+                    text(change.path)?.to_owned(),
+                    self.metric.key().to_owned(),
+                    self.metric.unit().to_owned(),
+                    change
+                        .before
+                        .map_or_else(String::new, |value| value.to_string()),
+                    change
+                        .after
+                        .map_or_else(String::new, |value| value.to_string()),
+                    change.difference().to_string(),
+                    map_scope.to_owned(),
+                ])
+                .map_err(|error| error.to_string())?;
         }
         let output = writer.into_inner().map_err(|error| error.to_string())?;
         String::from_utf8(output.bytes).map_err(|error| error.to_string())
@@ -705,12 +834,18 @@ impl SavedSummary {
         if input.len() > LIMIT {
             return Err("Disk-usage reports are limited to 1 MiB".into());
         }
-        let mut report: Self = serde_json::from_str(input.strip_prefix('\u{feff}').unwrap_or(input))
-            .map_err(|error| format!("Invalid disk-usage report: {error}"))?;
-        if report.schema != 1 || !matches!(
-            report.scope.as_str(),
-            "bounded_disk_usage_snapshot" | "selected_disk_usage_sections" | "disk_usage_summary" | "disk_usage_baseline"
-        ) {
+        let mut report: Self =
+            serde_json::from_str(input.strip_prefix('\u{feff}').unwrap_or(input))
+                .map_err(|error| format!("Invalid disk-usage report: {error}"))?;
+        if report.schema != 1
+            || !matches!(
+                report.scope.as_str(),
+                "bounded_disk_usage_snapshot"
+                    | "selected_disk_usage_sections"
+                    | "disk_usage_summary"
+                    | "disk_usage_baseline"
+            )
+        {
             return Err("Unsupported disk-usage report format".into());
         }
         text(&report.root)?;
@@ -734,7 +869,10 @@ impl SavedSummary {
                 relative(&report.root, &row.path)?;
             }
             directories.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            if directories.windows(2).any(|pair| pair[0].path == pair[1].path) {
+            if directories
+                .windows(2)
+                .any(|pair| pair[0].path == pair[1].path)
+            {
                 return Err("Disk-usage report has a repeated directory path".into());
             }
         }
@@ -752,15 +890,26 @@ pub fn summary_json(snapshot: &OverviewSnapshot) -> Result<String, String> {
     serialize_json(&scan_report(snapshot, root, "disk_usage_summary", false)?)
 }
 
-fn scan_report<'a>(snapshot: &'a OverviewSnapshot, root: &'a str, scope: &'static str, include_inaccessible_paths: bool) -> Result<ScanReport<'a>, String> {
+fn scan_report<'a>(
+    snapshot: &'a OverviewSnapshot,
+    root: &'a str,
+    scope: &'static str,
+    include_inaccessible_paths: bool,
+) -> Result<ScanReport<'a>, String> {
     let inaccessible_paths = if include_inaccessible_paths {
-        Some(snapshot.inaccessible_paths.iter().map(|path| {
-            let text = text(path)?;
-            if !path.starts_with(&snapshot.root) {
-                return Err("Unreadable path is outside the scan root".into());
-            }
-            Ok(text)
-        }).collect::<Result<Vec<_>, String>>()?)
+        Some(
+            snapshot
+                .inaccessible_paths
+                .iter()
+                .map(|path| {
+                    let text = text(path)?;
+                    if !path.starts_with(&snapshot.root) {
+                        return Err("Unreadable path is outside the scan root".into());
+                    }
+                    Ok(text)
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+        )
     } else {
         None
     };
@@ -791,17 +940,21 @@ fn scan_report<'a>(snapshot: &'a OverviewSnapshot, root: &'a str, scope: &'stati
             directories: snapshot.progress.directories,
         },
         status: ScanStatus {
-            hard_link_aliases: (snapshot.progress.hard_link_aliases > 0).then_some(HardLinkAliases {
-                additional_paths: snapshot.progress.hard_link_aliases,
-                known_bytes: snapshot.progress.hard_link_alias_bytes,
-                measurement: snapshot.progress.hard_link_alias_measurement,
-                included_in_total: snapshot.progress.count_hard_link_aliases,
-            }),
+            hard_link_aliases: (snapshot.progress.hard_link_aliases > 0).then_some(
+                HardLinkAliases {
+                    additional_paths: snapshot.progress.hard_link_aliases,
+                    known_bytes: snapshot.progress.hard_link_alias_bytes,
+                    measurement: snapshot.progress.hard_link_alias_measurement,
+                    included_in_total: snapshot.progress.count_hard_link_aliases,
+                },
+            ),
             cancelled: snapshot.cancelled,
             filters: ScanFilters::from_snapshot(snapshot)?,
             skipped_mounts: snapshot.progress.skipped_mounts,
             skipped_hidden_directories: snapshot.progress.skipped_hidden_directories,
-            skipped_hidden_files: snapshot.progress.skip_hidden_files
+            skipped_hidden_files: snapshot
+                .progress
+                .skip_hidden_files
                 .then_some(snapshot.progress.skipped_hidden_files),
             skipped_excluded_directories: snapshot.progress.skipped_excluded_directories,
             skipped_excluded_files: (!snapshot.progress.excluded_files.is_empty())
@@ -810,14 +963,15 @@ fn scan_report<'a>(snapshot: &'a OverviewSnapshot, root: &'a str, scope: &'stati
             skipped_file_types: snapshot.progress.skipped_file_types,
             skipped_file_size: (snapshot.progress.file_types.min_logical_size.is_some()
                 || snapshot.progress.file_types.max_logical_size.is_some())
-                .then_some(snapshot.progress.skipped_file_size),
+            .then_some(snapshot.progress.skipped_file_size),
             skipped_modified: snapshot.progress.skipped_modified,
             unknown_modified: snapshot.progress.unknown_modified,
             tree_truncated: snapshot.truncated,
             map_truncated: snapshot.top_level_truncated,
             largest_files_truncated: snapshot.largest_files_truncated,
             inaccessible_count: snapshot.inaccessible_count,
-            inaccessible_paths_truncated: snapshot.inaccessible_count > inaccessible_paths.as_ref().map_or(0, Vec::len),
+            inaccessible_paths_truncated: snapshot.inaccessible_count
+                > inaccessible_paths.as_ref().map_or(0, Vec::len),
             inaccessible_paths,
         },
     })
@@ -832,8 +986,14 @@ fn serialize_json(report: &impl Serialize) -> Result<String, String> {
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub fn mounted_volumes_csv(
     roots: &[&std::path::PathBuf],
-    filesystems: &std::collections::BTreeMap<std::path::PathBuf, crate::native_effect::MountedFilesystem>,
-    spaces: &std::collections::BTreeMap<std::path::PathBuf, Option<crate::native_effect::VolumeSpace>>,
+    filesystems: &std::collections::BTreeMap<
+        std::path::PathBuf,
+        crate::native_effect::MountedFilesystem,
+    >,
+    spaces: &std::collections::BTreeMap<
+        std::path::PathBuf,
+        Option<crate::native_effect::VolumeSpace>,
+    >,
     checking: bool,
 ) -> Result<String, String> {
     if roots.is_empty() {
@@ -842,20 +1002,33 @@ pub fn mounted_volumes_csv(
     let mut writer = csv::WriterBuilder::new()
         .terminator(csv::Terminator::Any(b'\n'))
         .from_writer(Output::default());
-    writer.write_record([
-        "mount_path", "capacity_status", "total_bytes", "available_bytes", "used_bytes",
-        "reserved_free_bytes", "used_percent", "filesystem", "read_only", "source",
-    ]).map_err(|error| error.to_string())?;
+    writer
+        .write_record([
+            "mount_path",
+            "capacity_status",
+            "total_bytes",
+            "available_bytes",
+            "used_bytes",
+            "reserved_free_bytes",
+            "used_percent",
+            "filesystem",
+            "read_only",
+            "source",
+        ])
+        .map_err(|error| error.to_string())?;
     for &root in roots {
         let (status, values) = match spaces.get(root) {
-            Some(Some(space)) => ("measured", [
-                space.total_bytes.to_string(),
-                space.available_bytes.to_string(),
-                space.used_bytes.to_string(),
-                space.reserved_free_bytes.to_string(),
-                crate::tree_filter::share_tenths(space.used_bytes, space.total_bytes)
-                    .map_or_else(String::new, format_share),
-            ]),
+            Some(Some(space)) => (
+                "measured",
+                [
+                    space.total_bytes.to_string(),
+                    space.available_bytes.to_string(),
+                    space.used_bytes.to_string(),
+                    space.reserved_free_bytes.to_string(),
+                    crate::tree_filter::share_tenths(space.used_bytes, space.total_bytes)
+                        .map_or_else(String::new, format_share),
+                ],
+            ),
             None if checking => ("pending", Default::default()),
             _ => ("unavailable", Default::default()),
         };
@@ -867,16 +1040,28 @@ pub fn mounted_volumes_csv(
         } else {
             std::borrow::Cow::Borrowed(source)
         };
-        writer.write_record([text(root)?, status].into_iter()
-            .chain(values.iter().map(String::as_str))
-            .chain([filesystem.map_or("", |fs| fs.name.as_str()), read_only, source.as_ref()]))
+        writer
+            .write_record(
+                [text(root)?, status]
+                    .into_iter()
+                    .chain(values.iter().map(String::as_str))
+                    .chain([
+                        filesystem.map_or("", |fs| fs.name.as_str()),
+                        read_only,
+                        source.as_ref(),
+                    ]),
+            )
             .map_err(|error| error.to_string())?;
     }
     let output = writer.into_inner().map_err(|error| error.to_string())?;
     String::from_utf8(output.bytes).map_err(|error| error.to_string())
 }
 
-pub fn extensions_csv(snapshot: &OverviewSnapshot, sort: crate::tree_overview::ExtensionSort, query: &str) -> Result<String, String> {
+pub fn extensions_csv(
+    snapshot: &OverviewSnapshot,
+    sort: crate::tree_overview::ExtensionSort,
+    query: &str,
+) -> Result<String, String> {
     let root = text(&snapshot.root)?;
     let known_total = snapshot.extensions.known_total();
     let rows = snapshot.extensions.rows(sort, query);
@@ -886,47 +1071,88 @@ pub fn extensions_csv(snapshot: &OverviewSnapshot, sort: crate::tree_overview::E
     let mut writer = csv::WriterBuilder::new()
         .terminator(csv::Terminator::Any(b'\n'))
         .from_writer(Output::default());
-    writer.write_record([
-        "root", "group", "extension", "entries", "metric", "unit", "known_value",
-        "unknown_measurements", "measurement_overflowed", "scan_cancelled", "scan_inaccessible_count",
-        "scan_unknown_measurements", "scan_measurement_overflowed",
-        "grouped_known_total", "share_of_grouped_known_total_percent",
-        "latest_observed_modified_utc",
-    ].into_iter().chain(snapshot.progress.count_hard_link_aliases.then_some("measurement_scope")))
+    writer
+        .write_record(
+            [
+                "root",
+                "group",
+                "extension",
+                "entries",
+                "metric",
+                "unit",
+                "known_value",
+                "unknown_measurements",
+                "measurement_overflowed",
+                "scan_cancelled",
+                "scan_inaccessible_count",
+                "scan_unknown_measurements",
+                "scan_measurement_overflowed",
+                "grouped_known_total",
+                "share_of_grouped_known_total_percent",
+                "latest_observed_modified_utc",
+            ]
+            .into_iter()
+            .chain(
+                snapshot
+                    .progress
+                    .count_hard_link_aliases
+                    .then_some("measurement_scope"),
+            ),
+        )
         .map_err(|error| error.to_string())?;
     for (extension, total) in rows {
         let group = extension_group(extension);
-        let extension = extension.filter(|value| !value.is_empty())
+        let extension = extension
+            .filter(|value| !value.is_empty())
             .map_or_else(String::new, |value| format!(".{value}"));
-        writer.write_record([
-            root.to_owned(),
-            group.into(),
-            extension,
-            total.files.to_string(),
-            snapshot.metric.key().into(),
-            snapshot.metric.unit().into(),
-            total.value.to_string(),
-            total.measurement.unknown.to_string(),
-            total.measurement.overflowed.to_string(),
-            snapshot.cancelled.to_string(),
-            snapshot.inaccessible_count.to_string(),
-            snapshot.progress.measurement.unknown.to_string(),
-            snapshot.progress.measurement.overflowed.to_string(),
-            known_total.map_or_else(String::new, |sum| sum.to_string()),
-            known_total.and_then(|sum| crate::tree_filter::share_tenths(total.value, sum))
-                .map_or_else(String::new, format_share),
-            utc_timestamp(total.latest_modified).unwrap_or_default(),
-        ].into_iter().chain(snapshot.progress.count_hard_link_aliases.then(|| metric_scope(snapshot).to_owned())))
+        writer
+            .write_record(
+                [
+                    root.to_owned(),
+                    group.into(),
+                    extension,
+                    total.files.to_string(),
+                    snapshot.metric.key().into(),
+                    snapshot.metric.unit().into(),
+                    total.value.to_string(),
+                    total.measurement.unknown.to_string(),
+                    total.measurement.overflowed.to_string(),
+                    snapshot.cancelled.to_string(),
+                    snapshot.inaccessible_count.to_string(),
+                    snapshot.progress.measurement.unknown.to_string(),
+                    snapshot.progress.measurement.overflowed.to_string(),
+                    known_total.map_or_else(String::new, |sum| sum.to_string()),
+                    known_total
+                        .and_then(|sum| crate::tree_filter::share_tenths(total.value, sum))
+                        .map_or_else(String::new, format_share),
+                    utc_timestamp(total.latest_modified).unwrap_or_default(),
+                ]
+                .into_iter()
+                .chain(
+                    snapshot
+                        .progress
+                        .count_hard_link_aliases
+                        .then(|| metric_scope(snapshot).to_owned()),
+                ),
+            )
             .map_err(|error| error.to_string())?;
     }
     let output = writer.into_inner().map_err(|error| error.to_string())?;
     String::from_utf8(output.bytes).map_err(|error| error.to_string())
 }
 
-pub fn ranked_files_csv(snapshot: &OverviewSnapshot, limit: usize, smallest: bool, query: &str) -> Result<String, String> {
+pub fn ranked_files_csv(
+    snapshot: &OverviewSnapshot,
+    limit: usize,
+    smallest: bool,
+    query: &str,
+) -> Result<String, String> {
     let root = validate(snapshot)?;
     let (files, truncated) = if smallest {
-        (&snapshot.smallest_files.files, snapshot.smallest_files.truncated)
+        (
+            &snapshot.smallest_files.files,
+            snapshot.smallest_files.truncated,
+        )
     } else {
         (&snapshot.largest_files, snapshot.largest_files_truncated)
     };
@@ -939,27 +1165,54 @@ pub fn ranked_files_csv(snapshot: &OverviewSnapshot, limit: usize, smallest: boo
     let mut writer = csv::WriterBuilder::new()
         .terminator(csv::Terminator::Any(b'\n'))
         .from_writer(Output::default());
-    writer.write_record([
-        "root", "rank", "path", "relative_path", "metric", "bytes",
-        "scan_cancelled", "scan_measurement_complete", "ranking_limited",
-    ].into_iter().chain(smallest.then_some("ranking_order"))
-        .chain(show_modified.then_some("modified_utc"))
-        .chain(snapshot.progress.count_hard_link_aliases.then_some("measurement_scope")))
+    writer
+        .write_record(
+            [
+                "root",
+                "rank",
+                "path",
+                "relative_path",
+                "metric",
+                "bytes",
+                "scan_cancelled",
+                "scan_measurement_complete",
+                "ranking_limited",
+            ]
+            .into_iter()
+            .chain(smallest.then_some("ranking_order"))
+            .chain(show_modified.then_some("modified_utc"))
+            .chain(
+                snapshot
+                    .progress
+                    .count_hard_link_aliases
+                    .then_some("measurement_scope"),
+            ),
+        )
         .map_err(|error| error.to_string())?;
     for (index, file) in matches.into_iter().take(limit) {
-        writer.write_record([
-            root.to_owned(),
-            (index + 1).to_string(),
-            text(&file.path)?.to_owned(),
-            relative(&snapshot.root, &file.path)?.to_owned(),
-            snapshot.metric.key().into(),
-            file.bytes().to_string(),
-            snapshot.cancelled.to_string(),
-            snapshot.measurement_complete().to_string(),
-            limited.to_string(),
-        ].into_iter().chain(smallest.then(|| "smallest_first".to_owned()))
-            .chain(show_modified.then(|| utc_timestamp(file.modified).unwrap_or_default()))
-            .chain(snapshot.progress.count_hard_link_aliases.then(|| metric_scope(snapshot).to_owned())))
+        writer
+            .write_record(
+                [
+                    root.to_owned(),
+                    (index + 1).to_string(),
+                    text(&file.path)?.to_owned(),
+                    relative(&snapshot.root, &file.path)?.to_owned(),
+                    snapshot.metric.key().into(),
+                    file.bytes().to_string(),
+                    snapshot.cancelled.to_string(),
+                    snapshot.measurement_complete().to_string(),
+                    limited.to_string(),
+                ]
+                .into_iter()
+                .chain(smallest.then(|| "smallest_first".to_owned()))
+                .chain(show_modified.then(|| utc_timestamp(file.modified).unwrap_or_default()))
+                .chain(
+                    snapshot
+                        .progress
+                        .count_hard_link_aliases
+                        .then(|| metric_scope(snapshot).to_owned()),
+                ),
+            )
             .map_err(|error| error.to_string())?;
     }
     let output = writer.into_inner().map_err(|error| error.to_string())?;
@@ -996,7 +1249,9 @@ pub fn visible_csv(
         .map_err(|error| error.to_string())?;
     let excluded_files = excluded_files(snapshot)?;
     let excluded_files_json = (!excluded_files.is_empty())
-        .then(|| serde_json::to_string(&excluded_files)).transpose().map_err(|error| error.to_string())?;
+        .then(|| serde_json::to_string(&excluded_files))
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let patterns = serde_json::to_string(&*snapshot.progress.exclusion_patterns)
         .map_err(|error| error.to_string())?;
     let include_extensions = serde_json::to_string(&*snapshot.progress.file_types.include)
@@ -1006,7 +1261,8 @@ pub fn visible_csv(
     let (include_name, exclude_name) = snapshot.progress.file_types.name_patterns();
     let name_patterns = (include_name.is_some() || exclude_name.is_some())
         .then(|| serde_json::to_string(&[include_name, exclude_name]))
-        .transpose().map_err(|error| error.to_string())?;
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let min_file_size = snapshot.progress.file_types.min_logical_size;
     let max_file_size = snapshot.progress.file_types.max_logical_size;
     let size_filter = min_file_size.is_some() || max_file_size.is_some();
@@ -1018,178 +1274,266 @@ pub fn visible_csv(
         .terminator(csv::Terminator::Any(b'\n'))
         .from_writer(Output::default());
     writer
-        .write_record([
-            "root",
-            "path",
-            "relative_path",
-            "depth",
-            "logical_bytes",
-            "files",
-            "unreadable",
-            "context",
-            "query",
-            "fuzzy",
-            "match_case",
-            "scan_cancelled",
-            "tree_truncated",
-            "inaccessible_count",
-            "collapsed",
-            "metric",
-            "known_bytes",
-            "unknown_measurements",
-            "measurement_overflowed",
-            "measurement_complete",
-            "file_allocation_bytes",
-            "measurement_unit",
-            "known_value",
-            "file_count",
-            "minimum_observed_value",
-            "maximum_displayed_levels",
-            "sibling_order",
-            "focused_branch",
-            "share_basis",
-            "share_base_path",
-            "share_base_value",
-            "share_percent",
-            "skip_hidden_directories",
-            "skipped_hidden_directories",
-            "excluded_directories",
-            "skipped_excluded_directories",
-            "exclusion_patterns",
-            "skipped_pattern_directories",
-            "gitignore_patterns",
-            "include_file_extensions",
-            "exclude_file_extensions",
-            "skipped_file_types",
-            "modified_since_utc",
-            "modified_before_utc",
-            "skipped_modified",
-            "unknown_modified",
-            "minimum_age_seconds",
-            "maximum_age_seconds",
-            "age_reference_utc",
-            "latest_observed_modified_utc",
-            "cross_filesystems",
-            "skipped_mounts",
-        ].into_iter().chain(
-            comparison.into_iter().flat_map(|_| ["baseline_value", "change_from_baseline"])
-        ).chain(view.options.top_folders.map(|_| "top_folders"))
-            .chain(name_patterns.as_ref().map(|_| "include_exclude_filename_regex_json"))
-            .chain(size_filter.then_some([
-                "minimum_file_logical_bytes", "maximum_file_logical_bytes", "skipped_file_size",
-            ]).into_iter().flatten())
-            .chain(excluded_files_json.as_ref().map(|_| ["excluded_files", "skipped_excluded_files"]).into_iter().flatten())
-            .chain(snapshot.progress.skip_hidden_files.then_some(["skip_hidden_files", "skipped_hidden_files"]).into_iter().flatten())
-            .chain(snapshot.progress.count_hard_link_aliases.then_some("measurement_scope")))
+        .write_record(
+            [
+                "root",
+                "path",
+                "relative_path",
+                "depth",
+                "logical_bytes",
+                "files",
+                "unreadable",
+                "context",
+                "query",
+                "fuzzy",
+                "match_case",
+                "scan_cancelled",
+                "tree_truncated",
+                "inaccessible_count",
+                "collapsed",
+                "metric",
+                "known_bytes",
+                "unknown_measurements",
+                "measurement_overflowed",
+                "measurement_complete",
+                "file_allocation_bytes",
+                "measurement_unit",
+                "known_value",
+                "file_count",
+                "minimum_observed_value",
+                "maximum_displayed_levels",
+                "sibling_order",
+                "focused_branch",
+                "share_basis",
+                "share_base_path",
+                "share_base_value",
+                "share_percent",
+                "skip_hidden_directories",
+                "skipped_hidden_directories",
+                "excluded_directories",
+                "skipped_excluded_directories",
+                "exclusion_patterns",
+                "skipped_pattern_directories",
+                "gitignore_patterns",
+                "include_file_extensions",
+                "exclude_file_extensions",
+                "skipped_file_types",
+                "modified_since_utc",
+                "modified_before_utc",
+                "skipped_modified",
+                "unknown_modified",
+                "minimum_age_seconds",
+                "maximum_age_seconds",
+                "age_reference_utc",
+                "latest_observed_modified_utc",
+                "cross_filesystems",
+                "skipped_mounts",
+            ]
+            .into_iter()
+            .chain(
+                comparison
+                    .into_iter()
+                    .flat_map(|_| ["baseline_value", "change_from_baseline"]),
+            )
+            .chain(view.options.top_folders.map(|_| "top_folders"))
+            .chain(
+                name_patterns
+                    .as_ref()
+                    .map(|_| "include_exclude_filename_regex_json"),
+            )
+            .chain(
+                size_filter
+                    .then_some([
+                        "minimum_file_logical_bytes",
+                        "maximum_file_logical_bytes",
+                        "skipped_file_size",
+                    ])
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                excluded_files_json
+                    .as_ref()
+                    .map(|_| ["excluded_files", "skipped_excluded_files"])
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                snapshot
+                    .progress
+                    .skip_hidden_files
+                    .then_some(["skip_hidden_files", "skipped_hidden_files"])
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                snapshot
+                    .progress
+                    .count_hard_link_aliases
+                    .then_some("measurement_scope"),
+            ),
+        )
         .map_err(|error| error.to_string())?;
     for &index in &view.indices {
         let node = &snapshot.nodes[index];
         let measurement = share.measure(view, snapshot, index);
         writer
-            .write_record([
-                root.to_owned(),
-                text(&node.path)?.to_owned(),
-                relative(&snapshot.root, &node.path)?.to_owned(),
-                node.depth.to_string(),
-                if snapshot.metric == Metric::Logical {
-                    node.bytes.to_string()
-                } else {
-                    String::new()
-                },
-                node.files.to_string(),
-                node.unreadable.to_string(),
-                (!view.direct[index]).to_string(),
-                view.options.query.clone(),
-                view.options.fuzzy.to_string(),
-                view.options.match_case.to_string(),
-                snapshot.cancelled.to_string(),
-                snapshot.truncated.to_string(),
-                snapshot.inaccessible_count.to_string(),
-                (!view.options.filtering()
-                    && view.options.collapsed.contains(&node.path)
-                    && view.has_children[index])
-                    .to_string(),
-                snapshot.metric.key().to_string(),
-                if snapshot.metric == Metric::FileCount {
-                    String::new()
-                } else {
-                    node.bytes.to_string()
-                },
-                node.measurement.unknown.to_string(),
-                node.measurement.overflowed.to_string(),
-                (node.measurement.complete() && !snapshot.cancelled && !node.unreadable)
-                    .to_string(),
-                if snapshot.metric == Metric::FileAllocation
-                    && !snapshot.cancelled
-                    && !node.unreadable
-                {
-                    node.measurement
-                        .value(node.bytes)
-                        .map_or_else(String::new, |n| n.to_string())
-                } else {
-                    String::new()
-                },
-                snapshot.metric.unit().to_string(),
-                node.bytes.to_string(),
-                if snapshot.metric == Metric::FileCount
-                    && node.measurement.complete()
-                    && !snapshot.cancelled
-                    && !node.unreadable
-                {
-                    node.bytes.to_string()
-                } else {
-                    String::new()
-                },
-                view.options.minimum.to_string(),
-                view.options.max_levels.map_or_else(String::new, |levels| levels.to_string()),
-                view.options.sort.key().into(),
-                view.options.branch.as_deref().map(text).transpose()?.unwrap_or_default().to_owned(),
-                share.key().into(),
-                text(measurement.path)?.to_owned(),
-                measurement.value.to_string(),
-                measurement.tenths.map_or_else(String::new, format_share),
-                snapshot.progress.skip_hidden_directories.to_string(),
-                snapshot.progress.skipped_hidden_directories.to_string(),
-                exclusions.clone(),
-                snapshot.progress.skipped_excluded_directories.to_string(),
-                patterns.clone(),
-                snapshot.progress.skipped_pattern_directories.to_string(),
-                snapshot.progress.gitignore_patterns.to_string(),
-                include_extensions.clone(),
-                exclude_extensions.clone(),
-                snapshot.progress.skipped_file_types.to_string(),
-                modified_since.clone(),
-                modified_before.clone(),
-                snapshot.progress.skipped_modified.to_string(),
-                snapshot.progress.unknown_modified.to_string(),
-                snapshot.progress.file_age.minimum_seconds.map_or_else(String::new, |n| n.to_string()),
-                snapshot.progress.file_age.maximum_seconds.map_or_else(String::new, |n| n.to_string()),
-                age_reference.clone(),
-                utc_timestamp(node.latest_modified).unwrap_or_default(),
-                snapshot.progress.cross_filesystems.to_string(),
-                snapshot.progress.skipped_mounts.to_string(),
-            ].into_iter().chain(comparison.into_iter().flat_map(|baseline| {
-                let previous = baseline.previous_value(&node.path, node.measurement);
+            .write_record(
                 [
-                    previous.map_or_else(String::new, |value| value.to_string()),
-                    previous.map_or_else(String::new, |value| {
-                        (i128::from(node.bytes) - i128::from(value)).to_string()
-                    }),
+                    root.to_owned(),
+                    text(&node.path)?.to_owned(),
+                    relative(&snapshot.root, &node.path)?.to_owned(),
+                    node.depth.to_string(),
+                    if snapshot.metric == Metric::Logical {
+                        node.bytes.to_string()
+                    } else {
+                        String::new()
+                    },
+                    node.files.to_string(),
+                    node.unreadable.to_string(),
+                    (!view.direct[index]).to_string(),
+                    view.options.query.clone(),
+                    view.options.fuzzy.to_string(),
+                    view.options.match_case.to_string(),
+                    snapshot.cancelled.to_string(),
+                    snapshot.truncated.to_string(),
+                    snapshot.inaccessible_count.to_string(),
+                    (!view.options.filtering()
+                        && view.options.collapsed.contains(&node.path)
+                        && view.has_children[index])
+                        .to_string(),
+                    snapshot.metric.key().to_string(),
+                    if snapshot.metric == Metric::FileCount {
+                        String::new()
+                    } else {
+                        node.bytes.to_string()
+                    },
+                    node.measurement.unknown.to_string(),
+                    node.measurement.overflowed.to_string(),
+                    (node.measurement.complete() && !snapshot.cancelled && !node.unreadable)
+                        .to_string(),
+                    if snapshot.metric == Metric::FileAllocation
+                        && !snapshot.cancelled
+                        && !node.unreadable
+                    {
+                        node.measurement
+                            .value(node.bytes)
+                            .map_or_else(String::new, |n| n.to_string())
+                    } else {
+                        String::new()
+                    },
+                    snapshot.metric.unit().to_string(),
+                    node.bytes.to_string(),
+                    if snapshot.metric == Metric::FileCount
+                        && node.measurement.complete()
+                        && !snapshot.cancelled
+                        && !node.unreadable
+                    {
+                        node.bytes.to_string()
+                    } else {
+                        String::new()
+                    },
+                    view.options.minimum.to_string(),
+                    view.options
+                        .max_levels
+                        .map_or_else(String::new, |levels| levels.to_string()),
+                    view.options.sort.key().into(),
+                    view.options
+                        .branch
+                        .as_deref()
+                        .map(text)
+                        .transpose()?
+                        .unwrap_or_default()
+                        .to_owned(),
+                    share.key().into(),
+                    text(measurement.path)?.to_owned(),
+                    measurement.value.to_string(),
+                    measurement.tenths.map_or_else(String::new, format_share),
+                    snapshot.progress.skip_hidden_directories.to_string(),
+                    snapshot.progress.skipped_hidden_directories.to_string(),
+                    exclusions.clone(),
+                    snapshot.progress.skipped_excluded_directories.to_string(),
+                    patterns.clone(),
+                    snapshot.progress.skipped_pattern_directories.to_string(),
+                    snapshot.progress.gitignore_patterns.to_string(),
+                    include_extensions.clone(),
+                    exclude_extensions.clone(),
+                    snapshot.progress.skipped_file_types.to_string(),
+                    modified_since.clone(),
+                    modified_before.clone(),
+                    snapshot.progress.skipped_modified.to_string(),
+                    snapshot.progress.unknown_modified.to_string(),
+                    snapshot
+                        .progress
+                        .file_age
+                        .minimum_seconds
+                        .map_or_else(String::new, |n| n.to_string()),
+                    snapshot
+                        .progress
+                        .file_age
+                        .maximum_seconds
+                        .map_or_else(String::new, |n| n.to_string()),
+                    age_reference.clone(),
+                    utc_timestamp(node.latest_modified).unwrap_or_default(),
+                    snapshot.progress.cross_filesystems.to_string(),
+                    snapshot.progress.skipped_mounts.to_string(),
                 ]
-            })).chain(view.options.top_folders.map(|limit| limit.to_string()))
+                .into_iter()
+                .chain(comparison.into_iter().flat_map(|baseline| {
+                    let previous = baseline.previous_value(&node.path, node.measurement);
+                    [
+                        previous.map_or_else(String::new, |value| value.to_string()),
+                        previous.map_or_else(String::new, |value| {
+                            (i128::from(node.bytes) - i128::from(value)).to_string()
+                        }),
+                    ]
+                }))
+                .chain(view.options.top_folders.map(|limit| limit.to_string()))
                 .chain(name_patterns.iter().cloned())
-                .chain(size_filter.then(|| [
-                    min_file_size.map_or_else(String::new, |n| n.to_string()),
-                    max_file_size.map_or_else(String::new, |n| n.to_string()),
-                    snapshot.progress.skipped_file_size.to_string(),
-                ]).into_iter().flatten())
-                .chain(excluded_files_json.as_ref().map(|json| [
-                    json.clone(), snapshot.progress.skipped_excluded_files.to_string(),
-                ]).into_iter().flatten())
-                .chain(snapshot.progress.skip_hidden_files.then(|| [
-                    true.to_string(), snapshot.progress.skipped_hidden_files.to_string(),
-                ]).into_iter().flatten())
-                .chain(snapshot.progress.count_hard_link_aliases.then(|| metric_scope(snapshot).to_owned())))
+                .chain(
+                    size_filter
+                        .then(|| {
+                            [
+                                min_file_size.map_or_else(String::new, |n| n.to_string()),
+                                max_file_size.map_or_else(String::new, |n| n.to_string()),
+                                snapshot.progress.skipped_file_size.to_string(),
+                            ]
+                        })
+                        .into_iter()
+                        .flatten(),
+                )
+                .chain(
+                    excluded_files_json
+                        .as_ref()
+                        .map(|json| {
+                            [
+                                json.clone(),
+                                snapshot.progress.skipped_excluded_files.to_string(),
+                            ]
+                        })
+                        .into_iter()
+                        .flatten(),
+                )
+                .chain(
+                    snapshot
+                        .progress
+                        .skip_hidden_files
+                        .then(|| {
+                            [
+                                true.to_string(),
+                                snapshot.progress.skipped_hidden_files.to_string(),
+                            ]
+                        })
+                        .into_iter()
+                        .flatten(),
+                )
+                .chain(
+                    snapshot
+                        .progress
+                        .count_hard_link_aliases
+                        .then(|| metric_scope(snapshot).to_owned()),
+                ),
+            )
             .map_err(|error| error.to_string())?;
     }
     let output = writer.into_inner().map_err(|error| error.to_string())?;
@@ -1427,16 +1771,36 @@ mod tests {
         let missing = std::path::PathBuf::from("/mnt/missing");
         let pending = std::path::PathBuf::from("/mnt/pending");
         let spaces = std::collections::BTreeMap::from([
-            (measured.clone(), Some(crate::native_effect::VolumeSpace {
-                total_bytes: 100, available_bytes: 20, used_bytes: 70, reserved_free_bytes: 10,
-            })),
+            (
+                measured.clone(),
+                Some(crate::native_effect::VolumeSpace {
+                    total_bytes: 100,
+                    available_bytes: 20,
+                    used_bytes: 70,
+                    reserved_free_bytes: 10,
+                }),
+            ),
             (missing.clone(), None),
         ]);
-        let filesystems = std::collections::BTreeMap::from([(measured.clone(), crate::native_effect::MountedFilesystem {
-            name: "apfs".into(), read_only: true, source: "/dev/disk1".into(),
-        })]);
-        let text = mounted_volumes_csv(&[&measured, &pending, &missing], &filesystems, &spaces, true).unwrap();
-        let rows: Vec<_> = csv::Reader::from_reader(text.as_bytes()).records().map(Result::unwrap).collect();
+        let filesystems = std::collections::BTreeMap::from([(
+            measured.clone(),
+            crate::native_effect::MountedFilesystem {
+                name: "apfs".into(),
+                read_only: true,
+                source: "/dev/disk1".into(),
+            },
+        )]);
+        let text = mounted_volumes_csv(
+            &[&measured, &pending, &missing],
+            &filesystems,
+            &spaces,
+            true,
+        )
+        .unwrap();
+        let rows: Vec<_> = csv::Reader::from_reader(text.as_bytes())
+            .records()
+            .map(Result::unwrap)
+            .collect();
         assert_eq!(&rows[0][0], "/mnt/large, disk");
         assert_eq!(&rows[0][1], "measured");
         assert_eq!(&rows[0][6], "70.0");
@@ -1459,13 +1823,22 @@ mod tests {
         snapshot.cancelled = true;
         snapshot.progress.measurement.unknown = 3;
         snapshot.extensions.groups = vec![
-            ("=a,\n\"b".into(), ExtensionTotal {
-                files: 2,
-                value: 4096,
-                measurement: Measurement::unknown(),
-                latest_modified: Some(std::time::UNIX_EPOCH),
-            }),
-            (String::new(), ExtensionTotal { files: 3, ..Default::default() }),
+            (
+                "=a,\n\"b".into(),
+                ExtensionTotal {
+                    files: 2,
+                    value: 4096,
+                    measurement: Measurement::unknown(),
+                    latest_modified: Some(std::time::UNIX_EPOCH),
+                },
+            ),
+            (
+                String::new(),
+                ExtensionTotal {
+                    files: 3,
+                    ..Default::default()
+                },
+            ),
         ];
         snapshot.extensions.other.files = 1;
         snapshot.extensions.other.value = 4096;
@@ -1489,7 +1862,10 @@ mod tests {
         assert_eq!(field(0, "share_of_grouped_known_total_percent"), "50.0");
         assert_eq!(field(1, "share_of_grouped_known_total_percent"), "0.0");
         assert_eq!(field(2, "share_of_grouped_known_total_percent"), "50.0");
-        assert_eq!(field(0, "latest_observed_modified_utc"), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            field(0, "latest_observed_modified_utc"),
+            "1970-01-01T00:00:00Z"
+        );
         assert_eq!(field(1, "latest_observed_modified_utc"), "");
         let output = extensions_csv(&snapshot, ExtensionSort::Value, " .=A ").unwrap();
         let mut reader = csv::Reader::from_reader(output.as_bytes());
@@ -1500,7 +1876,8 @@ mod tests {
         for sort in [ExtensionSort::Entries, ExtensionSort::Name] {
             let output = extensions_csv(&snapshot, sort, "").unwrap();
             let mut reader = csv::Reader::from_reader(output.as_bytes());
-            let groups: Vec<_> = reader.records()
+            let groups: Vec<_> = reader
+                .records()
                 .map(|row| row.unwrap().get(1).unwrap().to_owned())
                 .collect();
             assert_eq!(groups, ["no_extension", "extension", "other_extensions"]);
@@ -1515,7 +1892,12 @@ mod tests {
         view.refresh(&snapshot.root, &snapshot.nodes);
         let text = visible_csv(&snapshot, &view, Share::Root, None).unwrap();
         let mut reader = csv::Reader::from_reader(text.as_bytes());
-        let column = reader.headers().unwrap().iter().position(|key| key == "top_folders").unwrap();
+        let column = reader
+            .headers()
+            .unwrap()
+            .iter()
+            .position(|key| key == "top_folders")
+            .unwrap();
         let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
         assert_eq!(rows.len(), 1);
         assert_eq!(&rows[0][2], "elsewhere");
@@ -1601,7 +1983,8 @@ mod tests {
     fn reports_preserve_filesystem_scope() {
         let mut snapshot = snapshot();
         snapshot.progress.skipped_mounts = 2;
-        let report: serde_json::Value = serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
         assert_eq!(report["status"]["cross_filesystems"], false);
         assert_eq!(report["status"]["skipped_mounts"], 2);
 
@@ -1610,7 +1993,11 @@ mod tests {
         let mut view = View::default();
         view.refresh(&snapshot.root, &snapshot.nodes);
         let csv = visible_csv(&snapshot, &view, Share::Root, None).unwrap();
-        let row = csv::Reader::from_reader(csv.as_bytes()).records().next().unwrap().unwrap();
+        let row = csv::Reader::from_reader(csv.as_bytes())
+            .records()
+            .next()
+            .unwrap()
+            .unwrap();
         assert_eq!(&row[50], "true");
         assert_eq!(&row[51], "0");
     }
@@ -1628,14 +2015,21 @@ mod tests {
         let mut reader = csv::Reader::from_reader(csv.as_bytes());
         let header = reader.headers().unwrap().clone();
         for (name, expected) in [
-            ("skip_hidden_directories", "true"), ("skipped_hidden_directories", "7"),
-            ("skip_hidden_files", "true"), ("skipped_hidden_files", "3"),
+            ("skip_hidden_directories", "true"),
+            ("skipped_hidden_directories", "7"),
+            ("skip_hidden_files", "true"),
+            ("skipped_hidden_files", "3"),
         ] {
             let column = header.iter().position(|field| field == name).unwrap();
-            assert!(reader.records().all(|row| &row.unwrap()[column] == expected));
+            assert!(
+                reader
+                    .records()
+                    .all(|row| &row.unwrap()[column] == expected)
+            );
             reader = csv::Reader::from_reader(csv.as_bytes());
         }
-        let report: serde_json::Value = serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
         assert_eq!(report["status"]["skip_hidden_directories"], true);
         assert_eq!(report["status"]["skipped_hidden_directories"], 7);
         assert_eq!(report["status"]["skip_hidden_files"], true);
@@ -1649,7 +2043,9 @@ mod tests {
         snapshot.largest_files = vec![
             crate::tree_overview::RankedFile::new(snapshot.root.join("branch/big,file"), 42, None),
             crate::tree_overview::RankedFile::new(
-                snapshot.root.join("small"), 7, Some(std::time::UNIX_EPOCH),
+                snapshot.root.join("small"),
+                7,
+                Some(std::time::UNIX_EPOCH),
             ),
         ];
         let text = ranked_files_csv(&snapshot, 1, false, "").unwrap();
@@ -1663,7 +2059,13 @@ mod tests {
         assert_eq!(&row[6], "true");
         assert_eq!(&row[7], "false");
         assert_eq!(&row[8], "true");
-        assert_eq!(ranked_files_csv(&snapshot, 100, false, "").unwrap().lines().count(), 3);
+        assert_eq!(
+            ranked_files_csv(&snapshot, 100, false, "")
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
         let filtered = ranked_files_csv(&snapshot, 1, false, " SMALL ").unwrap();
         let mut reader = csv::Reader::from_reader(filtered.as_bytes());
         let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
@@ -1675,7 +2077,10 @@ mod tests {
         snapshot.smallest_files.files = snapshot.largest_files.iter().rev().cloned().collect();
         let text = ranked_files_csv(&snapshot, 1, true, "").unwrap();
         let mut reader = csv::Reader::from_reader(text.as_bytes());
-        assert_eq!(reader.headers().unwrap().iter().last(), Some("modified_utc"));
+        assert_eq!(
+            reader.headers().unwrap().iter().last(),
+            Some("modified_utc")
+        );
         let row = reader.records().next().unwrap().unwrap();
         assert_eq!(&row[3], "small");
         assert_eq!(&row[5], "7");
@@ -1687,14 +2092,20 @@ mod tests {
     fn json_preserves_ranked_files_and_their_full_paths() {
         let mut snapshot = snapshot();
         let file = crate::tree_overview::RankedFile::new(
-            snapshot.root.join("branch/file"), 42, Some(std::time::UNIX_EPOCH),
+            snapshot.root.join("branch/file"),
+            42,
+            Some(std::time::UNIX_EPOCH),
         );
         snapshot.largest_files = vec![file];
-        let report: serde_json::Value = serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
         assert_eq!(report["largest_files"][0]["path"], "/fixture/branch/file");
         assert_eq!(report["largest_files"][0]["relative_path"], "branch/file");
         assert_eq!(report["largest_files"][0]["bytes"], 42);
-        assert_eq!(report["largest_files"][0]["modified_utc"], "1970-01-01T00:00:00Z");
+        assert_eq!(
+            report["largest_files"][0]["modified_utc"],
+            "1970-01-01T00:00:00Z"
+        );
         assert_eq!(report["status"]["largest_files_truncated"], false);
     }
 
@@ -1704,7 +2115,8 @@ mod tests {
         let latest = std::time::UNIX_EPOCH - std::time::Duration::from_millis(125);
         snapshot.nodes[0].latest_modified = Some(latest);
         snapshot.progress.latest_modified = Some(latest);
-        let report: serde_json::Value = serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
         let column = "latest_observed_modified_utc";
         let expected = "1969-12-31T23:59:59.875Z";
         assert_eq!(report["summary"][column], expected);
@@ -1715,7 +2127,12 @@ mod tests {
         view.refresh(&snapshot.root, &snapshot.nodes);
         let csv = visible_csv(&snapshot, &view, Share::Root, None).unwrap();
         let mut reader = csv::Reader::from_reader(csv.as_bytes());
-        let index = reader.headers().unwrap().iter().position(|name| name == column).unwrap();
+        let index = reader
+            .headers()
+            .unwrap()
+            .iter()
+            .position(|name| name == column)
+            .unwrap();
         let mut timestamps = reader.records().map(|row| row.unwrap()[index].to_owned());
         assert!(timestamps.any(|time| time == expected));
     }
@@ -1727,17 +2144,22 @@ mod tests {
         snapshot.progress.excluded_directories =
             std::sync::Arc::new([snapshot.root.join(folder)].into());
         snapshot.progress.skipped_excluded_directories = 1;
-        snapshot.progress.excluded_files = std::sync::Arc::new([snapshot.root.join("large.bin")].into());
+        snapshot.progress.excluded_files =
+            std::sync::Arc::new([snapshot.root.join("large.bin")].into());
         snapshot.progress.skipped_excluded_files = 1;
         snapshot.progress.exclusion_patterns = vec![String::from("node_modules")].into();
         snapshot.progress.skipped_pattern_directories = 2;
         snapshot.progress.gitignore_patterns = true;
-        snapshot.progress.file_types = crate::tree_overview::FileTypes::parse("mp4, zip", "zip").unwrap()
-            .with_name_patterns("^clip", "-draft").unwrap()
-            .with_logical_size("1 KiB", "").unwrap();
+        snapshot.progress.file_types = crate::tree_overview::FileTypes::parse("mp4, zip", "zip")
+            .unwrap()
+            .with_name_patterns("^clip", "-draft")
+            .unwrap()
+            .with_logical_size("1 KiB", "")
+            .unwrap();
         snapshot.progress.skipped_file_types = 3;
         snapshot.progress.skipped_file_size = 2;
-        snapshot.progress.modified = crate::archive_filter::ModifiedFilter::compile("2026-01-01").unwrap();
+        snapshot.progress.modified =
+            crate::archive_filter::ModifiedFilter::compile("2026-01-01").unwrap();
         snapshot.progress.skipped_modified = 4;
         snapshot.progress.unknown_modified = 1;
         snapshot.progress.file_age = crate::tree_overview::FileAge::parse("30d", "").unwrap();
@@ -1745,16 +2167,32 @@ mod tests {
         let mut view = View::default();
         view.refresh(&snapshot.root, &snapshot.nodes);
 
-        let report: serde_json::Value = serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
-        assert_eq!(report["status"]["excluded_directories"], serde_json::json!([folder]));
+        let report: serde_json::Value =
+            serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            report["status"]["excluded_directories"],
+            serde_json::json!([folder])
+        );
         assert_eq!(report["status"]["skipped_excluded_directories"], 1);
-        assert_eq!(report["status"]["excluded_files"], serde_json::json!(["large.bin"]));
+        assert_eq!(
+            report["status"]["excluded_files"],
+            serde_json::json!(["large.bin"])
+        );
         assert_eq!(report["status"]["skipped_excluded_files"], 1);
-        assert_eq!(report["status"]["exclusion_patterns"], serde_json::json!(["node_modules"]));
+        assert_eq!(
+            report["status"]["exclusion_patterns"],
+            serde_json::json!(["node_modules"])
+        );
         assert_eq!(report["status"]["skipped_pattern_directories"], 2);
         assert_eq!(report["status"]["gitignore_patterns"], true);
-        assert_eq!(report["status"]["include_file_extensions"], serde_json::json!(["mp4", "zip"]));
-        assert_eq!(report["status"]["exclude_file_extensions"], serde_json::json!(["zip"]));
+        assert_eq!(
+            report["status"]["include_file_extensions"],
+            serde_json::json!(["mp4", "zip"])
+        );
+        assert_eq!(
+            report["status"]["exclude_file_extensions"],
+            serde_json::json!(["zip"])
+        );
         assert_eq!(report["status"]["include_filename_regex"], "^clip");
         assert_eq!(report["status"]["exclude_filename_regex"], "-draft");
         assert_eq!(report["status"]["minimum_file_logical_bytes"], 1024);
@@ -1766,13 +2204,28 @@ mod tests {
         assert_eq!(report["status"]["unknown_modified"], 1);
         assert_eq!(report["status"]["minimum_age_seconds"], 2_592_000);
         assert!(report["status"]["maximum_age_seconds"].is_null());
-        assert_eq!(report["status"]["age_reference_utc"], "1970-01-01T00:00:00Z");
+        assert_eq!(
+            report["status"]["age_reference_utc"],
+            "1970-01-01T00:00:00Z"
+        );
         let csv = visible_csv(&snapshot, &view, Share::Root, None).unwrap();
         for row in csv::Reader::from_reader(csv.as_bytes()).records() {
             let row = row.unwrap();
-            assert_eq!(row.iter().skip(row.len() - 6).collect::<Vec<_>>(),
-                [r#"["^clip","-draft"]"#, "1024", "", "2", r#"["large.bin"]"#, "1"]);
-            assert_eq!(serde_json::from_str::<Vec<String>>(&row[34]).unwrap(), [folder]);
+            assert_eq!(
+                row.iter().skip(row.len() - 6).collect::<Vec<_>>(),
+                [
+                    r#"["^clip","-draft"]"#,
+                    "1024",
+                    "",
+                    "2",
+                    r#"["large.bin"]"#,
+                    "1"
+                ]
+            );
+            assert_eq!(
+                serde_json::from_str::<Vec<String>>(&row[34]).unwrap(),
+                [folder]
+            );
             assert_eq!(&row[35], "1");
             assert_eq!(&row[36], r#"["node_modules"]"#);
             assert_eq!(&row[37], "2");
@@ -1801,7 +2254,11 @@ mod tests {
         view.options.query = "target".into();
         view.refresh(&snapshot.root, &snapshot.nodes);
         let csv = visible_csv(&snapshot, &view, Share::LargestSibling, None).unwrap();
-        let row = csv::Reader::from_reader(csv.as_bytes()).records().last().unwrap().unwrap();
+        let row = csv::Reader::from_reader(csv.as_bytes())
+            .records()
+            .last()
+            .unwrap()
+            .unwrap();
         assert_eq!(&row[28], "largest_sibling");
         assert_eq!(&row[29], "/fixture/branch/larger");
         assert_eq!(&row[30], "20");
@@ -1887,21 +2344,40 @@ mod tests {
         let baseline = SavedSummary::capture(&snapshot).unwrap();
         snapshot.progress.hard_link_aliases = 1;
         snapshot.progress.hard_link_alias_bytes = 20;
-        let report: serde_json::Value = serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
-        assert_eq!(report["status"]["hard_link_aliases"]["included_in_total"], false);
+        let report: serde_json::Value =
+            serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            report["status"]["hard_link_aliases"]["included_in_total"],
+            false
+        );
         snapshot.progress.count_hard_link_aliases = true;
         assert!(baseline.change_from(&snapshot).is_err());
-        let report: serde_json::Value = serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
-        assert_eq!(report["measurement_scope"], "non_directory_entry_lengths_per_path");
+        let report: serde_json::Value =
+            serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            report["measurement_scope"],
+            "non_directory_entry_lengths_per_path"
+        );
         assert_eq!(report["status"]["hard_link_aliases"]["additional_paths"], 1);
         assert_eq!(report["status"]["hard_link_aliases"]["known_bytes"], 20);
-        assert_eq!(report["status"]["hard_link_aliases"]["included_in_total"], true);
+        assert_eq!(
+            report["status"]["hard_link_aliases"]["included_in_total"],
+            true
+        );
         let mut view = View::default();
         view.refresh(&snapshot.root, &snapshot.nodes);
         let csv = visible_csv(&snapshot, &view, Share::Root, None).unwrap();
         let mut reader = csv::Reader::from_reader(csv.as_bytes());
-        assert_eq!(reader.headers().unwrap().iter().last(), Some("measurement_scope"));
-        assert!(reader.records().all(|row| row.unwrap().iter().last() == Some("non_directory_entry_lengths_per_path")));
+        assert_eq!(
+            reader.headers().unwrap().iter().last(),
+            Some("measurement_scope")
+        );
+        assert!(
+            reader
+                .records()
+                .all(|row| row.unwrap().iter().last()
+                    == Some("non_directory_entry_lengths_per_path"))
+        );
     }
 
     #[test]
@@ -1940,7 +2416,10 @@ mod tests {
         for saved in [&report, &baseline] {
             let comparison = saved.comparable_directories(&snapshot).unwrap();
             assert_eq!(comparison.difference(path, 17, known), Some(7));
-            assert_eq!(comparison.difference(path, 17, Measurement::unknown()), None);
+            assert_eq!(
+                comparison.difference(path, 17, Measurement::unknown()),
+                None
+            );
             let result = saved.directory_comparison(&snapshot, tiles).unwrap();
             assert_eq!(result, std::collections::BTreeMap::from([(path, 7)]));
         }
@@ -1958,7 +2437,10 @@ mod tests {
             let saved = SavedSummary::parse(&text).unwrap();
             assert_eq!(saved.change_from(&snapshot), Ok(20));
             assert_eq!(saved.summary.known_value, 80);
-            assert_eq!(saved.comparable_directories(&snapshot).is_some(), include_directories);
+            assert_eq!(
+                saved.comparable_directories(&snapshot).is_some(),
+                include_directories
+            );
             assert!(saved.map_comparison(&snapshot).is_some());
         }
     }
@@ -1967,8 +2449,13 @@ mod tests {
     fn captured_baseline_keeps_the_original_measurements_after_rescan() {
         let mut snapshot = snapshot();
         let entry = crate::search::synthetic_entry(
-            snapshot.root.join("folder"), true, 0, None, String::new(),
-        ).unwrap();
+            snapshot.root.join("folder"),
+            true,
+            0,
+            None,
+            String::new(),
+        )
+        .unwrap();
         snapshot.top_level.push((entry, 25));
         let baseline = SavedSummary::capture(&snapshot).unwrap();
 
@@ -1988,24 +2475,41 @@ mod tests {
     #[test]
     fn saved_map_changes_distinguish_added_removed_and_unretained_items() {
         let mut snapshot = snapshot();
-        let entry = |name: &str| crate::search::synthetic_entry(
-            std::path::PathBuf::from("/fixture").join(name), true, 0, None, String::new(),
-        ).unwrap();
+        let entry = |name: &str| {
+            crate::search::synthetic_entry(
+                std::path::PathBuf::from("/fixture").join(name),
+                true,
+                0,
+                None,
+                String::new(),
+            )
+            .unwrap()
+        };
         snapshot.top_level = vec![(entry("same"), 25), (entry("removed"), 20)];
         let saved = SavedSummary::parse(&snapshot_json(&snapshot).unwrap()).unwrap();
         snapshot.top_level = vec![(entry("same"), 50), (entry("new"), 10)];
         let (changes, limited) = saved.top_level_changes(&snapshot).unwrap();
         assert!(!limited);
-        let deltas = |changes: Vec<ScanChange<'_>>| changes.into_iter().map(|row| (row.path.to_path_buf(), row.difference())).collect::<Vec<_>>();
-        assert_eq!(deltas(changes), [
-            (std::path::PathBuf::from("/fixture/same"), 25),
-            (std::path::PathBuf::from("/fixture/removed"), -20),
-            (std::path::PathBuf::from("/fixture/new"), 10),
-        ]);
+        let deltas = |changes: Vec<ScanChange<'_>>| {
+            changes
+                .into_iter()
+                .map(|row| (row.path.to_path_buf(), row.difference()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            deltas(changes),
+            [
+                (std::path::PathBuf::from("/fixture/same"), 25),
+                (std::path::PathBuf::from("/fixture/removed"), -20),
+                (std::path::PathBuf::from("/fixture/new"), 10),
+            ]
+        );
 
         let csv = saved.comparison_csv(&snapshot).unwrap();
-        let rows = csv::Reader::from_reader(csv.as_bytes()).records()
-            .collect::<Result<Vec<_>, _>>().unwrap();
+        let rows = csv::Reader::from_reader(csv.as_bytes())
+            .records()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert_eq!(rows.len(), 4);
         assert_eq!(&rows[0][1], "total");
         assert_eq!(&rows[2][5], "20");
@@ -2023,7 +2527,10 @@ mod tests {
         snapshot.top_level_truncated = true;
         let (changes, limited) = saved.top_level_changes(&snapshot).unwrap();
         assert!(limited);
-        assert_eq!(deltas(changes), [(std::path::PathBuf::from("/fixture/same"), 25)]);
+        assert_eq!(
+            deltas(changes),
+            [(std::path::PathBuf::from("/fixture/same"), 25)]
+        );
         let comparison = saved.map_comparison(&snapshot).unwrap();
         assert_eq!(comparison.len(), 1);
         assert_eq!(comparison[Path::new("/fixture/same")], 25);
@@ -2045,8 +2552,12 @@ mod tests {
         snapshot.cancelled = true;
         assert!(saved.change_from(&snapshot).is_err());
 
-        let mut old: serde_json::Value = serde_json::from_str(&summary_json(&snapshot).unwrap()).unwrap();
-        old["status"].as_object_mut().unwrap().remove("cross_filesystems");
+        let mut old: serde_json::Value =
+            serde_json::from_str(&summary_json(&snapshot).unwrap()).unwrap();
+        old["status"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cross_filesystems");
         assert!(SavedSummary::parse(&old.to_string()).is_ok());
     }
 
@@ -2056,7 +2567,14 @@ mod tests {
         for exported in [
             snapshot_json(&snapshot).unwrap(),
             summary_json(&snapshot).unwrap(),
-            selected_json(&snapshot, JsonSections { map: false, ..Default::default() }).unwrap(),
+            selected_json(
+                &snapshot,
+                JsonSections {
+                    map: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
         ] {
             let loaded = SavedSummary::parse(&exported).unwrap();
             assert_eq!(loaded.root, snapshot.root);
@@ -2075,26 +2593,47 @@ mod tests {
         let mut snapshot = snapshot();
         snapshot.nodes[0].path = "/outside".into();
         snapshot.largest_files = vec![crate::tree_overview::RankedFile::new(
-            snapshot.root.join("retained"), 42, None,
+            snapshot.root.join("retained"),
+            42,
+            None,
         )];
         snapshot.smallest_files.files = vec![crate::tree_overview::RankedFile::new(
-            snapshot.root.join("empty.txt"), 0, Some(std::time::UNIX_EPOCH),
+            snapshot.root.join("empty.txt"),
+            0,
+            Some(std::time::UNIX_EPOCH),
         )];
         snapshot.smallest_files.truncated = true;
-        snapshot.extensions.groups.push(("txt".into(), crate::tree_overview::ExtensionTotal {
-            files: 2, value: 42, ..Default::default()
-        }));
-        assert!(snapshot_json(&snapshot).is_err());
-        let report: serde_json::Value = serde_json::from_str(&selected_json(
-            &snapshot, JsonSections {
-                directories: false, map: false, largest_files: true, inaccessible_paths: false,
-                smallest_files: true, extensions: true,
+        snapshot.extensions.groups.push((
+            "txt".into(),
+            crate::tree_overview::ExtensionTotal {
+                files: 2,
+                value: 42,
+                ..Default::default()
             },
-        ).unwrap()).unwrap();
+        ));
+        assert!(snapshot_json(&snapshot).is_err());
+        let report: serde_json::Value = serde_json::from_str(
+            &selected_json(
+                &snapshot,
+                JsonSections {
+                    directories: false,
+                    map: false,
+                    largest_files: true,
+                    inaccessible_paths: false,
+                    smallest_files: true,
+                    extensions: true,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(report["scope"], "selected_disk_usage_sections");
         assert_eq!(report["largest_files"][0]["bytes"], 42);
         assert_eq!(report["smallest_files"][0]["relative_path"], "empty.txt");
-        assert_eq!(report["smallest_files"][0]["modified_utc"], "1970-01-01T00:00:00Z");
+        assert_eq!(
+            report["smallest_files"][0]["modified_utc"],
+            "1970-01-01T00:00:00Z"
+        );
         assert_eq!(report["smallest_files_truncated"], true);
         assert_eq!(report["extensions"]["known_total"], 42);
         assert_eq!(report["extensions"]["groups"][0]["extension"], "txt");
@@ -2108,14 +2647,19 @@ mod tests {
     fn summary_json_preserves_totals_and_scope_without_enumerating_rows() {
         let mut snapshot = snapshot();
         snapshot.progress.root_volume_space = Some(crate::native_effect::VolumeSpace {
-            total_bytes: 1000, available_bytes: 250, used_bytes: 600, reserved_free_bytes: 150,
+            total_bytes: 1000,
+            available_bytes: 250,
+            used_bytes: 600,
+            reserved_free_bytes: 150,
         });
         snapshot.cancelled = true;
         snapshot.progress.skipped_mounts = 2;
         snapshot.inaccessible_count = 1;
         snapshot.inaccessible_paths = vec![snapshot.root.join("unreadable")];
-        let full: serde_json::Value = serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
-        let summary: serde_json::Value = serde_json::from_str(&summary_json(&snapshot).unwrap()).unwrap();
+        let full: serde_json::Value =
+            serde_json::from_str(&snapshot_json(&snapshot).unwrap()).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_str(&summary_json(&snapshot).unwrap()).unwrap();
         assert_eq!(summary["root_volume_space"]["total_bytes"], 1000);
         assert_eq!(summary["root_volume_space"]["available_bytes"], 250);
         assert_eq!(summary["root_volume_space"]["used_bytes"], 600);

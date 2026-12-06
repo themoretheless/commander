@@ -71,7 +71,8 @@ fn return_points_survive_saved_open_and_closed_tabs() {
     assert_eq!(overridden.left.return_point, launch);
 
     let mut malformed = serde_json::to_value(&saved).unwrap();
-    malformed["entries"][0]["return_point"] = serde_json::json!({"platform": "foreign", "path": []});
+    malformed["entries"][0]["return_point"] =
+        serde_json::json!({"platform": "foreign", "path": []});
     let malformed: SavedTabs = serde_json::from_value(malformed).unwrap();
     let mut recovered = Workspace::new(current.clone(), temp.path().into());
     recovered.restore_tabs(&malformed, &SavedTabs::default());
@@ -111,14 +112,20 @@ fn copied_tabs_inherit_the_return_point_independently() {
     assert!(ws.copy_tab_to_other_at(side, 0));
     for destination in [side, side.other()] {
         assert_eq!(
-            ws.tab_snapshot(destination).entries[1].return_point.as_ref(),
+            ws.tab_snapshot(destination).entries[1]
+                .return_point
+                .as_ref(),
             Some(&point)
         );
         assert_eq!(ws.active_tab_index(destination), 0);
     }
 
     assert!(ws.reset_tab_return_point(side.other(), 1, ws.tab_revision(), &folder));
-    assert!(ws.tab_snapshot(side.other()).entries[1].return_point.is_none());
+    assert!(
+        ws.tab_snapshot(side.other()).entries[1]
+            .return_point
+            .is_none()
+    );
     assert_eq!(ws.tab_snapshot(side).entries[1].return_point, Some(point));
 }
 
@@ -138,7 +145,11 @@ fn opening_a_return_point_in_background_preserves_the_source_tab() {
     assert!(ws.tab_return_point_capture_matches(side, 0, revision, &folder, &replacement));
     assert!(ws.set_folder_return_point(side, point.clone()));
     assert!(!ws.open_tab_return_point_in_background(
-        side, 0, revision, &folder, temp.path().into(),
+        side,
+        0,
+        revision,
+        &folder,
+        temp.path().into(),
     ));
     assert!(ws.open_tab_return_point_in_background(side, 0, revision, &folder, point.clone()));
     let snapshot = ws.tab_snapshot(side);
@@ -498,7 +509,10 @@ fn closing_shown_tabs_preserves_protected_tabs_and_a_survivor_per_pane() {
     assert_eq!(ws.close_captured_tabs(&mixed), None);
     assert_eq!(ws.tab_choices(), before);
 
-    assert_eq!(ws.close_captured_tabs(&before), Some(([1, 1], [false, true])));
+    assert_eq!(
+        ws.close_captured_tabs(&before),
+        Some(([1, 1], [false, true]))
+    );
     assert_eq!(ws.active, left);
     assert_eq!(ws.left.current_path, root);
     assert_eq!(ws.right.current_path, b);
@@ -514,7 +528,9 @@ fn closing_shown_tabs_preserves_protected_tabs_and_a_survivor_per_pane() {
     assert!(ws.reopen_last_closed_tab_group([1, 1], revision));
     let restored = ws.tab_choices();
     assert!(restored.iter().zip(before).all(|(actual, original)| {
-        actual.side == original.side && actual.index == original.index && actual.path == original.path
+        actual.side == original.side
+            && actual.index == original.index
+            && actual.path == original.path
     }));
     assert_eq!(restored.len(), 4);
     assert_eq!(ws.right.current_path, b);
@@ -1865,10 +1881,16 @@ fn typed_file_reveal_validates_and_focuses_in_foreground_or_background() {
     assert!(ws.reveal_typed_path_in_tab(side, target.clone(), true));
     assert_eq!(ws.active_tab_index(side), 1);
     ws.left.refresh();
-    assert_eq!(ws.left.cursor_entry().map(|entry| &entry.path), Some(&target));
+    assert_eq!(
+        ws.left.cursor_entry().map(|entry| &entry.path),
+        Some(&target)
+    );
     assert!(ws.select_tab(side, 2));
     ws.left.refresh();
-    assert_eq!(ws.left.cursor_entry().map(|entry| &entry.path), Some(&target));
+    assert_eq!(
+        ws.left.cursor_entry().map(|entry| &entry.path),
+        Some(&target)
+    );
 
     while ws.tab_count(side) < MAX_TABS {
         assert!(ws.new_background_tab(side, temp.path().into()));
@@ -3824,7 +3846,6 @@ fn copying_open_tab_paths_uses_display_order_and_the_focused_pane() {
     assert_eq!(ws.active, side);
 }
 
-
 #[test]
 fn clicking_other_pane_tabs_can_preserve_the_active_pane_and_selection() {
     let left = crate::testutil::TempDir::new();
@@ -3856,7 +3877,6 @@ fn clicking_other_pane_tabs_can_preserve_the_active_pane_and_selection() {
     assert!(ws.left.is_selected(&selected));
 }
 
-
 #[test]
 fn new_tabs_at_end_append_foreground_background_and_grouped_results() {
     let root = crate::testutil::TempDir::new();
@@ -3876,6 +3896,20 @@ fn new_tabs_at_end_append_foreground_background_and_grouped_results() {
     assert!(ws.reveal_typed_path_in_tab(side, target.clone(), true));
     assert_eq!(ws.active_tab_index(side), 4);
     assert_eq!(ws.left.current_path, target.parent().unwrap());
-    let paths: Vec<_> = ws.tab_snapshot(side).entries.into_iter().map(|tab| tab.path).collect();
-    assert_eq!(paths, [root.path().to_path_buf(), first, foreground, grouped, target.parent().unwrap().to_path_buf()]);
+    let paths: Vec<_> = ws
+        .tab_snapshot(side)
+        .entries
+        .into_iter()
+        .map(|tab| tab.path)
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            root.path().to_path_buf(),
+            first,
+            foreground,
+            grouped,
+            target.parent().unwrap().to_path_buf()
+        ]
+    );
 }

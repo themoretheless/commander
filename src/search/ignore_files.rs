@@ -22,15 +22,27 @@ impl RuleFile {
     fn line_of(&self, pattern: &str) -> Option<usize> {
         // The matcher keeps the last matching rule. Its original spelling
         // strips trailing whitespace unless the last space is escaped.
-        self.source.trim_start_matches('\u{feff}').lines().enumerate()
+        self.source
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .enumerate()
             .filter_map(|(index, line)| {
-                let original = if line.ends_with("\\ ") { line } else { line.trim_end() };
+                let original = if line.ends_with("\\ ") {
+                    line
+                } else {
+                    line.trim_end()
+                };
                 (original == pattern).then_some(index + 1)
             })
             .last()
     }
 
-    fn decision(&self, path: &Path, is_dir: bool, examples: &mut Vec<IgnoredPathExample>) -> Option<bool> {
+    fn decision(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        examples: &mut Vec<IgnoredPathExample>,
+    ) -> Option<bool> {
         match self.matcher.matched(path, is_dir) {
             ignore::Match::None => None,
             ignore::Match::Whitelist(_) => Some(false),
@@ -103,13 +115,14 @@ impl Rules {
         let mut explicit = Vec::new();
         let mut problems = Problems::default();
         for path in paths {
-            if let Some(rules) = load_rules(root, &root.join(path), true, ignore_case, &mut problems) {
+            if let Some(rules) =
+                load_rules(root, &root.join(path), true, ignore_case, &mut problems)
+            {
                 explicit.push(rules);
             }
         }
-        let global = global_path.and_then(|path| {
-            load_rules(root, path, false, ignore_case, &mut problems)
-        });
+        let global =
+            global_path.and_then(|path| load_rules(root, path, false, ignore_case, &mut problems));
         // Higher-priority filenames win even if a lower-priority rule is deeper.
         let sources = [
             (".fdignore", enabled.fd_ignore),
@@ -127,7 +140,8 @@ impl Rules {
         Self {
             sources,
             directories: HashMap::new(),
-            include_parents: include_parents && (enabled.git || enabled.dot_ignore || enabled.fd_ignore || enabled.rg_ignore),
+            include_parents: include_parents
+                && (enabled.git || enabled.dot_ignore || enabled.fd_ignore || enabled.rg_ignore),
             ignore_case,
             explicit,
             global,
@@ -200,7 +214,8 @@ impl Rules {
         }
         if let Some(cache) = &mut self.repository_rules
             && let Some(parent) = path.parent()
-            && let Some(rules) = repository_rules(parent, cache, self.ignore_case, &mut self.problems)
+            && let Some(rules) =
+                repository_rules(parent, cache, self.ignore_case, &mut self.problems)
             && let Some(ignored) = rules.decision(path, is_dir, &mut self.examples)
         {
             return ignored;
@@ -214,7 +229,10 @@ impl Rules {
                 return ignored;
             }
         }
-        self.global.as_ref().and_then(|rules| rules.decision(path, is_dir, &mut self.examples)).unwrap_or(false)
+        self.global
+            .as_ref()
+            .and_then(|rules| rules.decision(path, is_dir, &mut self.examples))
+            .unwrap_or(false)
     }
 }
 
@@ -235,8 +253,14 @@ fn repository_rules(
         match git_directory(ancestor) {
             Ok(None) => {}
             Ok(Some(git_dir)) => {
-                rules = load_rules(ancestor, &git_dir.join("info/exclude"), false, ignore_case, problems)
-                    .map(Arc::new);
+                rules = load_rules(
+                    ancestor,
+                    &git_dir.join("info/exclude"),
+                    false,
+                    ignore_case,
+                    problems,
+                )
+                .map(Arc::new);
                 break;
             }
             Err(error) => {
@@ -398,11 +422,12 @@ fn read_text_snapshot(path: &Path, limit: u64) -> io::Result<Option<(String, std
     }
     let after = file.metadata()?;
     if after.len() != metadata.len() || after.modified().ok() != metadata.modified().ok() {
-        return Err(io::Error::other("Ignore rules or Git pointer changed while being read"));
+        return Err(io::Error::other(
+            "Ignore rules or Git pointer changed while being read",
+        ));
     }
     Ok(Some((text, metadata)))
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -415,13 +440,31 @@ mod tests {
         let global = tmp.file("global", "/GLOBAL.TXT\nkeep.txt\ncustom.txt\n");
         tmp.file("project/.gitignore", "!keep.txt\n");
         let custom = tmp.file("project/custom-ignore", "!custom.txt\n");
-        let mut rules = Rules::new(&root, RuleSources { git: true, repository: true, ..Default::default() }, false, true, &[custom], Some(&global));
+        let mut rules = Rules::new(
+            &root,
+            RuleSources {
+                git: true,
+                repository: true,
+                ..Default::default()
+            },
+            false,
+            true,
+            &[custom],
+            Some(&global),
+        );
         assert!(rules.is_ignored(&root, &root.join("global.txt"), false));
         assert!(!rules.is_ignored(&root, &root.join("sub/global.txt"), false));
         assert!(!rules.is_ignored(&root, &root.join("keep.txt"), false));
         assert!(!rules.is_ignored(&root, &root.join("custom.txt"), false));
 
-        let mut rules = Rules::new(&root, RuleSources::default(), false, false, &[], Some(&global));
+        let mut rules = Rules::new(
+            &root,
+            RuleSources::default(),
+            false,
+            false,
+            &[],
+            Some(&global),
+        );
         assert!(!rules.is_ignored(&root, &root.join("global.txt"), false));
         assert!(rules.is_ignored(&root, &root.join("GLOBAL.TXT"), false));
     }

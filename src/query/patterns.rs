@@ -190,7 +190,10 @@ pub fn compile_content_line(value: &str, case_sensitive: bool) -> Result<regex::
 }
 
 /// Match an entire line supplied without its terminator.
-pub fn compile_content_line_regex(value: &str, case_sensitive: bool) -> Result<regex::Regex, QueryError> {
+pub fn compile_content_line_regex(
+    value: &str,
+    case_sensitive: bool,
+) -> Result<regex::Regex, QueryError> {
     use regex_syntax::hir::Look;
     compile_bounded_content_regex(value, case_sensitive, Look::Start, Look::End)
 }
@@ -204,13 +207,19 @@ pub fn compile_content_mismatch_line(
         return compile_content_line_regex(value, case_sensitive);
     }
     if value.contains(['\r', '\n']) {
-        return Err(QueryError::new(value, "mismatchline expects one line without line terminators"));
+        return Err(QueryError::new(
+            value,
+            "mismatchline expects one line without line terminators",
+        ));
     }
     compile_content_line_regex(&regex::escape(value), case_sensitive)
 }
 
 /// Match a regex with Unicode half-word boundaries around the complete match.
-pub fn compile_content_word_regex(value: &str, case_sensitive: bool) -> Result<regex::Regex, QueryError> {
+pub fn compile_content_word_regex(
+    value: &str,
+    case_sensitive: bool,
+) -> Result<regex::Regex, QueryError> {
     use regex_syntax::hir::Look;
     compile_bounded_content_regex(
         value,
@@ -368,7 +377,10 @@ pub fn compile_directory_mask(
     compile_path_mask(value, case_sensitive, true, false)
 }
 
-pub fn compile_search_path_mask(value: &str, case_sensitive: bool) -> Result<SearchPathMask, QueryError> {
+pub fn compile_search_path_mask(
+    value: &str,
+    case_sensitive: bool,
+) -> Result<SearchPathMask, QueryError> {
     compile_path_mask(value, case_sensitive, false, false)
 }
 
@@ -385,18 +397,31 @@ pub(crate) fn compile_query_path_mask(
 }
 
 /// Match a literal search path using the same slash-separated paths as path globs.
-pub fn compile_search_exact_path(value: &str, case_sensitive: bool) -> Result<SearchPathMask, QueryError> {
+pub fn compile_search_exact_path(
+    value: &str,
+    case_sensitive: bool,
+) -> Result<SearchPathMask, QueryError> {
     let absolute = value.starts_with('/');
     let path = if absolute {
         &value[1..]
     } else {
         value.strip_prefix("./").unwrap_or(value)
     };
-    if path.split('/').any(|part| part.is_empty() || matches!(part, "." | "..")) {
-        return Err(QueryError::new(value, "expected a path without empty, . or .. components"));
+    if path
+        .split('/')
+        .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        return Err(QueryError::new(
+            value,
+            "expected a path without empty, . or .. components",
+        ));
     }
     let regex = compile_exact_name(path, case_sensitive)?;
-    Ok(if absolute { SearchPathMask::Absolute(regex) } else { SearchPathMask::Relative(regex) })
+    Ok(if absolute {
+        SearchPathMask::Absolute(regex)
+    } else {
+        SearchPathMask::Relative(regex)
+    })
 }
 
 fn compile_path_mask(

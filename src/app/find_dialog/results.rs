@@ -209,14 +209,28 @@ pub(super) fn preview_match_controls(
     if !can_preview_match(hit) {
         return None;
     }
-    let position = hit.explanation.components.iter().find_map(|component| component.position)?;
+    let position = hit
+        .explanation
+        .components
+        .iter()
+        .find_map(|component| component.position)?;
     let multiline = position.end_line > position.line;
-    let start = ui.button(if multiline { "Preview at match start" } else { "Preview at matching line" });
+    let start = ui.button(if multiline {
+        "Preview at match start"
+    } else {
+        "Preview at matching line"
+    });
     if start.clicked() {
-        return Some((crate::panel::PreviewIdentity::from_entry(&hit.entry), position.line));
+        return Some((
+            crate::panel::PreviewIdentity::from_entry(&hit.entry),
+            position.line,
+        ));
     }
     if multiline && ui.button("Preview at match end").clicked() {
-        return Some((crate::panel::PreviewIdentity::from_entry(&hit.entry), position.end_line));
+        return Some((
+            crate::panel::PreviewIdentity::from_entry(&hit.entry),
+            position.end_line,
+        ));
     }
     None
 }

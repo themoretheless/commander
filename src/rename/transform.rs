@@ -301,10 +301,20 @@ pub(super) fn rename_one_checked(
     let mut stem = apply_case(&stem, rule.case);
     use super::DatePosition;
     stem = match date {
-        Some((DatePosition::Prefix, date)) => format!("{date}{}{}{}", rule.prefix, stem, rule.suffix),
-        Some((DatePosition::Suffix, date)) => format!("{}{}{}{date}", rule.prefix, stem, rule.suffix),
+        Some((DatePosition::Prefix, date)) => {
+            format!("{date}{}{}{}", rule.prefix, stem, rule.suffix)
+        }
+        Some((DatePosition::Suffix, date)) => {
+            format!("{}{}{}{date}", rule.prefix, stem, rule.suffix)
+        }
         Some((DatePosition::Insert { offset, from_end }, date)) => {
-            let dated = super::InsertText { text: date.into(), offset, from_end, overwrite: false }.apply(&stem);
+            let dated = super::InsertText {
+                text: date.into(),
+                offset,
+                from_end,
+                overwrite: false,
+            }
+            .apply(&stem);
             format!("{}{}{}", rule.prefix, dated, rule.suffix)
         }
         None => format!("{}{}{}", rule.prefix, stem, rule.suffix),

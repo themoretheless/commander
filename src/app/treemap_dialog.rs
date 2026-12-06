@@ -1,9 +1,12 @@
 //! Responsive disk-usage map and cancellable compressed-tree overview.
 
 use super::*;
-use crate::{disk_usage_metric::SizeUnits, panel::FileEntry};
 use crate::selection_summary::{Kind, kind_of};
-use std::{collections::{BTreeMap, BTreeSet}, path::Path};
+use crate::{disk_usage_metric::SizeUnits, panel::FileEntry};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 const ROW_HEIGHT: f32 = 28.0;
 
@@ -103,7 +106,8 @@ impl MapColor {
         if let Some((_, category)) = cleanup_folder(root, &entry.path, build_directories) {
             return category;
         }
-        if candidates.and_then(|paths| paths.range(entry.path.clone()..).next())
+        if candidates
+            .and_then(|paths| paths.range(entry.path.clone()..).next())
             .is_some_and(|path| path.starts_with(&entry.path))
         {
             return Self::ContainsCleanupCandidates;
@@ -157,8 +161,11 @@ fn cleanup_folder<'a>(
         .take_while(|ancestor| *ancestor != root && ancestor.starts_with(root))
         .find_map(|ancestor| {
             let category = match ancestor.file_name()?.to_str()? {
-                "node_modules" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".cache" => MapColor::CacheName,
-                _ if build_directories.is_some_and(|paths| paths.contains(ancestor)) => MapColor::BuildName,
+                "node_modules" | "__pycache__" | ".pytest_cache" | ".mypy_cache"
+                | ".ruff_cache" | ".cache" => MapColor::CacheName,
+                _ if build_directories.is_some_and(|paths| paths.contains(ancestor)) => {
+                    MapColor::BuildName
+                }
                 _ => return None,
             };
             Some((ancestor, category))
@@ -182,10 +189,8 @@ impl App {
         let count_hard_link_aliases = state.count_hard_link_aliases
             && state.metric != crate::disk_usage_metric::Metric::FileCount;
         let repaint = ctx.clone();
-        if state
-            .overview
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.metric != state.metric
+        if state.overview.as_ref().is_some_and(|snapshot| {
+            snapshot.metric != state.metric
                 || snapshot.progress.skip_hidden_directories != state.skip_hidden_directories
                 || snapshot.progress.skip_hidden_files != state.skip_hidden_files
                 || snapshot.progress.count_hard_link_aliases != count_hard_link_aliases
@@ -196,8 +201,8 @@ impl App {
                 || snapshot.progress.gitignore_patterns != state.exclusion_patterns.uses_gitignore()
                 || snapshot.progress.file_types != state.file_types
                 || snapshot.progress.modified != state.modified
-                || snapshot.progress.file_age != state.file_age)
-        {
+                || snapshot.progress.file_age != state.file_age
+        }) {
             state.overview = None;
             state.tree_filter.invalidate();
         }
@@ -260,7 +265,12 @@ impl App {
         if let Some(state) = self.ui.tools.treemap.as_mut() {
             for event in events {
                 match event {
-                    crate::tree_overview::OverviewEvent::Progress { progress, largest, smallest, extensions } => {
+                    crate::tree_overview::OverviewEvent::Progress {
+                        progress,
+                        largest,
+                        smallest,
+                        extensions,
+                    } => {
                         state.progress = progress;
                         if let Some(ranking) = largest {
                             state.live_largest_files = ranking;
@@ -273,12 +283,23 @@ impl App {
                         }
                     }
                     crate::tree_overview::OverviewEvent::Complete(snapshot) => {
-                        if !snapshot.cancelled && !snapshot.inaccessible_paths.contains(&snapshot.root) {
-                            crate::session::remember_recent_directory(&mut self.recent_disk_usage_roots, &snapshot.root);
+                        if !snapshot.cancelled
+                            && !snapshot.inaccessible_paths.contains(&snapshot.root)
+                        {
+                            crate::session::remember_recent_directory(
+                                &mut self.recent_disk_usage_roots,
+                                &snapshot.root,
+                            );
                         }
-                        if state.tree_filter.options.branch.as_ref().is_some_and(|path| {
-                            !snapshot.nodes.iter().any(|node| &node.path == path)
-                        }) {
+                        if state
+                            .tree_filter
+                            .options
+                            .branch
+                            .as_ref()
+                            .is_some_and(|path| {
+                                !snapshot.nodes.iter().any(|node| &node.path == path)
+                            })
+                        {
                             state.tree_filter.options.branch = None;
                             if state.tree_share == DiskTreeShare::Branch {
                                 state.tree_share = DiskTreeShare::Root;
@@ -415,7 +436,12 @@ impl App {
         self.disk_usage_export_receiver = None;
         match result {
             Ok(path) => {
-                self.toast(ctx, crate::toasts::ToastKind::Success, format!("Saved {}", path.display()), false);
+                self.toast(
+                    ctx,
+                    crate::toasts::ToastKind::Success,
+                    format!("Saved {}", path.display()),
+                    false,
+                );
                 self.last_disk_usage_export = Some(path);
             }
             Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error, false),
@@ -427,7 +453,11 @@ impl App {
             self.toast(ctx, crate::toasts::ToastKind::Error, error, false);
             return;
         }
-        let DiskUsageSave { path, numbered, report } = request;
+        let DiskUsageSave {
+            path,
+            numbered,
+            report,
+        } = request;
         let text = match report {
             Ok(text) => text,
             Err(error) => {
@@ -437,14 +467,21 @@ impl App {
         };
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let wake = ctx.clone();
-        match std::thread::Builder::new().name("disk-usage-export".into()).spawn(move || {
-            let result = super::report_export::save_new(&path, text.as_bytes(), numbered)
-                .map_err(|error| format!("Could not save {}: {error}", path.display()));
-            let _ = sender.send(result);
-            wake.request_repaint();
-        }) {
+        match std::thread::Builder::new()
+            .name("disk-usage-export".into())
+            .spawn(move || {
+                let result = super::report_export::save_new(&path, text.as_bytes(), numbered)
+                    .map_err(|error| format!("Could not save {}: {error}", path.display()));
+                let _ = sender.send(result);
+                wake.request_repaint();
+            }) {
             Ok(_) => self.disk_usage_export_receiver = Some(receiver),
-            Err(error) => self.toast(ctx, crate::toasts::ToastKind::Error, error.to_string(), false),
+            Err(error) => self.toast(
+                ctx,
+                crate::toasts::ToastKind::Error,
+                error.to_string(),
+                false,
+            ),
         }
     }
 
@@ -715,7 +752,13 @@ impl App {
                 if changed_root {
                     history.visit(previous);
                 }
-                self.open_disk_usage(ctx, crate::workspace::TreemapSnapshot { dir, items: Vec::new() });
+                self.open_disk_usage(
+                    ctx,
+                    crate::workspace::TreemapSnapshot {
+                        dir,
+                        items: Vec::new(),
+                    },
+                );
                 if let Some(state) = &mut self.ui.tools.treemap {
                     state.scan_history = history;
                 }
@@ -759,7 +802,10 @@ impl App {
         }
         match result_action {
             Some(DiskUsageAction::RevealInBackground(path)) => {
-                if self.ws.reveal_typed_path_in_tab(self.ws.active, path, false) {
+                if self
+                    .ws
+                    .reveal_typed_path_in_tab(self.ws.active, path, false)
+                {
                     ctx.request_repaint();
                 } else {
                     self.toast(
@@ -790,11 +836,14 @@ impl App {
             }
             Some(DiskUsageAction::ShowInFilePane { path, is_dir }) => {
                 let destination = self.ui.tools.side.map(ActivePanel::other);
-                if destination.is_some_and(|side| self.ws.show_disk_usage_result(side, &path, is_dir)) {
+                if destination
+                    .is_some_and(|side| self.ws.show_disk_usage_result(side, &path, is_dir))
+                {
                     ctx.request_repaint();
                 } else {
                     self.toast(
-                        ctx, crate::toasts::ToastKind::Error,
+                        ctx,
+                        crate::toasts::ToastKind::Error,
                         format!("Could not show item in the file pane: {}", path.display()),
                         false,
                     );
@@ -804,7 +853,8 @@ impl App {
             Some(DiskUsageAction::Exclude(path)) => {
                 if let Some(state) = self.ui.tools.treemap.as_mut()
                     && state.run.is_none()
-                    && path != state.initial.dir && path.starts_with(&state.initial.dir)
+                    && path != state.initial.dir
+                    && path.starts_with(&state.initial.dir)
                     && state.excluded_files.len() < crate::tree_overview::EXCLUDED_FILE_CAP
                 {
                     rescan |= std::sync::Arc::make_mut(&mut state.excluded_files).insert(path);
@@ -838,7 +888,8 @@ impl App {
 #[derive(Default)]
 pub(super) struct MountedVolumeSpace {
     results: BTreeMap<PathBuf, Option<crate::native_effect::VolumeSpace>>,
-    receiver: Option<std::sync::mpsc::Receiver<(PathBuf, Option<crate::native_effect::VolumeSpace>)>>,
+    receiver:
+        Option<std::sync::mpsc::Receiver<(PathBuf, Option<crate::native_effect::VolumeSpace>)>>,
     sort: VolumeSort,
 }
 
@@ -861,17 +912,21 @@ impl MountedVolumeSpace {
         }
         let (sender, receiver) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
-        if std::thread::Builder::new().name("mounted-volume-space".into()).spawn(move || {
-            for root in roots {
-                let space = crate::native_effect::probe_volume_space(&root);
-                if sender.send((root, space)).is_err() {
-                    return;
+        if std::thread::Builder::new()
+            .name("mounted-volume-space".into())
+            .spawn(move || {
+                for root in roots {
+                    let space = crate::native_effect::probe_volume_space(&root);
+                    if sender.send((root, space)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
                 }
+                drop(sender);
                 ctx.request_repaint();
-            }
-            drop(sender);
-            ctx.request_repaint();
-        }).is_ok() {
+            })
+            .is_ok()
+        {
             self.receiver = Some(receiver);
         }
     }
@@ -879,10 +934,14 @@ impl MountedVolumeSpace {
     fn poll(&mut self) {
         use std::sync::mpsc::TryRecvError;
 
-        let Some(receiver) = &self.receiver else { return };
+        let Some(receiver) = &self.receiver else {
+            return;
+        };
         loop {
             match receiver.try_recv() {
-                Ok((root, space)) => { self.results.insert(root, space); }
+                Ok((root, space)) => {
+                    self.results.insert(root, space);
+                }
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
                     self.receiver = None;
@@ -938,7 +997,14 @@ enum ScanDirection {
 }
 
 fn scan_history_shortcut(event: &egui::Event) -> Option<(ScanDirection, bool)> {
-    let egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } = event else {
+    let egui::Event::Key {
+        key,
+        physical_key,
+        pressed: true,
+        repeat,
+        modifiers,
+    } = event
+    else {
         return None;
     };
     if *modifiers != egui::Modifiers::ALT {
@@ -1023,15 +1089,17 @@ fn scan_history_button(
             ui.close();
             return;
         }
-        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-            for (offset, target) in captured.iter().rev().enumerate() {
-                let path = target.dir.to_string_lossy().escape_debug().to_string();
-                if ui.button(&path).on_hover_text(&path).clicked() {
-                    distance = Some(offset + 1);
-                    ui.close();
+        egui::ScrollArea::vertical()
+            .max_height(300.0)
+            .show(ui, |ui| {
+                for (offset, target) in captured.iter().rev().enumerate() {
+                    let path = target.dir.to_string_lossy().escape_debug().to_string();
+                    if ui.button(&path).on_hover_text(&path).clicked() {
+                        distance = Some(offset + 1);
+                        ui.close();
+                    }
                 }
-            }
-        });
+            });
     });
     if popup.is_none() {
         ui.ctx().data_mut(|data| data.remove::<Binding>(key));
@@ -1045,7 +1113,11 @@ fn step_scan_history(
     distance: usize,
 ) -> Result<bool, String> {
     let entries = state.scan_history.entries(direction);
-    let Some(index) = entries.len().checked_sub(distance).filter(|&index| index < entries.len()) else {
+    let Some(index) = entries
+        .len()
+        .checked_sub(distance)
+        .filter(|&index| index < entries.len())
+    else {
         return Ok(false);
     };
     let target = entries[index].clone();
@@ -1053,7 +1125,10 @@ fn step_scan_history(
     retarget_disk_usage_scan(state, target.dir)?;
     state.excluded_directories = target.excluded_directories;
     state.excluded_files = target.excluded_files;
-    let crossed = state.scan_history.entries_mut(direction).split_off(index + 1);
+    let crossed = state
+        .scan_history
+        .entries_mut(direction)
+        .split_off(index + 1);
     state.scan_history.entries_mut(direction).pop();
     let opposite = match direction {
         ScanDirection::Back => ScanDirection::Forward,
@@ -1071,24 +1146,32 @@ fn retarget_disk_usage_scan(state: &mut DiskUsageState, dir: PathBuf) -> Result<
     }
     let patterns = if state.exclusion_patterns.uses_gitignore() {
         Some(crate::tree_overview::DirectoryPatterns::compile_gitignore(
-            &dir, &state.exclusion_patterns.lines.join("\n"),
+            &dir,
+            &state.exclusion_patterns.lines.join("\n"),
         )?)
     } else {
         None
     };
     let rebase = |paths: &BTreeSet<PathBuf>| {
-        paths.iter().filter_map(|path| {
-            let relative = path.strip_prefix(&state.initial.dir).ok()?;
-            (!relative.as_os_str().is_empty()).then(|| dir.join(relative))
-        }).collect::<BTreeSet<_>>()
+        paths
+            .iter()
+            .filter_map(|path| {
+                let relative = path.strip_prefix(&state.initial.dir).ok()?;
+                (!relative.as_os_str().is_empty()).then(|| dir.join(relative))
+            })
+            .collect::<BTreeSet<_>>()
     };
     // Overlapping roots keep exact exclusions at their original paths.
     if dir.starts_with(&state.initial.dir) {
         let within_new_root = |paths: &BTreeSet<PathBuf>| {
-            paths.iter().filter(|path| *path != &dir && path.starts_with(&dir))
-                .cloned().collect::<BTreeSet<_>>()
+            paths
+                .iter()
+                .filter(|path| *path != &dir && path.starts_with(&dir))
+                .cloned()
+                .collect::<BTreeSet<_>>()
         };
-        state.excluded_directories = std::sync::Arc::new(within_new_root(&state.excluded_directories));
+        state.excluded_directories =
+            std::sync::Arc::new(within_new_root(&state.excluded_directories));
         state.excluded_files = std::sync::Arc::new(within_new_root(&state.excluded_files));
     } else if !state.initial.dir.starts_with(&dir) {
         state.excluded_directories = std::sync::Arc::new(rebase(&state.excluded_directories));
@@ -1098,7 +1181,10 @@ fn retarget_disk_usage_scan(state: &mut DiskUsageState, dir: PathBuf) -> Result<
         state.exclusion_patterns = patterns;
     }
     state.exclusion_pattern_import = Default::default();
-    state.initial = crate::workspace::TreemapSnapshot { dir, items: Vec::new() };
+    state.initial = crate::workspace::TreemapSnapshot {
+        dir,
+        items: Vec::new(),
+    };
     state.scan_folder_input.clear();
     state.scan_folder_probe = None;
     state.overview = None;
@@ -1123,17 +1209,29 @@ fn bookmark_disk_usage_root(
 ) -> Option<PathBuf> {
     let root = &state.initial.dir;
     let saved = bookmarks.contains(root);
-    let available = state.run.is_none() && state.error.is_none()
+    let available = state.run.is_none()
+        && state.error.is_none()
         && state.overview.as_ref().is_some_and(|snapshot| {
-            &snapshot.root == root && !snapshot.cancelled && !snapshot.inaccessible_paths.contains(root)
+            &snapshot.root == root
+                && !snapshot.cancelled
+                && !snapshot.inaccessible_paths.contains(root)
         });
-    let response = ui.add_enabled(
-        available && !saved,
-        egui::Button::new(if saved { "In Favorites" } else { "Add scan folder to Favorites" }),
-    ).on_hover_text(root.display().to_string());
+    let response = ui
+        .add_enabled(
+            available && !saved,
+            egui::Button::new(if saved {
+                "In Favorites"
+            } else {
+                "Add scan folder to Favorites"
+            }),
+        )
+        .on_hover_text(root.display().to_string());
     #[cfg(test)]
     ui.ctx().data_mut(|data| {
-        data.insert_temp(egui::Id::new("disk-usage-bookmark-root"), (response.rect, response.enabled()));
+        data.insert_temp(
+            egui::Id::new("disk-usage-bookmark-root"),
+            (response.rect, response.enabled()),
+        );
     });
     response.clicked().then(|| root.clone())
 }
@@ -1147,68 +1245,92 @@ fn choose_disk_usage_folder(
     probe_port: &std::sync::Arc<dyn crate::pathname::DirectoryProbePort>,
 ) -> Option<(PathBuf, bool)> {
     let (_, menu) = egui::containers::menu::MenuButton::new("Scan folder…")
-        .config(egui::containers::menu::MenuConfig::new()
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+        .config(
+            egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+        )
         .ui(ui, |ui| {
-        let label = ui.label("Folder path");
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut state.scan_folder_input)
-                .desired_width(280.0)
-                .char_limit(4096)
-                .hint_text("/path, ~/folder or ./subfolder"),
-        ).labelled_by(label.id);
-        ui.checkbox(&mut state.reuse_folder_scan_filters, "Reuse current scan filters");
-        if let Some(target) = show_bookmarked_scan_roots(
-            ui, &state.initial.dir, bookmarks, &mut state.disk_usage_favorites_query,
-        ) {
-            ui.close();
-            return Some((target, state.reuse_folder_scan_filters));
-        }
-        if let Some(target) = show_recent_disk_usage_roots(
-            ui, &state.initial.dir, recent, &mut state.recent_disk_usage_query,
-        ) {
-            ui.close();
-            return Some((target, state.reuse_folder_scan_filters));
-        }
-        let input = &state.scan_folder_input;
-        if input.trim().is_empty() {
-            state.scan_folder_probe = None;
-            return None;
-        }
-        let now = ui.input(|input| input.time);
-        let probe = state.scan_folder_probe.get_or_insert_with(|| {
-            crate::path_probe::PathProbeController::new_at(
-                edit.id.value(), input.clone(),
-                dirs::home_dir().unwrap_or_else(|| state.initial.dir.clone()),
-                state.initial.dir.clone(), now,
-            )
+            let label = ui.label("Folder path");
+            let edit = ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.scan_folder_input)
+                        .desired_width(280.0)
+                        .char_limit(4096)
+                        .hint_text("/path, ~/folder or ./subfolder"),
+                )
+                .labelled_by(label.id);
+            ui.checkbox(
+                &mut state.reuse_folder_scan_filters,
+                "Reuse current scan filters",
+            );
+            if let Some(target) = show_bookmarked_scan_roots(
+                ui,
+                &state.initial.dir,
+                bookmarks,
+                &mut state.disk_usage_favorites_query,
+            ) {
+                ui.close();
+                return Some((target, state.reuse_folder_scan_filters));
+            }
+            if let Some(target) = show_recent_disk_usage_roots(
+                ui,
+                &state.initial.dir,
+                recent,
+                &mut state.recent_disk_usage_query,
+            ) {
+                ui.close();
+                return Some((target, state.reuse_folder_scan_filters));
+            }
+            let input = &state.scan_folder_input;
+            if input.trim().is_empty() {
+                state.scan_folder_probe = None;
+                return None;
+            }
+            let now = ui.input(|input| input.time);
+            let probe = state.scan_folder_probe.get_or_insert_with(|| {
+                crate::path_probe::PathProbeController::new_at(
+                    edit.id.value(),
+                    input.clone(),
+                    dirs::home_dir().unwrap_or_else(|| state.initial.dir.clone()),
+                    state.initial.dir.clone(),
+                    now,
+                )
+            });
+            if probe.input() != input {
+                probe.replace_input(input, now);
+            }
+            let ctx = ui.ctx().clone();
+            probe.drive(
+                now,
+                workload,
+                std::sync::Arc::clone(probe_port),
+                std::sync::Arc::new(move || ctx.request_repaint()),
+            );
+            if let Some(delay) = probe.repaint_after(now) {
+                ui.ctx().request_repaint_after(delay);
+            }
+            let path = probe.validated_path(input);
+            if path.is_none() {
+                let message =
+                    if matches!(probe.status(), crate::path_probe::ProbeStatus::ValidEntry) {
+                        "Choose a directory to scan.".into()
+                    } else {
+                        probe.status().message()
+                    };
+                ui.small(message);
+            }
+            let submit = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if (ui
+                .add_enabled(path.is_some(), egui::Button::new("Start scan"))
+                .clicked()
+                || submit)
+                && let Some(path) = path
+            {
+                ui.close();
+                return Some((path.to_path_buf(), state.reuse_folder_scan_filters));
+            }
+            None
         });
-        if probe.input() != input {
-            probe.replace_input(input, now);
-        }
-        let ctx = ui.ctx().clone();
-        probe.drive(now, workload, std::sync::Arc::clone(probe_port), std::sync::Arc::new(move || ctx.request_repaint()));
-        if let Some(delay) = probe.repaint_after(now) {
-            ui.ctx().request_repaint_after(delay);
-        }
-        let path = probe.validated_path(input);
-        if path.is_none() {
-            let message = if matches!(probe.status(), crate::path_probe::ProbeStatus::ValidEntry) {
-                "Choose a directory to scan.".into()
-            } else {
-                probe.status().message()
-            };
-            ui.small(message);
-        }
-        let submit = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        if (ui.add_enabled(path.is_some(), egui::Button::new("Start scan")).clicked() || submit)
-            && let Some(path) = path
-        {
-            ui.close();
-            return Some((path.to_path_buf(), state.reuse_folder_scan_filters));
-        }
-        None
-    });
     menu.and_then(|response| response.inner)
 }
 
@@ -1224,17 +1346,26 @@ fn show_bookmarked_scan_roots(
     ui.label("Favorites");
     let query_changed = disk_usage_path_filter(ui, "Filter favorites", "Name or path", query);
     let normalized = query.trim().to_lowercase();
-    let mut matches = bookmarks.iter().filter(|bookmark| {
-        bookmark.path.is_absolute()
-            && (normalized.is_empty()
-                || bookmark.name.to_lowercase().contains(&normalized)
-                || bookmark.path.to_string_lossy().to_lowercase().contains(&normalized))
-    }).peekable();
+    let mut matches = bookmarks
+        .iter()
+        .filter(|bookmark| {
+            bookmark.path.is_absolute()
+                && (normalized.is_empty()
+                    || bookmark.name.to_lowercase().contains(&normalized)
+                    || bookmark
+                        .path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&normalized))
+        })
+        .peekable();
     if matches.peek().is_none() {
         ui.label("No matching favorites.");
         return None;
     }
-    let mut scroll = egui::ScrollArea::vertical().id_salt("disk-usage-favorites").max_height(120.0);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt("disk-usage-favorites")
+        .max_height(120.0);
     if query_changed {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
@@ -1242,34 +1373,47 @@ fn show_bookmarked_scan_roots(
         .show(ui, |ui| {
             let mut selected = None;
             for bookmark in matches {
-                let response = ui.push_id(&bookmark.path, |ui| {
-                    ui.selectable_label(bookmark.path == current, &bookmark.name)
-                        .on_hover_text(bookmark.path.display().to_string())
-                }).inner;
+                let response = ui
+                    .push_id(&bookmark.path, |ui| {
+                        ui.selectable_label(bookmark.path == current, &bookmark.name)
+                            .on_hover_text(bookmark.path.display().to_string())
+                    })
+                    .inner;
                 #[cfg(test)]
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new(("disk-usage-favorite", &bookmark.path)), response.rect);
+                    data.insert_temp(
+                        egui::Id::new(("disk-usage-favorite", &bookmark.path)),
+                        response.rect,
+                    );
                 });
                 if response.clicked() {
                     selected = Some(bookmark.path.clone());
                 }
             }
             selected
-        }).inner
+        })
+        .inner
 }
 
 fn disk_usage_path_filter(ui: &mut egui::Ui, label: &str, hint: &str, query: &mut String) -> bool {
     ui.horizontal(|ui| {
         let label = ui.label(label);
-        let edit = ui.add(egui::TextEdit::singleline(query).desired_width(150.0)
-            .char_limit(256).hint_text(hint)).labelled_by(label.id);
+        let edit = ui
+            .add(
+                egui::TextEdit::singleline(query)
+                    .desired_width(150.0)
+                    .char_limit(256)
+                    .hint_text(hint),
+            )
+            .labelled_by(label.id);
         let clear = ui.add_enabled(!query.is_empty(), egui::Button::new("Clear"));
         if clear.clicked() {
             query.clear();
             edit.request_focus();
         }
         edit.changed() || clear.clicked()
-    }).inner
+    })
+    .inner
 }
 
 fn show_recent_disk_usage_roots(
@@ -1283,7 +1427,11 @@ fn show_recent_disk_usage_roots(
     }
     ui.horizontal_wrapped(|ui| {
         ui.label("Recent scans");
-        if ui.button("Clear history").on_hover_text("Clear all recent scans.").clicked() {
+        if ui
+            .button("Clear history")
+            .on_hover_text("Clear all recent scans.")
+            .clicked()
+        {
             recent.clear();
             query.clear();
         }
@@ -1293,9 +1441,12 @@ fn show_recent_disk_usage_roots(
     }
     let query_changed = disk_usage_path_filter(ui, "Filter history", "Part of a path", query);
     let normalized = query.trim().to_lowercase();
-    let matches: Vec<_> = recent.iter().filter(|root| {
-        normalized.is_empty() || root.to_string_lossy().to_lowercase().contains(&normalized)
-    }).collect();
+    let matches: Vec<_> = recent
+        .iter()
+        .filter(|root| {
+            normalized.is_empty() || root.to_string_lossy().to_lowercase().contains(&normalized)
+        })
+        .collect();
     if matches.is_empty() {
         ui.label("No matching recent scans.");
         return None;
@@ -1310,19 +1461,30 @@ fn show_recent_disk_usage_roots(
         for root in matches {
             ui.push_id(root, |ui| {
                 ui.horizontal(|ui| {
-                    let button = ui.button("Forget")
+                    let button = ui
+                        .button("Forget")
                         .on_hover_text("Remove this folder from scan history.");
-                    button.widget_info(|| egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button, true, format!("Forget {}", root.display()),
-                    ));
+                    button.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            format!("Forget {}", root.display()),
+                        )
+                    });
                     #[cfg(test)]
                     ui.ctx().data_mut(|data| {
-                        data.insert_temp(egui::Id::new(("disk-usage-forget-recent", root)), button.rect);
+                        data.insert_temp(
+                            egui::Id::new(("disk-usage-forget-recent", root)),
+                            button.rect,
+                        );
                     });
                     if button.clicked() {
                         forget = Some(root.clone());
                     }
-                    if ui.selectable_label(root == current, root.to_string_lossy()).clicked() {
+                    if ui
+                        .selectable_label(root == current, root.to_string_lossy())
+                        .clicked()
+                    {
                         target = Some(root.clone());
                     }
                 });
@@ -1493,19 +1655,35 @@ fn choose_disk_usage_volume(
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn matching_volume_roots<'a>(
-    roots: &'a BTreeMap<PathBuf, crate::native_effect::MountedFilesystem>, query: &str,
+    roots: &'a BTreeMap<PathBuf, crate::native_effect::MountedFilesystem>,
+    query: &str,
 ) -> Vec<&'a PathBuf> {
     let query = query.trim().to_lowercase();
-    roots.iter().filter_map(|(root, filesystem)| {
-        (query.is_empty() || root.to_string_lossy().to_lowercase().contains(&query)
-            || filesystem.name.to_lowercase().contains(&query)
-            || filesystem.source.to_lowercase().contains(&query)
-            || (filesystem.read_only && "read-only".contains(&query))).then_some(root)
-    }).collect()
+    roots
+        .iter()
+        .filter_map(|(root, filesystem)| {
+            (query.is_empty()
+                || root.to_string_lossy().to_lowercase().contains(&query)
+                || filesystem.name.to_lowercase().contains(&query)
+                || filesystem.source.to_lowercase().contains(&query)
+                || (filesystem.read_only && "read-only".contains(&query)))
+            .then_some(root)
+        })
+        .collect()
 }
 
-fn disk_usage_change_label(metric: crate::disk_usage_metric::Metric, units: SizeUnits, change: i128) -> String {
-    let sign = if change > 0 { "+" } else if change < 0 { "−" } else { "" };
+fn disk_usage_change_label(
+    metric: crate::disk_usage_metric::Metric,
+    units: SizeUnits,
+    change: i128,
+) -> String {
+    let sign = if change > 0 {
+        "+"
+    } else if change < 0 {
+        "−"
+    } else {
+        ""
+    };
     let magnitude = metric.text(change.unsigned_abs() as u64, Default::default(), units);
     format!("{sign}{magnitude}")
 }
@@ -1522,7 +1700,9 @@ fn show_saved_disk_usage_summary(
         .id_salt("disk-usage-saved-summary")
         .show(ui, |ui| {
             if let Some(text) = state.saved_summary_import.disk_usage_report_controls(
-                ui, workload, &state.initial.dir,
+                ui,
+                workload,
+                &state.initial.dir,
             ) {
                 match crate::disk_usage_export::SavedSummary::parse(&text) {
                     Ok(summary) => {
@@ -1532,14 +1712,19 @@ fn show_saved_disk_usage_summary(
                     Err(error) => state.saved_summary_error = Some(error),
                 }
             }
-            let current = state.overview.as_ref().filter(|_| {
-                state.run.is_none() && state.error.is_none()
-            });
-            if ui.add_enabled(
-                !state.saved_summary_import.is_loading()
-                    && current.is_some_and(|snapshot| snapshot.measurement_complete()),
-                egui::Button::new("Use current scan as baseline"),
-            ).on_hover_text("Keep the current totals and map items for comparison after a rescan.")
+            let current = state
+                .overview
+                .as_ref()
+                .filter(|_| state.run.is_none() && state.error.is_none());
+            if ui
+                .add_enabled(
+                    !state.saved_summary_import.is_loading()
+                        && current.is_some_and(|snapshot| snapshot.measurement_complete()),
+                    egui::Button::new("Use current scan as baseline"),
+                )
+                .on_hover_text(
+                    "Keep the current totals and map items for comparison after a rescan.",
+                )
                 .on_disabled_hover_text("Available after scanning and report loading finish.")
                 .clicked()
                 && let Some(snapshot) = current
@@ -1565,21 +1750,26 @@ fn show_saved_disk_usage_summary(
                 ui.label(format!(
                     "{} · {} · {} folders · {} files",
                     report.metric.label(),
-                    report.metric.text(report.summary.known_value, measurement, state.size_units),
+                    report
+                        .metric
+                        .text(report.summary.known_value, measurement, state.size_units),
                     report.summary.directories,
                     report.summary.files,
                 ));
                 ui.small(format!(
                     "{} · {} unreadable paths",
-                    if report.status.cancelled { "Stopped" } else { "Finished" },
+                    if report.status.cancelled {
+                        "Stopped"
+                    } else {
+                        "Finished"
+                    },
                     report.status.inaccessible_count,
                 ));
                 if let Some(save_report) = save_report.as_deref_mut() {
                     ui.menu_button("Save baseline JSON", |ui| {
-                        for (include_directories, label) in [
-                            (true, "Include directory tree"),
-                            (false, "Totals and map"),
-                        ] {
+                        for (include_directories, label) in
+                            [(true, "Include directory tree"), (false, "Totals and map")]
+                        {
                             if ui.button(label).clicked() {
                                 *save_report = Some(DiskUsageSave {
                                     path: state.initial.dir.join("disk-usage-baseline.json"),
@@ -1594,7 +1784,8 @@ fn show_saved_disk_usage_summary(
                 if let Some(current) = current {
                     match report.change_from(current) {
                         Ok(change) => {
-                            let change = disk_usage_change_label(report.metric, state.size_units, change);
+                            let change =
+                                disk_usage_change_label(report.metric, state.size_units, change);
                             ui.label(format!("Change since saved scan: {change}"));
                             ui.horizontal_wrapped(|ui| {
                                 if ui.button("Copy comparison CSV").clicked() {
@@ -1619,28 +1810,50 @@ fn show_saved_disk_usage_summary(
                                     }
                                     for change in changes.into_iter().take(10) {
                                         let path = change.path;
-                                        let label = disk_usage_change_label(report.metric, state.size_units, change.difference());
-                                        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                                        let label = disk_usage_change_label(
+                                            report.metric,
+                                            state.size_units,
+                                            change.difference(),
+                                        );
+                                        let name = path
+                                            .file_name()
+                                            .unwrap_or(path.as_os_str())
+                                            .to_string_lossy();
                                         let caption = format!("{label} · {name}");
-                                        if let Some((entry, _)) = current.top_level.iter()
+                                        if let Some((entry, _)) = current
+                                            .top_level
+                                            .iter()
                                             .find(|(entry, _)| entry.path == path)
                                         {
-                                            let action = if entry.is_dir { "Explore on Map" } else { "Show in panel" };
-                                            if ui.add(egui::Button::new(caption).truncate())
-                                                .on_hover_text(format!("{action} · {}", path.display()))
+                                            let action = if entry.is_dir {
+                                                "Explore on Map"
+                                            } else {
+                                                "Show in panel"
+                                            };
+                                            if ui
+                                                .add(egui::Button::new(caption).truncate())
+                                                .on_hover_text(format!(
+                                                    "{action} · {}",
+                                                    path.display()
+                                                ))
                                                 .clicked()
                                             {
                                                 open = Some((entry.path.clone(), entry.is_dir));
                                             }
                                         } else {
                                             ui.add(egui::Label::new(caption).truncate())
-                                                .on_hover_text(format!("Absent from the current scan · {}", path.display()));
+                                                .on_hover_text(format!(
+                                                    "Absent from the current scan · {}",
+                                                    path.display()
+                                                ));
                                         }
                                     }
                                 });
                             }
                         }
-                        Err(reason) => { ui.small(reason); }
+                        Err(reason) => {
+                            ui.small(reason);
+                        }
                     }
                 }
                 if ui.button("Clear saved summary").clicked() {
@@ -1649,7 +1862,11 @@ fn show_saved_disk_usage_summary(
             }
         });
     if open.as_ref().is_some_and(|(_, is_dir)| *is_dir) {
-        let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), summary.header_response.id, false);
+        let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            summary.header_response.id,
+            false,
+        );
         header.set_open(false);
         header.store(ui.ctx());
         ui.ctx().request_repaint();
@@ -1709,7 +1926,13 @@ fn show_disk_usage_header(
                 });
                 *rescan |= response.clicked();
             }
-            for (mode, label) in [(DiskUsageMode::LargestFiles, "Largest files"), (DiskUsageMode::SmallestFiles, "Smallest files"), (DiskUsageMode::Extensions, "By extension"), (DiskUsageMode::Tree, "Tree"), (DiskUsageMode::Map, "Map")] {
+            for (mode, label) in [
+                (DiskUsageMode::LargestFiles, "Largest files"),
+                (DiskUsageMode::SmallestFiles, "Smallest files"),
+                (DiskUsageMode::Extensions, "By extension"),
+                (DiskUsageMode::Tree, "Tree"),
+                (DiskUsageMode::Map, "Map"),
+            ] {
                 let response = ui.selectable_value(&mut state.mode, mode, label);
                 #[cfg(any(test, feature = "visual-qa"))]
                 ui.ctx().data_mut(|data| {
@@ -1731,9 +1954,11 @@ fn show_disk_usage_header(
             "{action} {} entries | {} folders | {}",
             state.progress.entries,
             state.progress.directories,
-            state
-                .metric
-                .text(state.progress.bytes, state.progress.measurement, state.size_units)
+            state.metric.text(
+                state.progress.bytes,
+                state.progress.measurement,
+                state.size_units
+            )
         );
         if !state.progress.elapsed.is_zero() {
             use std::fmt::Write as _;
@@ -1753,9 +1978,11 @@ fn show_disk_usage_header(
             "{action} | {} folders | {} files | {} | {:.1}s",
             snapshot.progress.directories,
             snapshot.progress.files,
-            snapshot
-                .metric
-                .text(snapshot.progress.bytes, snapshot.progress.measurement, state.size_units),
+            snapshot.metric.text(
+                snapshot.progress.bytes,
+                snapshot.progress.measurement,
+                state.size_units
+            ),
             snapshot.elapsed.as_secs_f32()
         )
     } else {
@@ -1795,7 +2022,10 @@ fn show_disk_usage_header(
         }
     ));
     if state.progress.skipped_mounts > 0 {
-        ui.small(format!("{} mount points skipped", state.progress.skipped_mounts));
+        ui.small(format!(
+            "{} mount points skipped",
+            state.progress.skipped_mounts
+        ));
     }
     if state.progress.skip_hidden_directories {
         ui.small(format!(
@@ -1804,30 +2034,48 @@ fn show_disk_usage_header(
         ));
     }
     if state.progress.skip_hidden_files {
-        ui.small(format!("{} hidden files skipped", state.progress.skipped_hidden_files));
+        ui.small(format!(
+            "{} hidden files skipped",
+            state.progress.skipped_hidden_files
+        ));
     }
     if let Some(space) = state.progress.root_volume_space {
-        let bytes = |value| crate::disk_usage_metric::Metric::Logical
-            .text(value, Default::default(), state.size_units);
+        let bytes = |value| {
+            crate::disk_usage_metric::Metric::Logical.text(
+                value,
+                Default::default(),
+                state.size_units,
+            )
+        };
         ui.small(format!(
             "Root volume · {} available of {}",
-            bytes(space.available_bytes), bytes(space.total_bytes),
-        )).on_hover_text("Capacity of the filesystem containing the scan root at the start of the scan.");
+            bytes(space.available_bytes),
+            bytes(space.total_bytes),
+        ))
+        .on_hover_text(
+            "Capacity of the filesystem containing the scan root at the start of the scan.",
+        );
         let used = crate::tree_filter::share_tenths(space.used_bytes, space.total_bytes);
         ui.add(
             egui::ProgressBar::new(used.unwrap_or(0) as f32 / 1000.0)
                 .desired_width(150.0)
                 .text(format!("{} used", share_text(used))),
-        ).on_hover_text(format!(
+        )
+        .on_hover_text(format!(
             "{} used · {} free but unavailable to this process",
-            bytes(space.used_bytes), bytes(space.reserved_free_bytes),
+            bytes(space.used_bytes),
+            bytes(space.reserved_free_bytes),
         ));
     }
     if state.progress.count_hard_link_aliases {
         ui.small("Byte totals count each hard-link name.");
     }
     if state.progress.hard_link_aliases > 0 {
-        let contribution = if state.progress.count_hard_link_aliases { "included" } else { "deduplicated" };
+        let contribution = if state.progress.count_hard_link_aliases {
+            "included"
+        } else {
+            "deduplicated"
+        };
         ui.small(format!(
             "{} additional hard-link paths · {} {contribution}",
             state.progress.hard_link_aliases,
@@ -1836,7 +2084,8 @@ fn show_disk_usage_header(
                 state.progress.hard_link_alias_measurement,
                 state.size_units,
             ),
-        )).on_hover_text("Additional names for the same file observed within this scan.");
+        ))
+        .on_hover_text("Additional names for the same file observed within this scan.");
     }
     if !state.progress.excluded_directories.is_empty() {
         ui.small(format!(
@@ -1845,16 +2094,28 @@ fn show_disk_usage_header(
         ));
     }
     if !state.progress.excluded_files.is_empty() {
-        ui.small(format!("{} explicitly excluded files skipped", state.progress.skipped_excluded_files));
+        ui.small(format!(
+            "{} explicitly excluded files skipped",
+            state.progress.skipped_excluded_files
+        ));
     }
     if !state.progress.exclusion_patterns.is_empty() {
-        ui.small(format!("{} folders skipped by pattern", state.progress.skipped_pattern_directories));
+        ui.small(format!(
+            "{} folders skipped by pattern",
+            state.progress.skipped_pattern_directories
+        ));
     }
     if state.progress.skipped_file_types > 0 {
-        ui.small(format!("{} entries skipped by file type", state.progress.skipped_file_types));
+        ui.small(format!(
+            "{} entries skipped by file type",
+            state.progress.skipped_file_types
+        ));
     }
     if state.progress.skipped_file_size > 0 {
-        ui.small(format!("{} entries skipped by logical size", state.progress.skipped_file_size));
+        ui.small(format!(
+            "{} entries skipped by logical size",
+            state.progress.skipped_file_size
+        ));
     }
     if !state.progress.modified.is_empty() || !state.progress.file_age.is_empty() {
         ui.small(format!(
@@ -1983,21 +2244,35 @@ fn show_unreadable_paths(
     let mut exclude = None;
     let retained = snapshot.inaccessible_paths.len();
     let header = if retained < snapshot.inaccessible_count {
-        format!("{} paths could not be read · {retained} retained", snapshot.inaccessible_count)
+        format!(
+            "{} paths could not be read · {retained} retained",
+            snapshot.inaccessible_count
+        )
     } else {
         format!("{} paths could not be read", snapshot.inaccessible_count)
     };
-    let response = egui::CollapsingHeader::new(egui::RichText::new(header).size(10.0).color(t.accent_warning))
-        .id_salt(("disk-usage-inaccessible", &snapshot.root))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+    let response = egui::CollapsingHeader::new(
+        egui::RichText::new(header)
+            .size(10.0)
+            .color(t.accent_warning),
+    )
+    .id_salt(("disk-usage-inaccessible", &snapshot.root))
+    .show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .max_height(120.0)
+            .show(ui, |ui| {
                 for path in &snapshot.inaccessible_paths {
                     ui.horizontal(|ui| {
                         if let Some(parent) = path.parent() {
-                            let open = ui.button("Open parent tab").on_hover_text(parent.display().to_string());
+                            let open = ui
+                                .button("Open parent tab")
+                                .on_hover_text(parent.display().to_string());
                             #[cfg(test)]
                             ui.ctx().data_mut(|data| {
-                                data.insert_temp(egui::Id::new(("disk-unreadable-parent", path)), open.rect);
+                                data.insert_temp(
+                                    egui::Id::new(("disk-unreadable-parent", path)),
+                                    open.rect,
+                                );
                             });
                             if open.clicked() {
                                 *background_folder = Some(parent.to_path_buf());
@@ -2010,11 +2285,13 @@ fn show_unreadable_paths(
                                 copy_disk_usage_path(ui, path, copy_path);
                                 if path != &snapshot.root
                                     && snapshot.inaccessible_directories.contains(path)
-                                    && ui.add_enabled(
-                                        snapshot.progress.excluded_directories.len()
-                                            < crate::tree_overview::EXCLUDED_DIRECTORY_CAP,
-                                        egui::Button::new("Exclude folder and rescan"),
-                                    ).clicked()
+                                    && ui
+                                        .add_enabled(
+                                            snapshot.progress.excluded_directories.len()
+                                                < crate::tree_overview::EXCLUDED_DIRECTORY_CAP,
+                                            egui::Button::new("Exclude folder and rescan"),
+                                        )
+                                        .clicked()
                                 {
                                     exclude = Some(path.clone());
                                     ui.close();
@@ -2023,10 +2300,13 @@ fn show_unreadable_paths(
                     });
                 }
             });
-        });
+    });
     #[cfg(test)]
     ui.ctx().data_mut(|data| {
-        data.insert_temp(egui::Id::new("disk-unreadable-header"), response.header_response.rect);
+        data.insert_temp(
+            egui::Id::new("disk-unreadable-header"),
+            response.header_response.rect,
+        );
     });
     #[cfg(not(test))]
     let _ = response;
@@ -2034,9 +2314,9 @@ fn show_unreadable_paths(
 }
 
 fn map_remainder(total: u64, items: &[(FileEntry, u64)]) -> Option<u64> {
-    let remainder = items.iter().try_fold(total, |remaining, (_, value)| {
-        remaining.checked_sub(*value)
-    })?;
+    let remainder = items
+        .iter()
+        .try_fold(total, |remaining, (_, value)| remaining.checked_sub(*value))?;
     (remainder > 0).then_some(remainder)
 }
 
@@ -2048,7 +2328,10 @@ pub(super) struct MapBranch {
 }
 
 impl MapBranch {
-    fn from_snapshot(snapshot: &crate::tree_overview::OverviewSnapshot, branch: &std::path::Path) -> Self {
+    fn from_snapshot(
+        snapshot: &crate::tree_overview::OverviewSnapshot,
+        branch: &std::path::Path,
+    ) -> Self {
         let mut result = Self {
             items: Vec::new(),
             measurements: Default::default(),
@@ -2057,7 +2340,8 @@ impl MapBranch {
         };
         let mut last = None::<&std::path::Path>;
         for node in &snapshot.nodes {
-            if node.path == branch || !node.path.starts_with(branch)
+            if node.path == branch
+                || !node.path.starts_with(branch)
                 || last.is_some_and(|parent| node.path.starts_with(parent))
             {
                 continue;
@@ -2071,25 +2355,44 @@ impl MapBranch {
                 break;
             }
             let Some(mut entry) = crate::search::synthetic_entry(
-                node.path.clone(), true, 0, node.latest_modified, String::new(),
+                node.path.clone(),
+                true,
+                0,
+                node.latest_modified,
+                String::new(),
             ) else {
                 continue;
             };
             if let Ok(relative) = node.path.strip_prefix(branch) {
                 entry.name = relative.display().to_string();
             }
-            result.measurements.insert(node.path.clone(), node.measurement);
+            result
+                .measurements
+                .insert(node.path.clone(), node.measurement);
             result.items.push((entry, node.bytes));
         }
-        if !snapshot.cancelled && !result.measurements.values().any(|measurement| measurement.overflowed) {
-            let total = snapshot.nodes.iter().find(|node| node.path == branch)
+        if !snapshot.cancelled
+            && !result
+                .measurements
+                .values()
+                .any(|measurement| measurement.overflowed)
+        {
+            let total = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.path == branch)
                 .map(|node| (node.bytes, node.measurement))
                 .or_else(|| {
-                    snapshot.top_level.iter().find(|(entry, _)| entry.path == branch)
+                    snapshot
+                        .top_level
+                        .iter()
+                        .find(|(entry, _)| entry.path == branch)
                         .map(|(entry, value)| (*value, snapshot.measurement_for(&entry.path)))
                 });
             result.remainder = total.and_then(|(value, measurement)| {
-                (!measurement.overflowed).then(|| map_remainder(value, &result.items)).flatten()
+                (!measurement.overflowed)
+                    .then(|| map_remainder(value, &result.items))
+                    .flatten()
             });
         }
         result
@@ -2101,9 +2404,11 @@ fn focus_disk_usage_map(state: &mut DiskUsageState, path: &Path) {
         return;
     };
     let mut branches = Vec::new();
-    if let Some((entry, _)) = snapshot.top_level.iter().find(|(entry, _)| {
-        entry.is_dir && entry.path != path && path.starts_with(&entry.path)
-    }) {
+    if let Some((entry, _)) = snapshot
+        .top_level
+        .iter()
+        .find(|(entry, _)| entry.is_dir && entry.path != path && path.starts_with(&entry.path))
+    {
         branches.push(entry.path.clone());
     }
     for node in &snapshot.nodes {
@@ -2119,34 +2424,47 @@ fn focus_disk_usage_map(state: &mut DiskUsageState, path: &Path) {
     state.mode = DiskUsageMode::Map;
 }
 
-fn map_breadcrumb_destination(ui: &mut egui::Ui, root: &Path, branches: &[PathBuf]) -> Option<usize> {
+fn map_breadcrumb_destination(
+    ui: &mut egui::Ui,
+    root: &Path,
+    branches: &[PathBuf],
+) -> Option<usize> {
     let (current, ancestors) = branches.split_last()?;
     ui.horizontal_wrapped(|ui| {
         let mut destination = None;
         if ui.button("Parent map").clicked() {
             destination = Some(ancestors.len());
         }
-        if ui.button("Root map").on_hover_text(root.display().to_string()).clicked() {
+        if ui
+            .button("Root map")
+            .on_hover_text(root.display().to_string())
+            .clicked()
+        {
             destination = Some(0);
         }
         let hidden = ancestors.len().saturating_sub(3);
         if hidden > 0 {
             ui.menu_button("Earlier folders", |ui| {
-                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                    for (index, path) in ancestors[..hidden].iter().enumerate() {
-                        let relative = path.strip_prefix(root).unwrap_or(path);
-                        if ui.button(relative.to_string_lossy()).clicked() {
-                            destination = Some(index + 1);
-                            ui.close();
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for (index, path) in ancestors[..hidden].iter().enumerate() {
+                            let relative = path.strip_prefix(root).unwrap_or(path);
+                            if ui.button(relative.to_string_lossy()).clicked() {
+                                destination = Some(index + 1);
+                                ui.close();
+                            }
                         }
-                    }
-                });
+                    });
             });
         }
         for (index, path) in ancestors.iter().enumerate().skip(hidden) {
-            let parent = index.checked_sub(1).map_or(root, |index| ancestors[index].as_path());
+            let parent = index
+                .checked_sub(1)
+                .map_or(root, |index| ancestors[index].as_path());
             let label = path.strip_prefix(parent).unwrap_or(path);
-            let button = ui.add(egui::Button::new(label.to_string_lossy()).truncate())
+            let button = ui
+                .add(egui::Button::new(label.to_string_lossy()).truncate())
                 .on_hover_text(path.display().to_string());
             #[cfg(test)]
             ui.ctx().data_mut(|data| {
@@ -2161,7 +2479,8 @@ fn map_breadcrumb_destination(ui: &mut egui::Ui, root: &Path, branches: &[PathBu
         ui.add(egui::Label::new(label.to_string_lossy()).truncate())
             .on_hover_text(current.display().to_string());
         destination
-    }).inner
+    })
+    .inner
 }
 
 enum MapNavigation {
@@ -2179,7 +2498,10 @@ fn represented_map_branch<'a>(
 ) -> Option<&'a Path> {
     // When the map tile starts a compressed chain, its first retained node
     // represents that chain and has the same subtree totals.
-    snapshot.nodes.iter().find(|node| node.path.starts_with(path))
+    snapshot
+        .nodes
+        .iter()
+        .find(|node| node.path.starts_with(path))
         .map(|node| node.path.as_path())
 }
 
@@ -2214,9 +2536,16 @@ fn show_disk_usage_map(
                 .hint_text("Find tiles by name or path"),
         );
         search.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, search.enabled(), "Find map tiles")
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::TextEdit,
+                search.enabled(),
+                "Find map tiles",
+            )
         });
-        if ui.add_enabled(!state.map_query.is_empty(), egui::Button::new("Clear")).clicked() {
+        if ui
+            .add_enabled(!state.map_query.is_empty(), egui::Button::new("Clear"))
+            .clicked()
+        {
             state.map_query.clear();
             search.request_focus();
         }
@@ -2226,17 +2555,28 @@ fn show_disk_usage_map(
         ui.small("Cache names and build folders with project markers.");
         if let Some(snapshot) = snapshot {
             state.map_cleanup_paths.get_or_insert_with(|| {
-                snapshot.nodes.iter()
-                    .filter_map(|node| cleanup_folder(&snapshot.root, &node.path, Some(&snapshot.build_directories)))
+                snapshot
+                    .nodes
+                    .iter()
+                    .filter_map(|node| {
+                        cleanup_folder(
+                            &snapshot.root,
+                            &node.path,
+                            Some(&snapshot.build_directories),
+                        )
+                    })
                     .map(|(path, _)| path.to_path_buf())
                     .chain(snapshot.build_directories.iter().cloned())
                     .collect()
             });
         }
     }
-    if let Some(destination) = map_breadcrumb_destination(ui, &state.initial.dir, &state.map_branches) {
+    if let Some(destination) =
+        map_breadcrumb_destination(ui, &state.initial.dir, &state.map_branches)
+    {
         state.map_branches.truncate(destination);
-        state.map_branch = snapshot.zip(state.map_branches.last())
+        state.map_branch = snapshot
+            .zip(state.map_branches.last())
             .map(|(snapshot, path)| MapBranch::from_snapshot(snapshot, path));
     }
     let mut navigation = None;
@@ -2259,13 +2599,17 @@ fn show_disk_usage_map(
         && state.run.is_none()
         && state.error.is_none()
     {
-        snapshot.zip(state.saved_summary.as_ref())
+        snapshot
+            .zip(state.saved_summary.as_ref())
             .and_then(|(current, baseline)| {
                 if let Some(branch) = &state.map_branch {
-                    baseline.directory_comparison(current, branch.items.iter().filter_map(|(entry, value)| {
-                        let measurement = branch.measurements.get(&entry.path)?;
-                        Some((entry.path.as_path(), *value, *measurement))
-                    }))
+                    baseline.directory_comparison(
+                        current,
+                        branch.items.iter().filter_map(|(entry, value)| {
+                            let measurement = branch.measurements.get(&entry.path)?;
+                            Some((entry.path.as_path(), *value, *measurement))
+                        }),
+                    )
                 } else {
                     baseline.map_comparison(current)
                 }
@@ -2287,14 +2631,26 @@ fn show_disk_usage_map(
         }
     }
     let items = state.map_branch.as_ref().map_or_else(
-        || snapshot.map_or(state.initial.items.as_slice(), |snapshot| snapshot.top_level.as_slice()),
+        || {
+            snapshot.map_or(state.initial.items.as_slice(), |snapshot| {
+                snapshot.top_level.as_slice()
+            })
+        },
         |branch| branch.items.as_slice(),
     );
     let scan_finished = state.run.is_none() && snapshot.is_some_and(|snapshot| !snapshot.cancelled);
     let allow_result_actions = state.run.is_none() && state.error.is_none() && snapshot.is_some();
     show_map(
-        ui, items, scan_finished, allow_result_actions, t, dark, open_path, snapshot,
-        state.map_branch.as_ref(), &mut navigation,
+        ui,
+        items,
+        scan_finished,
+        allow_result_actions,
+        t,
+        dark,
+        open_path,
+        snapshot,
+        state.map_branch.as_ref(),
+        &mut navigation,
         MapAppearance {
             mode,
             comparison: comparison.as_ref(),
@@ -2320,10 +2676,11 @@ struct MapAppearance<'a> {
 }
 
 fn tile_matches(entry: Option<&FileEntry>, root: &Path, query: &str) -> bool {
-    query.is_empty() || entry.is_some_and(|entry| {
-        let relative = entry.path.strip_prefix(root).unwrap_or(&entry.path);
-        relative.to_string_lossy().to_lowercase().contains(query)
-    })
+    query.is_empty()
+        || entry.is_some_and(|entry| {
+            let relative = entry.path.strip_prefix(root).unwrap_or(&entry.path);
+            relative.to_string_lossy().to_lowercase().contains(query)
+        })
 }
 
 fn copy_disk_usage_path(
@@ -2332,29 +2689,36 @@ fn copy_disk_usage_path(
     output: &mut Option<(String, &'static str)>,
 ) {
     let text = path.to_str().filter(|_| path.is_absolute());
-    let copy = ui.add_enabled(text.is_some(), egui::Button::new("Copy full path"))
+    let copy = ui
+        .add_enabled(text.is_some(), egui::Button::new("Copy full path"))
         .on_disabled_hover_text("This path cannot be copied as absolute UTF-8 text.");
     #[cfg(test)]
     ui.ctx().data_mut(|data| {
         data.insert_temp(egui::Id::new(("disk-usage-copy-path", path)), copy.rect);
     });
-    if copy.clicked() && let Some(text) = text {
+    if copy.clicked()
+        && let Some(text) = text
+    {
         *output = Some((text.to_owned(), "path"));
         ui.close();
     }
 
     let url = super::tabs::format_folder_tab_urls(&[path.to_path_buf()])
         .ok()
-        .filter(|url| crate::pathname::parse_local_file_url(url).is_ok_and(|decoded| {
-            decoded.as_os_str() == path.as_os_str()
-        }));
-    let copy = ui.add_enabled(url.is_some(), egui::Button::new("Copy file URL"))
+        .filter(|url| {
+            crate::pathname::parse_local_file_url(url)
+                .is_ok_and(|decoded| decoded.as_os_str() == path.as_os_str())
+        });
+    let copy = ui
+        .add_enabled(url.is_some(), egui::Button::new("Copy file URL"))
         .on_disabled_hover_text("This path cannot be represented as a local file URL.");
     #[cfg(test)]
     ui.ctx().data_mut(|data| {
         data.insert_temp(egui::Id::new(("disk-usage-copy-url", path)), copy.rect);
     });
-    if copy.clicked() && let Some(url) = url {
+    if copy.clicked()
+        && let Some(url) = url
+    {
         *output = Some((url, "file URL"));
         ui.close();
     }
@@ -2374,16 +2738,28 @@ fn show_map(
     appearance: MapAppearance<'_>,
     copy_path: &mut Option<(String, &'static str)>,
 ) {
-    let MapAppearance { mode: color_mode, units, root, cleanup_paths, comparison, query, highlight } = appearance;
+    let MapAppearance {
+        mode: color_mode,
+        units,
+        root,
+        cleanup_paths,
+        comparison,
+        query,
+        highlight,
+    } = appearance;
     let metric = snapshot.map_or(crate::disk_usage_metric::Metric::Logical, |s| s.metric);
     let remainder = if let Some(branch) = branch {
         branch.remainder
     } else {
-        snapshot.filter(|s| scan_finished && !s.progress.measurement.overflowed)
+        snapshot
+            .filter(|s| scan_finished && !s.progress.measurement.overflowed)
             .and_then(|s| map_remainder(s.progress.bytes, items))
     };
-    let mut visible: Vec<_> = items.iter().filter(|(_, bytes)| *bytes > 0)
-        .map(|(entry, bytes)| (Some(entry), *bytes)).collect();
+    let mut visible: Vec<_> = items
+        .iter()
+        .filter(|(_, bytes)| *bytes > 0)
+        .map(|(entry, bytes)| (Some(entry), *bytes))
+        .collect();
     if let Some(value) = remainder {
         visible.push((None, value));
         visible.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
@@ -2391,25 +2767,23 @@ fn show_map(
     if visible.is_empty() {
         *highlight = None;
         ui.label(
-            egui::RichText::new(
-                if branch.is_some() {
-                    "No measured subfolders in this branch"
-                } else if metric == crate::disk_usage_metric::Metric::FileAllocation {
-                    if snapshot.is_some_and(|s| !s.measurement_complete()) {
-                        "No known allocated file blocks; measurements are incomplete"
-                    } else {
-                        "No allocated regular-file data blocks observed"
-                    }
-                } else if metric == crate::disk_usage_metric::Metric::FileCount {
-                    if snapshot.is_some_and(|s| !s.measurement_complete()) {
-                        "No known entries; measurements are incomplete"
-                    } else {
-                        "No non-directory entries observed"
-                    }
+            egui::RichText::new(if branch.is_some() {
+                "No measured subfolders in this branch"
+            } else if metric == crate::disk_usage_metric::Metric::FileAllocation {
+                if snapshot.is_some_and(|s| !s.measurement_complete()) {
+                    "No known allocated file blocks; measurements are incomplete"
                 } else {
-                    map_empty_message(scan_finished, !items.is_empty())
-                },
-            )
+                    "No allocated regular-file data blocks observed"
+                }
+            } else if metric == crate::disk_usage_metric::Metric::FileCount {
+                if snapshot.is_some_and(|s| !s.measurement_complete()) {
+                    "No known entries; measurements are incomplete"
+                } else {
+                    "No non-directory entries observed"
+                }
+            } else {
+                map_empty_message(scan_finished, !items.is_empty())
+            })
             .size(12.0)
             .color(t.text_muted),
         );
@@ -2419,8 +2793,9 @@ fn show_map(
     // Reserve every row the wrapped legend will take, so a narrow pane with
     // many kinds does not push the legend past the bottom edge.
     let now = std::time::SystemTime::now();
-    let tile_colors: Vec<_> = visible.iter().map(|(entry, _)| {
-        match color_mode {
+    let tile_colors: Vec<_> = visible
+        .iter()
+        .map(|(entry, _)| match color_mode {
             MapColorMode::Type => MapColor::Type(entry.map_or(Kind::Other, kind_of)),
             MapColorMode::Age => {
                 let time = entry
@@ -2428,7 +2803,12 @@ fn show_map(
                     .and_then(|entry| entry.modified);
                 MapColor::age(time, now)
             }
-            MapColorMode::Cleanup => MapColor::cleanup(root, *entry, cleanup_paths, snapshot.map(|snapshot| &snapshot.build_directories)),
+            MapColorMode::Cleanup => MapColor::cleanup(
+                root,
+                *entry,
+                cleanup_paths,
+                snapshot.map(|snapshot| &snapshot.build_directories),
+            ),
             MapColorMode::Change => match entry.and_then(|entry| {
                 comparison.and_then(|values| values.get(entry.path.as_path()).copied())
             }) {
@@ -2437,16 +2817,24 @@ fn show_map(
                 Some(_) => MapColor::Unchanged,
                 None => MapColor::Uncompared,
             },
-        }
-    }).collect();
-    let legend = map_legend(tile_colors.iter().copied().zip(visible.iter().map(|(_, value)| *value)));
+        })
+        .collect();
+    let legend = map_legend(
+        tile_colors
+            .iter()
+            .copied()
+            .zip(visible.iter().map(|(_, value)| *value)),
+    );
     if highlight.is_some_and(|kind| !legend.contains_key(&kind)) {
         *highlight = None;
     }
     let query = query.trim().to_lowercase();
-    let matches: Vec<_> = visible.iter().zip(&tile_colors)
+    let matches: Vec<_> = visible
+        .iter()
+        .zip(&tile_colors)
         .map(|((entry, _), color)| {
-            highlight.is_none_or(|selected| selected == *color) && tile_matches(*entry, root, &query)
+            highlight.is_none_or(|selected| selected == *color)
+                && tile_matches(*entry, root, &query)
         })
         .collect();
     if !query.is_empty() {
@@ -2455,24 +2843,39 @@ fn show_map(
     }
     let spacing = ui.spacing().item_spacing.x;
     let total: u128 = legend.values().sum();
-    let legend: Vec<_> = legend.into_iter().map(|(kind, value)| {
-        let measurement = crate::disk_usage_metric::Measurement {
-            overflowed: value > u128::from(u64::MAX),
-            ..Default::default()
-        };
-        let value_text = metric.text(u64::try_from(value).unwrap_or(u64::MAX), measurement, units);
-        let label = format!("{} · {value_text}", kind.label());
-        let share = share_text(Some(value * 1000 / total));
-        (kind, label, share)
-    }).collect();
-    let widths: Vec<f32> = legend.iter().map(|(_, label, _)| {
-        let width = ui.painter().layout_no_wrap(
-            label.clone(),
-            egui::FontId::proportional(10.0),
-            t.text_muted,
-        ).size().x;
-        LEGEND_SWATCH + width + LEGEND_ITEM_GAP + 3.0 * spacing + 2.0 * ui.spacing().button_padding.x
-    }).collect();
+    let legend: Vec<_> = legend
+        .into_iter()
+        .map(|(kind, value)| {
+            let measurement = crate::disk_usage_metric::Measurement {
+                overflowed: value > u128::from(u64::MAX),
+                ..Default::default()
+            };
+            let value_text =
+                metric.text(u64::try_from(value).unwrap_or(u64::MAX), measurement, units);
+            let label = format!("{} · {value_text}", kind.label());
+            let share = share_text(Some(value * 1000 / total));
+            (kind, label, share)
+        })
+        .collect();
+    let widths: Vec<f32> = legend
+        .iter()
+        .map(|(_, label, _)| {
+            let width = ui
+                .painter()
+                .layout_no_wrap(
+                    label.clone(),
+                    egui::FontId::proportional(10.0),
+                    t.text_muted,
+                )
+                .size()
+                .x;
+            LEGEND_SWATCH
+                + width
+                + LEGEND_ITEM_GAP
+                + 3.0 * spacing
+                + 2.0 * ui.spacing().button_padding.x
+        })
+        .collect();
     // A wrapped row is at least the interact height plus the row gap, and
     // egui inserts one more item gap between the map and the legend.
     let spacing = ui.spacing();
@@ -2513,7 +2916,12 @@ fn show_map(
             snapshot
                 .and_then(|snapshot| snapshot.map_link_targets.get(&entry.path))
                 .map(Option::as_deref)
-                .or_else(|| entry.symlink.as_ref().map(|link| link.target.as_deref().ok()))
+                .or_else(|| {
+                    entry
+                        .symlink
+                        .as_ref()
+                        .map(|link| link.target.as_deref().ok())
+                })
         });
         let kind = tile_colors[index];
         let (red, green, blue) = kind.rgb(dark);
@@ -2566,7 +2974,11 @@ fn show_map(
             continue;
         };
         let interaction = ui
-            .interact(rect, ui.id().with(("disk-map", index, &entry.path)), Sense::click())
+            .interact(
+                rect,
+                ui.id().with(("disk-map", index, &entry.path)),
+                Sense::click(),
+            )
             .on_hover_text(format!(
                 "{} | {} | {}: {}{}{}",
                 entry.path.display(),
@@ -2574,11 +2986,14 @@ fn show_map(
                 metric.label(),
                 metric.text(
                     *bytes,
-                    branch.and_then(|branch| branch.measurements.get(&entry.path).copied())
-                        .unwrap_or_else(|| snapshot.map_or(Default::default(), |s| s.measurement_for(&entry.path))),
+                    branch
+                        .and_then(|branch| branch.measurements.get(&entry.path).copied())
+                        .unwrap_or_else(|| snapshot
+                            .map_or(Default::default(), |s| s.measurement_for(&entry.path))),
                     units
                 ),
-                if let Some(change) = comparison.and_then(|values| values.get(entry.path.as_path())) {
+                if let Some(change) = comparison.and_then(|values| values.get(entry.path.as_path()))
+                {
                     format!(" · {}", disk_usage_change_label(metric, units, *change))
                 } else if color_mode != MapColorMode::Type {
                     format!(" · {}", kind.label())
@@ -2593,69 +3008,110 @@ fn show_map(
             ));
         #[cfg(test)]
         ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new(("disk-map-tile", &entry.path)), interaction.rect);
+            data.insert_temp(
+                egui::Id::new(("disk-map-tile", &entry.path)),
+                interaction.rect,
+            );
         });
         let is_link = link.is_some() || entry.symlink.is_some();
         let can_open_background = allow_result_actions && entry.is_dir && !is_link;
         let can_reveal_background = allow_result_actions && !entry.is_dir && !is_link;
         interaction.context_menu(|ui| {
             copy_disk_usage_path(ui, &entry.path, copy_path);
-            if !is_link && let Some(action) = scan_result_location_menu(ui, &entry.path, entry.is_dir, allow_result_actions) {
+            if !is_link
+                && let Some(action) =
+                    scan_result_location_menu(ui, &entry.path, entry.is_dir, allow_result_actions)
+            {
                 *navigation = Some(MapNavigation::Action(action));
             }
             if !entry.is_dir && !is_link {
-                let preview = ui.add_enabled(allow_result_actions, egui::Button::new("Preview file"));
+                let preview =
+                    ui.add_enabled(allow_result_actions, egui::Button::new("Preview file"));
                 #[cfg(test)]
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new(("disk-map-preview", &entry.path)), preview.rect);
+                    data.insert_temp(
+                        egui::Id::new(("disk-map-preview", &entry.path)),
+                        preview.rect,
+                    );
                 });
                 if preview.clicked() {
-                    *navigation = Some(MapNavigation::Action(DiskUsageAction::Preview(entry.path.clone())));
+                    *navigation = Some(MapNavigation::Action(DiskUsageAction::Preview(
+                        entry.path.clone(),
+                    )));
                     ui.close();
                 }
-                if ui.add_enabled(can_reveal_background, egui::Button::new("Reveal in background tab")).clicked() {
-                    *navigation = Some(MapNavigation::Action(DiskUsageAction::RevealInBackground(entry.path.clone())));
+                if ui
+                    .add_enabled(
+                        can_reveal_background,
+                        egui::Button::new("Reveal in background tab"),
+                    )
+                    .clicked()
+                {
+                    *navigation = Some(MapNavigation::Action(DiskUsageAction::RevealInBackground(
+                        entry.path.clone(),
+                    )));
                     ui.close();
                 }
-                if ui.add_enabled(
-                    allow_result_actions && snapshot.is_some_and(|snapshot| {
-                        snapshot.progress.excluded_files.len() < crate::tree_overview::EXCLUDED_FILE_CAP
-                    }),
-                    egui::Button::new("Exclude file and rescan"),
-                ).clicked() {
-                    *navigation = Some(MapNavigation::Action(DiskUsageAction::Exclude(entry.path.clone())));
+                if ui
+                    .add_enabled(
+                        allow_result_actions
+                            && snapshot.is_some_and(|snapshot| {
+                                snapshot.progress.excluded_files.len()
+                                    < crate::tree_overview::EXCLUDED_FILE_CAP
+                            }),
+                        egui::Button::new("Exclude file and rescan"),
+                    )
+                    .clicked()
+                {
+                    *navigation = Some(MapNavigation::Action(DiskUsageAction::Exclude(
+                        entry.path.clone(),
+                    )));
                     ui.close();
                 }
             }
             if entry.is_dir
-                && ui.add_enabled(can_open_background, egui::Button::new("Open in background tab")).clicked()
+                && ui
+                    .add_enabled(
+                        can_open_background,
+                        egui::Button::new("Open in background tab"),
+                    )
+                    .clicked()
             {
                 *navigation = Some(MapNavigation::OpenBackground(entry.path.clone()));
                 ui.close();
             }
             if entry.is_dir && !is_link {
-                let scan = ui.add_enabled(can_open_background, egui::Button::new("Scan this folder"))
+                let scan = ui
+                    .add_enabled(can_open_background, egui::Button::new("Scan this folder"))
                     .on_hover_text("Start a new scan with this folder as its root.");
                 #[cfg(test)]
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new(("disk-map-scan-folder", &entry.path)), scan.rect);
+                    data.insert_temp(
+                        egui::Id::new(("disk-map-scan-folder", &entry.path)),
+                        scan.rect,
+                    );
                 });
                 if scan.clicked() {
                     *navigation = Some(MapNavigation::ScanFolder(entry.path.clone()));
                     ui.close();
                 }
                 let exclude = ui.add_enabled(
-                    allow_result_actions && snapshot.is_some_and(|snapshot| {
-                        let excluded = &snapshot.progress.excluded_directories;
-                        entry.path != snapshot.root && entry.path.starts_with(&snapshot.root)
-                            && !excluded.contains(&entry.path)
-                            && excluded.len() < crate::tree_overview::EXCLUDED_DIRECTORY_CAP
-                    }),
+                    allow_result_actions
+                        && snapshot.is_some_and(|snapshot| {
+                            let excluded = &snapshot.progress.excluded_directories;
+                            entry.path != snapshot.root
+                                && entry.path.starts_with(&snapshot.root)
+                                && !excluded.contains(&entry.path)
+                                && excluded.len() < crate::tree_overview::EXCLUDED_DIRECTORY_CAP
+                        }),
                     egui::Button::new("Exclude folder and rescan"),
                 );
                 #[cfg(test)]
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new(("disk-map-exclude", &entry.path)), exclude.rect);
+                    data.insert_temp(
+                        egui::Id::new(("disk-map-exclude", &entry.path)),
+                        exclude.rect,
+                    );
                 });
                 if exclude.clicked() {
                     *navigation = Some(MapNavigation::Exclude(entry.path.clone()));
@@ -2664,18 +3120,26 @@ fn show_map(
             }
             if let Some(target) = link {
                 let text = target.and_then(Path::to_str);
-                let copy = ui.add_enabled(text.is_some(), egui::Button::new("Copy link target"))
+                let copy = ui
+                    .add_enabled(text.is_some(), egui::Button::new("Copy link target"))
                     .on_disabled_hover_text("The link target is unavailable as UTF-8 text.");
                 #[cfg(test)]
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new(("disk-usage-copy-target", &entry.path)), copy.rect);
+                    data.insert_temp(
+                        egui::Id::new(("disk-usage-copy-target", &entry.path)),
+                        copy.rect,
+                    );
                 });
-                if copy.clicked() && let Some(text) = text {
+                if copy.clicked()
+                    && let Some(text) = text
+                {
                     *copy_path = Some((text.to_owned(), "link target"));
                     ui.close();
                 }
             }
-            if entry.is_dir && let Some(snapshot) = snapshot {
+            if entry.is_dir
+                && let Some(snapshot) = snapshot
+            {
                 if let Some(path) = represented_map_branch(snapshot, &entry.path)
                     && ui.button("Show branch in Tree").clicked()
                 {
@@ -2685,7 +3149,10 @@ fn show_map(
                 let available = snapshot.nodes.iter().any(|node| {
                     node.path != entry.path && node.path.starts_with(&entry.path) && node.bytes > 0
                 });
-                if ui.add_enabled(available, egui::Button::new("Explore subfolders on map")).clicked() {
+                if ui
+                    .add_enabled(available, egui::Button::new("Explore subfolders on map"))
+                    .clicked()
+                {
                     *navigation = Some(MapNavigation::Explore(entry.path.clone()));
                     ui.close();
                 }
@@ -2694,7 +3161,9 @@ fn show_map(
         if can_open_background && interaction.middle_clicked() {
             *navigation = Some(MapNavigation::OpenBackground(entry.path.clone()));
         } else if can_reveal_background && interaction.middle_clicked() {
-            *navigation = Some(MapNavigation::Action(DiskUsageAction::RevealInBackground(entry.path.clone())));
+            *navigation = Some(MapNavigation::Action(DiskUsageAction::RevealInBackground(
+                entry.path.clone(),
+            )));
         } else if interaction.clicked() {
             *open_path = Some((entry.path.clone(), entry.is_dir));
         }
@@ -2710,15 +3179,20 @@ fn show_map(
                 CornerRadius::same(2),
                 Color32::from_rgb(red, green, blue),
             );
-            let response = ui.selectable_label(
-                *highlight == Some(kind),
-                egui::RichText::new(label).size(10.0),
-            ).on_hover_text(format!(
-                "{share} of measured tile values on this map. Click to toggle highlighting."
-            ));
+            let response = ui
+                .selectable_label(
+                    *highlight == Some(kind),
+                    egui::RichText::new(label).size(10.0),
+                )
+                .on_hover_text(format!(
+                    "{share} of measured tile values on this map. Click to toggle highlighting."
+                ));
             #[cfg(test)]
             ui.ctx().data_mut(|data| {
-                data.insert_temp(egui::Id::new(("disk-map-legend", kind.label())), response.rect);
+                data.insert_temp(
+                    egui::Id::new(("disk-map-legend", kind.label())),
+                    response.rect,
+                );
             });
             if response.clicked() {
                 *highlight = (*highlight != Some(kind)).then_some(kind);
@@ -2746,7 +3220,11 @@ fn show_extension_usage(
         return false;
     };
     if extensions.groups.is_empty() && extensions.other.files == 0 {
-        ui.label(if scanning { "Looking for file entries…" } else { "No file entries to group." });
+        ui.label(if scanning {
+            "Looking for file entries…"
+        } else {
+            "No file entries to group."
+        });
         return false;
     }
     ui.small("Grouped by the last filename suffix, ignoring ASCII case.");
@@ -2755,54 +3233,81 @@ fn show_extension_usage(
     } else if snapshot.is_some_and(|snapshot| !snapshot.measurement_complete()) {
         ui.small("Totals cover observed entries only.");
     }
-    let query_changed = ui.horizontal_wrapped(|ui| {
-        let label = ui.label("Filter extensions");
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut state.extension_query).char_limit(256).hint_text("e.g. .zip"),
-        ).labelled_by(label.id);
-        let clear = ui.add_enabled(!state.extension_query.is_empty(), egui::Button::new("Clear"));
-        if clear.clicked() {
-            state.extension_query.clear();
-            edit.request_focus();
-        }
-        edit.changed() || clear.clicked()
-    }).inner;
-    let rows = ui.horizontal_wrapped(|ui| {
-        use crate::tree_overview::ExtensionSort;
-
-        ui.label("Sort by");
-        for (sort, label) in [
-            (ExtensionSort::Value, metric.label()),
-            (ExtensionSort::Entries, "Entries"),
-            (ExtensionSort::Name, "Extension"),
-            (ExtensionSort::Newest, "Newest"),
-        ] {
-            if sort != ExtensionSort::Entries || metric != crate::disk_usage_metric::Metric::FileCount {
-                ui.selectable_value(&mut state.extension_sort, sort, label);
+    let query_changed = ui
+        .horizontal_wrapped(|ui| {
+            let label = ui.label("Filter extensions");
+            let edit = ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.extension_query)
+                        .char_limit(256)
+                        .hint_text("e.g. .zip"),
+                )
+                .labelled_by(label.id);
+            let clear = ui.add_enabled(
+                !state.extension_query.is_empty(),
+                egui::Button::new("Clear"),
+            );
+            if clear.clicked() {
+                state.extension_query.clear();
+                edit.request_focus();
             }
-        }
-        if metric == crate::disk_usage_metric::Metric::FileCount && state.extension_sort == ExtensionSort::Entries {
-            state.extension_sort = ExtensionSort::Value;
-        }
-        let rows = extensions.rows(state.extension_sort, &state.extension_query);
-        let ready = snapshot.filter(|_| state.error.is_none() && !rows.is_empty());
-        if ui.add_enabled(ready.is_some(), egui::Button::new("Copy extension CSV")).clicked()
-            && let Some(snapshot) = ready
-        {
-            *copy_report = Some(crate::disk_usage_export::extensions_csv(snapshot, state.extension_sort, &state.extension_query));
-        }
-        if let Some(save_report) = save_report
-            && ui.add_enabled(ready.is_some(), egui::Button::new("Save extension CSV")).clicked()
-            && let Some(snapshot) = ready
-        {
-            *save_report = Some(DiskUsageSave {
-                path: snapshot.root.join("disk-usage-extensions.csv"),
-                numbered: true,
-                report: crate::disk_usage_export::extensions_csv(snapshot, state.extension_sort, &state.extension_query),
-            });
-        }
-        rows
-    }).inner;
+            edit.changed() || clear.clicked()
+        })
+        .inner;
+    let rows = ui
+        .horizontal_wrapped(|ui| {
+            use crate::tree_overview::ExtensionSort;
+
+            ui.label("Sort by");
+            for (sort, label) in [
+                (ExtensionSort::Value, metric.label()),
+                (ExtensionSort::Entries, "Entries"),
+                (ExtensionSort::Name, "Extension"),
+                (ExtensionSort::Newest, "Newest"),
+            ] {
+                if sort != ExtensionSort::Entries
+                    || metric != crate::disk_usage_metric::Metric::FileCount
+                {
+                    ui.selectable_value(&mut state.extension_sort, sort, label);
+                }
+            }
+            if metric == crate::disk_usage_metric::Metric::FileCount
+                && state.extension_sort == ExtensionSort::Entries
+            {
+                state.extension_sort = ExtensionSort::Value;
+            }
+            let rows = extensions.rows(state.extension_sort, &state.extension_query);
+            let ready = snapshot.filter(|_| state.error.is_none() && !rows.is_empty());
+            if ui
+                .add_enabled(ready.is_some(), egui::Button::new("Copy extension CSV"))
+                .clicked()
+                && let Some(snapshot) = ready
+            {
+                *copy_report = Some(crate::disk_usage_export::extensions_csv(
+                    snapshot,
+                    state.extension_sort,
+                    &state.extension_query,
+                ));
+            }
+            if let Some(save_report) = save_report
+                && ui
+                    .add_enabled(ready.is_some(), egui::Button::new("Save extension CSV"))
+                    .clicked()
+                && let Some(snapshot) = ready
+            {
+                *save_report = Some(DiskUsageSave {
+                    path: snapshot.root.join("disk-usage-extensions.csv"),
+                    numbered: true,
+                    report: crate::disk_usage_export::extensions_csv(
+                        snapshot,
+                        state.extension_sort,
+                        &state.extension_query,
+                    ),
+                });
+            }
+            rows
+        })
+        .inner;
     let mut focus = None;
     let mut exclude = None;
     let ready = !scanning && state.error.is_none();
@@ -2871,8 +3376,11 @@ fn show_extension_usage(
             }
         });
     });
-    if let Some(types) = exclude.and_then(|extension| state.file_types.excluding_extension(extension)) {
-        state.file_types_before_extension_action = Some(std::mem::replace(&mut state.file_types, types));
+    if let Some(types) =
+        exclude.and_then(|extension| state.file_types.excluding_extension(extension))
+    {
+        state.file_types_before_extension_action =
+            Some(std::mem::replace(&mut state.file_types, types));
         return true;
     }
     let Some(extension) = focus else {
@@ -2881,7 +3389,9 @@ fn show_extension_usage(
     let types = state.file_types.only_extension(extension);
     let changed = state.file_types != types;
     let previous = std::mem::replace(&mut state.file_types, types);
-    state.file_types_before_extension_action.get_or_insert(previous);
+    state
+        .file_types_before_extension_action
+        .get_or_insert(previous);
     state.tree_filter.options.require_entries = true;
     state.mode = DiskUsageMode::Tree;
     changed
@@ -2910,7 +3420,11 @@ fn scan_result_location_menu(
         let button = ui.add_enabled(enabled, egui::Button::new(label));
         #[cfg(test)]
         ui.ctx().data_mut(|data| {
-            let id = if new_tab { "disk-result-new-tab" } else { "disk-result-file-pane" };
+            let id = if new_tab {
+                "disk-result-new-tab"
+            } else {
+                "disk-result-file-pane"
+            };
             data.insert_temp(egui::Id::new((id, path)), button.rect);
         });
         if button.clicked() {
@@ -2942,38 +3456,63 @@ fn show_largest_files(
     let scanning = state.run.is_some();
     let smallest = state.mode == DiskUsageMode::SmallestFiles;
     let (files, truncated, snapshot) = if scanning {
-        let preview = if smallest { &state.live_smallest_files } else { &state.live_largest_files };
+        let preview = if smallest {
+            &state.live_smallest_files
+        } else {
+            &state.live_largest_files
+        };
         (&preview.files, preview.truncated, None)
     } else if let Some(snapshot) = &state.overview {
         if smallest {
-            (&snapshot.smallest_files.files, snapshot.smallest_files.truncated, Some(snapshot))
+            (
+                &snapshot.smallest_files.files,
+                snapshot.smallest_files.truncated,
+                Some(snapshot),
+            )
         } else {
-            (&snapshot.largest_files, snapshot.largest_files_truncated, Some(snapshot))
+            (
+                &snapshot.largest_files,
+                snapshot.largest_files_truncated,
+                Some(snapshot),
+            )
         }
     } else {
         ui.label("Waiting for scan results");
         return;
     };
     if files.is_empty() {
-        ui.label(if scanning { "Looking for measured files…" } else { "No measured regular files" });
+        ui.label(if scanning {
+            "Looking for measured files…"
+        } else {
+            "No measured regular files"
+        });
         return;
     }
-    let query_changed = ui.horizontal_wrapped(|ui| {
-        let label = ui.label("Filter ranked files");
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut state.ranked_files_query)
-                .char_limit(256)
-                .hint_text("Relative path"),
-        ).labelled_by(label.id);
-        let clear = ui.add_enabled(!state.ranked_files_query.is_empty(), egui::Button::new("Clear"));
-        if clear.clicked() {
-            state.ranked_files_query.clear();
-            search.request_focus();
-        }
-        search.changed() || clear.clicked()
-    }).inner;
+    let query_changed = ui
+        .horizontal_wrapped(|ui| {
+            let label = ui.label("Filter ranked files");
+            let search = ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.ranked_files_query)
+                        .char_limit(256)
+                        .hint_text("Relative path"),
+                )
+                .labelled_by(label.id);
+            let clear = ui.add_enabled(
+                !state.ranked_files_query.is_empty(),
+                egui::Button::new("Clear"),
+            );
+            if clear.clicked() {
+                state.ranked_files_query.clear();
+                search.request_focus();
+            }
+            search.changed() || clear.clicked()
+        })
+        .inner;
     let matches = crate::tree_overview::matching_ranked_files(
-        &state.initial.dir, files, &state.ranked_files_query,
+        &state.initial.dir,
+        files,
+        &state.ranked_files_query,
     );
     ui.horizontal_wrapped(|ui| {
         ui.label("Show");
@@ -2984,9 +3523,14 @@ fn show_largest_files(
             .on_hover_text("Show modification times observed during the scan.");
         let ready = snapshot.filter(|_| state.error.is_none() && !matches.is_empty());
         let copy = ui.add_enabled(ready.is_some(), egui::Button::new("Copy ranked CSV"));
-        if copy.clicked() && let Some(snapshot) = snapshot {
+        if copy.clicked()
+            && let Some(snapshot) = snapshot
+        {
             *copy_report = Some(crate::disk_usage_export::ranked_files_csv(
-                snapshot, state.largest_files_limit, smallest, &state.ranked_files_query,
+                snapshot,
+                state.largest_files_limit,
+                smallest,
+                &state.ranked_files_query,
             ));
         }
         if let Some(save_report) = save_report
@@ -2994,10 +3538,17 @@ fn show_largest_files(
             && ui.button("Save ranked CSV").clicked()
         {
             *save_report = Some(DiskUsageSave {
-                path: snapshot.root.join(if smallest { "disk-usage-smallest-files.csv" } else { "disk-usage-largest-files.csv" }),
+                path: snapshot.root.join(if smallest {
+                    "disk-usage-smallest-files.csv"
+                } else {
+                    "disk-usage-largest-files.csv"
+                }),
                 numbered: true,
                 report: crate::disk_usage_export::ranked_files_csv(
-                    snapshot, state.largest_files_limit, smallest, &state.ranked_files_query,
+                    snapshot,
+                    state.largest_files_limit,
+                    smallest,
+                    &state.ranked_files_query,
                 ),
             });
         }
@@ -3006,93 +3557,133 @@ fn show_largest_files(
     let limited = count < files.len() || truncated;
     ui.small(if !state.ranked_files_query.trim().is_empty() {
         let status = if scanning { " · scan in progress" } else { "" };
-        format!("Showing {count} of {} matches in {} ranked files{status}", matches.len(), files.len())
+        format!(
+            "Showing {count} of {} matches in {} ranked files{status}",
+            matches.len(),
+            files.len()
+        )
     } else if scanning {
         format!("Scan in progress · {count} ranked so far")
     } else if limited {
-        format!("{count} {} observed files", if smallest { "smallest" } else { "largest" })
+        format!(
+            "{count} {} observed files",
+            if smallest { "smallest" } else { "largest" }
+        )
     } else {
         format!("{count} observed files")
     });
     let mut scroll = egui::ScrollArea::vertical()
-        .id_salt(("disk-usage-ranked-files", smallest, state.largest_files_limit))
+        .id_salt((
+            "disk-usage-ranked-files",
+            smallest,
+            state.largest_files_limit,
+        ))
         .auto_shrink([false, false]);
     if query_changed {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
-    scroll.show_rows(
-        ui, ROW_HEIGHT, count, |ui, rows| {
-            for index in rows {
-                let (_, file) = matches[index];
-                let relative = file.path.strip_prefix(&state.initial.dir).unwrap_or(&file.path);
-                ui.horizontal(|ui| {
-                    ui.set_min_height(ROW_HEIGHT);
-                    ui.label(state.metric.text(file.bytes(), Default::default(), state.size_units));
-                    if state.ranked_files_show_modified {
-                        ui.add_sized(
-                            [115.0, ROW_HEIGHT],
-                            egui::Label::new(crate::search::modified_label(file.modified)).truncate(),
-                        );
-                    }
-                    let response = ui.add(
-                        egui::Label::new(relative.to_string_lossy()).truncate().sense(
-                            if scanning { Sense::hover() } else { Sense::click() }
-                        )
-                    ).on_hover_text(file.path.display().to_string());
-                    #[cfg(test)]
-                    ui.ctx().data_mut(|data| {
-                        data.insert_temp(egui::Id::new(("disk-ranked-file", &file.path)), response.rect);
-                    });
-                    let can_reveal_background = !scanning && state.error.is_none();
-                    if !scanning {
-                        response.context_menu(|ui| {
-                            if let Some(reveal) = scan_result_location_menu(ui, &file.path, false, can_reveal_background) {
-                                *action = Some(reveal);
-                            }
-                            if ui.button("Preview file").clicked() {
-                                *action = Some(DiskUsageAction::Preview(file.path.clone()));
-                                ui.close();
-                            }
-                            if ui.add_enabled(
+    scroll.show_rows(ui, ROW_HEIGHT, count, |ui, rows| {
+        for index in rows {
+            let (_, file) = matches[index];
+            let relative = file
+                .path
+                .strip_prefix(&state.initial.dir)
+                .unwrap_or(&file.path);
+            ui.horizontal(|ui| {
+                ui.set_min_height(ROW_HEIGHT);
+                ui.label(
+                    state
+                        .metric
+                        .text(file.bytes(), Default::default(), state.size_units),
+                );
+                if state.ranked_files_show_modified {
+                    ui.add_sized(
+                        [115.0, ROW_HEIGHT],
+                        egui::Label::new(crate::search::modified_label(file.modified)).truncate(),
+                    );
+                }
+                let response = ui
+                    .add(
+                        egui::Label::new(relative.to_string_lossy())
+                            .truncate()
+                            .sense(if scanning {
+                                Sense::hover()
+                            } else {
+                                Sense::click()
+                            }),
+                    )
+                    .on_hover_text(file.path.display().to_string());
+                #[cfg(test)]
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(
+                        egui::Id::new(("disk-ranked-file", &file.path)),
+                        response.rect,
+                    );
+                });
+                let can_reveal_background = !scanning && state.error.is_none();
+                if !scanning {
+                    response.context_menu(|ui| {
+                        if let Some(reveal) =
+                            scan_result_location_menu(ui, &file.path, false, can_reveal_background)
+                        {
+                            *action = Some(reveal);
+                        }
+                        if ui.button("Preview file").clicked() {
+                            *action = Some(DiskUsageAction::Preview(file.path.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
                                 can_reveal_background,
                                 egui::Button::new("Reveal in background tab"),
-                            ).clicked() {
-                                *action = Some(DiskUsageAction::RevealInBackground(file.path.clone()));
-                                ui.close();
-                            }
-                            if ui.add_enabled(
+                            )
+                            .clicked()
+                        {
+                            *action = Some(DiskUsageAction::RevealInBackground(file.path.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
                                 can_reveal_background
-                                    && state.excluded_files.len() < crate::tree_overview::EXCLUDED_FILE_CAP,
+                                    && state.excluded_files.len()
+                                        < crate::tree_overview::EXCLUDED_FILE_CAP,
                                 egui::Button::new("Exclude file and rescan"),
-                            ).clicked() {
-                                *action = Some(DiskUsageAction::Exclude(file.path.clone()));
-                                ui.close();
-                            }
-                            copy_disk_usage_path(ui, &file.path, copy_path);
-                        });
-                    }
-                    if can_reveal_background && response.middle_clicked() {
-                        *action = Some(DiskUsageAction::RevealInBackground(file.path.clone()));
-                    } else if response.clicked() {
-                        *open_path = Some((file.path.clone(), false));
-                    }
-                });
-            }
-        },
-    );
+                            )
+                            .clicked()
+                        {
+                            *action = Some(DiskUsageAction::Exclude(file.path.clone()));
+                            ui.close();
+                        }
+                        copy_disk_usage_path(ui, &file.path, copy_path);
+                    });
+                }
+                if can_reveal_background && response.middle_clicked() {
+                    *action = Some(DiskUsageAction::RevealInBackground(file.path.clone()));
+                } else if response.clicked() {
+                    *open_path = Some((file.path.clone(), false));
+                }
+            });
+        }
+    });
 }
 
 fn show_modified_filter(ui: &mut egui::Ui, state: &mut DiskUsageState) -> bool {
     let mut rescan = false;
     ui.add_enabled_ui(state.run.is_none(), |ui| {
-        let label = if state.modified.is_empty() && state.file_age.is_empty() { "Modified date" } else { "Modified date (filtered)" };
+        let label = if state.modified.is_empty() && state.file_age.is_empty() {
+            "Modified date"
+        } else {
+            "Modified date (filtered)"
+        };
         ui.menu_button(label, |ui| {
             let label = ui.label("Modified date in UTC. The ending date is excluded.");
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut state.modified_input)
-                    .char_limit(24)
-                    .hint_text("2026-01-01..2026-02-01"),
-            ).labelled_by(label.id);
+            let edit = ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.modified_input)
+                        .char_limit(24)
+                        .hint_text("2026-01-01..2026-02-01"),
+                )
+                .labelled_by(label.id);
             if edit.changed() {
                 state.modified_error = None;
             }
@@ -3101,9 +3692,13 @@ fn show_modified_filter(ui: &mut egui::Ui, state: &mut DiskUsageState) -> bool {
                 ("Maximum age", &mut state.maximum_age_input, "2w"),
             ] {
                 let label = ui.label(label);
-                let edit = ui.add(
-                    egui::TextEdit::singleline(input).char_limit(24).hint_text(hint),
-                ).labelled_by(label.id);
+                let edit = ui
+                    .add(
+                        egui::TextEdit::singleline(input)
+                            .char_limit(24)
+                            .hint_text(hint),
+                    )
+                    .labelled_by(label.id);
                 if edit.changed() {
                     state.modified_error = None;
                 }
@@ -3113,9 +3708,14 @@ fn show_modified_filter(ui: &mut egui::Ui, state: &mut DiskUsageState) -> bool {
             }
             if ui.button("Apply and rescan").clicked() {
                 let filters = crate::archive_filter::ModifiedFilter::compile(&state.modified_input)
-                    .and_then(|date| crate::tree_overview::FileAge::parse(
-                        &state.minimum_age_input, &state.maximum_age_input,
-                    ).map(|age| (date, age)).map_err(str::to_owned));
+                    .and_then(|date| {
+                        crate::tree_overview::FileAge::parse(
+                            &state.minimum_age_input,
+                            &state.maximum_age_input,
+                        )
+                        .map(|age| (date, age))
+                        .map_err(str::to_owned)
+                    });
                 match filters {
                     Ok((date, age)) => {
                         rescan = state.modified != date || state.file_age != age || !age.is_empty();
@@ -3145,7 +3745,9 @@ fn show_file_type_filter(ui: &mut egui::Ui, state: &mut DiskUsageState) -> bool 
         ui.ctx().data_mut(|data| {
             data.insert_temp(egui::Id::new("disk-extension-back"), back.rect);
         });
-        if back.clicked() && let Some(previous) = state.file_types_before_extension_action.take() {
+        if back.clicked()
+            && let Some(previous) = state.file_types_before_extension_action.take()
+        {
             state.tree_filter.options.require_entries = false;
             state.mode = DiskUsageMode::Extensions;
             return std::mem::replace(&mut state.file_types, previous) != state.file_types;
@@ -3155,8 +3757,10 @@ fn show_file_type_filter(ui: &mut egui::Ui, state: &mut DiskUsageState) -> bool 
     let mut rescan = false;
     ui.add_enabled_ui(state.run.is_none(), |ui| {
         let (include_name, exclude_name) = state.file_types.name_patterns();
-        let count = state.file_types.include.len() + state.file_types.exclude.len()
-            + usize::from(include_name.is_some()) + usize::from(exclude_name.is_some())
+        let count = state.file_types.include.len()
+            + state.file_types.exclude.len()
+            + usize::from(include_name.is_some())
+            + usize::from(exclude_name.is_some())
             + usize::from(state.file_types.min_logical_size.is_some())
             + usize::from(state.file_types.max_logical_size.is_some());
         ui.menu_button(format!("File types ({count})"), |ui| {
@@ -3172,7 +3776,8 @@ fn show_file_type_filter(ui: &mut egui::Ui, state: &mut DiskUsageState) -> bool 
                 ("Maximum logical size", &mut state.file_max_logical_size),
             ] {
                 let label = ui.label(label);
-                let edit = ui.add(egui::TextEdit::singleline(input).char_limit(4096))
+                let edit = ui
+                    .add(egui::TextEdit::singleline(input).char_limit(4096))
                     .labelled_by(label.id);
                 if edit.changed() {
                     state.file_type_error = None;
@@ -3183,12 +3788,21 @@ fn show_file_type_filter(ui: &mut egui::Ui, state: &mut DiskUsageState) -> bool 
             }
             if ui.button("Apply and rescan").clicked() {
                 match crate::tree_overview::FileTypes::parse(
-                    &state.file_type_include, &state.file_type_exclude,
-                ).and_then(|types| types.with_name_patterns(
-                    &state.file_name_include_regex, &state.file_name_exclude_regex,
-                )).and_then(|types| types.with_logical_size(
-                    &state.file_min_logical_size, &state.file_max_logical_size,
-                )) {
+                    &state.file_type_include,
+                    &state.file_type_exclude,
+                )
+                .and_then(|types| {
+                    types.with_name_patterns(
+                        &state.file_name_include_regex,
+                        &state.file_name_exclude_regex,
+                    )
+                })
+                .and_then(|types| {
+                    types.with_logical_size(
+                        &state.file_min_logical_size,
+                        &state.file_max_logical_size,
+                    )
+                }) {
                     Ok(types) => {
                         rescan = state.file_types != types;
                         state.file_types = types;
@@ -3210,65 +3824,87 @@ fn show_exclusion_patterns(
 ) -> bool {
     let mut rescan = false;
     ui.add_enabled_ui(state.run.is_none(), |ui| {
-        ui.menu_button(format!("Exclude patterns ({})", state.exclusion_patterns.lines.len()), |ui| {
-            if ui.checkbox(&mut state.exclusion_pattern_gitignore, "Use .gitignore syntax").changed() {
-                state.exclusion_pattern_import = Default::default();
-                state.exclusion_pattern_error = None;
-            }
-            let gitignore = state.exclusion_pattern_gitignore;
-            ui.label(if gitignore {
-                "Rules apply to folders relative to the scan root."
-            } else {
-                "One glob per line. Use / for paths relative to the scan root."
-            });
-            if let Some(text) = state.exclusion_pattern_import.folder_pattern_controls(
-                ui, workload, &state.initial.dir, gitignore,
-            ) {
-                state.exclusion_pattern_input = text;
-                state.exclusion_pattern_error = None;
-            }
-            let loading = state.exclusion_pattern_import.is_loading();
-            let edit = ui.add_enabled(
-                !loading,
-                egui::TextEdit::multiline(&mut state.exclusion_pattern_input)
-                    .desired_width(260.0)
-                    .desired_rows(5)
-                    .char_limit(4096)
-                    .hint_text("node_modules\nbuild/**/cache"),
-            );
-            if edit.changed() {
-                state.exclusion_pattern_error = None;
-            }
-            if let Some(error) = &state.exclusion_pattern_error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            if ui.add_enabled(!loading, egui::Button::new("Apply and rescan")).clicked() {
-                use crate::tree_overview::DirectoryPatterns;
-                let input = &state.exclusion_pattern_input;
-                let compiled = if gitignore {
-                    DirectoryPatterns::compile_gitignore(&state.initial.dir, input)
-                } else {
-                    DirectoryPatterns::compile(input)
-                };
-                match compiled {
-                    Ok(patterns) => {
-                        rescan = patterns.lines != state.exclusion_patterns.lines
-                            || patterns.uses_gitignore() != state.exclusion_patterns.uses_gitignore();
-                        state.exclusion_patterns = patterns;
-                        state.exclusion_pattern_error = None;
-                        ui.close();
-                    }
-                    Err(error) => state.exclusion_pattern_error = Some(error),
+        ui.menu_button(
+            format!(
+                "Exclude patterns ({})",
+                state.exclusion_patterns.lines.len()
+            ),
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut state.exclusion_pattern_gitignore,
+                        "Use .gitignore syntax",
+                    )
+                    .changed()
+                {
+                    state.exclusion_pattern_import = Default::default();
+                    state.exclusion_pattern_error = None;
                 }
-            }
-        });
+                let gitignore = state.exclusion_pattern_gitignore;
+                ui.label(if gitignore {
+                    "Rules apply to folders relative to the scan root."
+                } else {
+                    "One glob per line. Use / for paths relative to the scan root."
+                });
+                if let Some(text) = state.exclusion_pattern_import.folder_pattern_controls(
+                    ui,
+                    workload,
+                    &state.initial.dir,
+                    gitignore,
+                ) {
+                    state.exclusion_pattern_input = text;
+                    state.exclusion_pattern_error = None;
+                }
+                let loading = state.exclusion_pattern_import.is_loading();
+                let edit = ui.add_enabled(
+                    !loading,
+                    egui::TextEdit::multiline(&mut state.exclusion_pattern_input)
+                        .desired_width(260.0)
+                        .desired_rows(5)
+                        .char_limit(4096)
+                        .hint_text("node_modules\nbuild/**/cache"),
+                );
+                if edit.changed() {
+                    state.exclusion_pattern_error = None;
+                }
+                if let Some(error) = &state.exclusion_pattern_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                if ui
+                    .add_enabled(!loading, egui::Button::new("Apply and rescan"))
+                    .clicked()
+                {
+                    use crate::tree_overview::DirectoryPatterns;
+                    let input = &state.exclusion_pattern_input;
+                    let compiled = if gitignore {
+                        DirectoryPatterns::compile_gitignore(&state.initial.dir, input)
+                    } else {
+                        DirectoryPatterns::compile(input)
+                    };
+                    match compiled {
+                        Ok(patterns) => {
+                            rescan = patterns.lines != state.exclusion_patterns.lines
+                                || patterns.uses_gitignore()
+                                    != state.exclusion_patterns.uses_gitignore();
+                            state.exclusion_patterns = patterns;
+                            state.exclusion_pattern_error = None;
+                            ui.close();
+                        }
+                        Err(error) => state.exclusion_pattern_error = Some(error),
+                    }
+                }
+            },
+        );
     });
     rescan
 }
 
 fn show_excluded_paths(
-    ui: &mut egui::Ui, root: &Path, scanning: bool,
-    paths: &mut std::sync::Arc<BTreeSet<PathBuf>>, noun: &str,
+    ui: &mut egui::Ui,
+    root: &Path,
+    scanning: bool,
+    paths: &mut std::sync::Arc<BTreeSet<PathBuf>>,
+    noun: &str,
 ) -> bool {
     if paths.is_empty() {
         return false;
@@ -3281,15 +3917,20 @@ fn show_excluded_paths(
                 restore_all = true;
                 ui.close();
             }
-            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                for path in paths.iter() {
-                    let relative = path.strip_prefix(root).unwrap_or(path);
-                    if ui.button(format!("Restore {}", relative.display())).clicked() {
-                        restore = Some(path.clone());
-                        ui.close();
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for path in paths.iter() {
+                        let relative = path.strip_prefix(root).unwrap_or(path);
+                        if ui
+                            .button(format!("Restore {}", relative.display()))
+                            .clicked()
+                        {
+                            restore = Some(path.clone());
+                            ui.close();
+                        }
                     }
-                }
-            });
+                });
         });
     });
     if restore_all {
@@ -3394,7 +4035,9 @@ fn show_tree(
             let _ = response;
         }
     });
-    let comparison = state.saved_summary.as_ref()
+    let comparison = state
+        .saved_summary
+        .as_ref()
         .filter(|_| state.run.is_none() && state.error.is_none())
         .and_then(|baseline| baseline.comparable_directories(snapshot));
     let count = snapshot.metric == crate::disk_usage_metric::Metric::FileCount;
@@ -3476,51 +4119,59 @@ fn show_tree(
     let threshold = if minimum.is_empty() {
         Ok(0)
     } else if count {
-        minimum.parse().map_err(|_| "Enter a whole number of entries")
+        minimum
+            .parse()
+            .map_err(|_| "Enter a whole number of entries")
     } else {
         crate::query::parse_bytes(minimum)
     };
     let threshold_valid = threshold.is_ok();
     match threshold {
         Ok(value) => state.tree_filter.options.minimum = value,
-        Err(error) => { ui.colored_label(t.accent_red, error); }
+        Err(error) => {
+            ui.colored_label(t.accent_red, error);
+        }
     }
 
     let mut reset_scroll = state.tree_filter.search_changed();
     state.tree_filter.refresh(&snapshot.root, &snapshot.nodes);
     if let Some(branch) = &state.tree_filter.options.branch {
-        let parent = state.tree_filter.branch_index
+        let parent = state
+            .tree_filter
+            .branch_index
             .and_then(|index| state.tree_filter.parents[index])
             .map(|index| &snapshot.nodes[index].path);
-        let (destination, map) = ui.horizontal_wrapped(|ui| {
-            let clear = ui.button("Show whole tree").clicked();
-            let up = ui.add_enabled(parent.is_some(), egui::Button::new("Parent branch"));
-            if let Some(parent) = parent {
-                up.clone().on_hover_text(parent.display().to_string());
-            }
-            #[cfg(test)]
-            ui.ctx().data_mut(|data| {
-                data.insert_temp(egui::Id::new("disk-tree-parent-branch"), up.rect);
-            });
-            let map = ui.add_enabled(
-                state.tree_filter.branch_index.is_some(),
-                egui::Button::new("Show branch on Map"),
-            );
-            #[cfg(test)]
-            ui.ctx().data_mut(|data| {
-                data.insert_temp(egui::Id::new("disk-tree-show-branch-map"), map.rect);
-            });
-            ui.add(egui::Label::new(branch.to_string_lossy()).truncate())
-                .on_hover_text(branch.display().to_string());
-            let destination = if clear {
-                Some(None)
-            } else if up.clicked() {
-                parent.cloned().map(Some)
-            } else {
-                None
-            };
-            (destination, map.clicked())
-        }).inner;
+        let (destination, map) = ui
+            .horizontal_wrapped(|ui| {
+                let clear = ui.button("Show whole tree").clicked();
+                let up = ui.add_enabled(parent.is_some(), egui::Button::new("Parent branch"));
+                if let Some(parent) = parent {
+                    up.clone().on_hover_text(parent.display().to_string());
+                }
+                #[cfg(test)]
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(egui::Id::new("disk-tree-parent-branch"), up.rect);
+                });
+                let map = ui.add_enabled(
+                    state.tree_filter.branch_index.is_some(),
+                    egui::Button::new("Show branch on Map"),
+                );
+                #[cfg(test)]
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(egui::Id::new("disk-tree-show-branch-map"), map.rect);
+                });
+                ui.add(egui::Label::new(branch.to_string_lossy()).truncate())
+                    .on_hover_text(branch.display().to_string());
+                let destination = if clear {
+                    Some(None)
+                } else if up.clicked() {
+                    parent.cloned().map(Some)
+                } else {
+                    None
+                };
+                (destination, map.clicked())
+            })
+            .inner;
         if map {
             let path = branch.clone();
             focus_disk_usage_map(state, &path);
@@ -3528,7 +4179,9 @@ fn show_tree(
         }
         if let Some(destination) = destination {
             state.tree_filter.options.branch = destination;
-            if state.tree_filter.options.branch.is_none() && state.tree_share == DiskTreeShare::Branch {
+            if state.tree_filter.options.branch.is_none()
+                && state.tree_share == DiskTreeShare::Branch
+            {
                 state.tree_share = DiskTreeShare::Root;
             }
             reset_scroll = true;
@@ -3563,13 +4216,16 @@ fn show_tree(
         if expand.clicked() {
             state.tree_filter.options.collapsed.clear();
         }
-        let name = ui.add(
-            egui::TextEdit::singleline(&mut state.tree_collapse_name)
-                .desired_width(110.0)
-                .char_limit(255)
-                .hint_text("Folder name"),
-        )
-        .on_hover_text("Exact, case-sensitive folder name within the focused branch or whole tree.");
+        let name = ui
+            .add(
+                egui::TextEdit::singleline(&mut state.tree_collapse_name)
+                    .desired_width(110.0)
+                    .char_limit(255)
+                    .hint_text("Folder name"),
+            )
+            .on_hover_text(
+                "Exact, case-sensitive folder name within the focused branch or whole tree.",
+            );
         let named = ui.add_enabled(
             !searching && !state.tree_collapse_name.is_empty(),
             egui::Button::new("Collapse by name"),
@@ -3579,7 +4235,9 @@ fn show_tree(
             data.insert_temp(egui::Id::new("disk-tree-collapse-named"), named.rect);
         });
         if named.clicked()
-            || (named.enabled() && name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            || (named.enabled()
+                && name.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
         {
             state.tree_filter.collapse_named(
                 &snapshot.root,
@@ -3653,11 +4311,14 @@ fn show_tree(
     }
     let keyboard_active = keyboard.has_focus() && !egui::Popup::is_any_open(ui.ctx());
     ui.memory_mut(|memory| {
-        memory.set_focus_lock_filter(keyboard.id, egui::EventFilter {
-            horizontal_arrows: true,
-            vertical_arrows: true,
-            ..Default::default()
-        });
+        memory.set_focus_lock_filter(
+            keyboard.id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        );
     });
 
     let filter = &mut state.tree_filter;
@@ -3670,14 +4331,20 @@ fn show_tree(
     let mut branch_destination = None;
     if keyboard_active {
         let previous = state.tree_cursor.as_ref().and_then(|path| {
-            filter.indices.iter().position(|&index| snapshot.nodes[index].path == *path)
+            filter
+                .indices
+                .iter()
+                .position(|&index| snapshot.nodes[index].path == *path)
         });
         let (up, down, home, end, left, right, enter) = ui.input_mut(|input| {
             let mut key = |key| input.consume_key(egui::Modifiers::NONE, key);
             (
-                key(egui::Key::ArrowUp), key(egui::Key::ArrowDown),
-                key(egui::Key::Home), key(egui::Key::End),
-                key(egui::Key::ArrowLeft), key(egui::Key::ArrowRight),
+                key(egui::Key::ArrowUp),
+                key(egui::Key::ArrowDown),
+                key(egui::Key::Home),
+                key(egui::Key::End),
+                key(egui::Key::ArrowLeft),
+                key(egui::Key::ArrowRight),
                 key(egui::Key::Enter),
             )
         });
@@ -3704,8 +4371,11 @@ fn show_tree(
             let offset = if reset_scroll {
                 0.0
             } else {
-                egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(scroll_salt)))
-                    .map_or(0.0, |state| state.offset.y)
+                egui::scroll_area::State::load(
+                    ui.ctx(),
+                    ui.make_persistent_id(egui::IdSalt::new(scroll_salt)),
+                )
+                .map_or(0.0, |state| state.offset.y)
             };
             let bottom = (top + ROW_HEIGHT - ui.available_height()).max(0.0);
             scroll = scroll.vertical_scroll_offset(offset.clamp(bottom.min(top), top));
@@ -3734,7 +4404,9 @@ fn show_tree(
             for row in range {
                 let index = state.tree_filter.indices[row];
                 let node = &snapshot.nodes[index];
-                let measurement = state.tree_share.measure(&state.tree_filter, snapshot, index);
+                let measurement = state
+                    .tree_share
+                    .measure(&state.tree_filter, snapshot, index);
                 let denominator = measurement.value;
                 let share = measurement.tenths;
                 #[cfg(any(test, feature = "visual-qa"))]
@@ -3744,7 +4416,11 @@ fn show_tree(
                         (denominator, share),
                     )
                 });
-                let indentation = node.depth.saturating_sub(state.tree_filter.base_depth).min(12) as f32 * 14.0;
+                let indentation = node
+                    .depth
+                    .saturating_sub(state.tree_filter.base_depth)
+                    .min(12) as f32
+                    * 14.0;
                 let text_color = if node.unreadable {
                     t.accent_warning
                 } else {
@@ -3797,15 +4473,42 @@ fn show_tree(
                     } else {
                         ""
                     };
-                    let share_width = if state.tree_show_share_bars { 74.0 } else { 48.0 };
+                    let share_width = if state.tree_show_share_bars {
+                        74.0
+                    } else {
+                        48.0
+                    };
                     let metrics_width = share_width
-                        + if state.tree_show_file_counts { 171.0 } else { 96.0 };
-                    let raw_width = if !count && matches!(
-                        state.size_units, SizeUnits::Bytes | SizeUnits::Kibibytes | SizeUnits::Kilobytes
-                    ) { 54.0 } else { 0.0 };
-                    let date_width = if state.tree_show_latest_modified { 104.0 } else { 0.0 };
-                    let change_width = if comparison.is_some() { 110.0 + raw_width } else { 0.0 };
-                    let label_width = (ui.available_width() - metrics_width - raw_width - date_width - change_width).max(80.0);
+                        + if state.tree_show_file_counts {
+                            171.0
+                        } else {
+                            96.0
+                        };
+                    let raw_width = if !count
+                        && matches!(
+                            state.size_units,
+                            SizeUnits::Bytes | SizeUnits::Kibibytes | SizeUnits::Kilobytes
+                        ) {
+                        54.0
+                    } else {
+                        0.0
+                    };
+                    let date_width = if state.tree_show_latest_modified {
+                        104.0
+                    } else {
+                        0.0
+                    };
+                    let change_width = if comparison.is_some() {
+                        110.0 + raw_width
+                    } else {
+                        0.0
+                    };
+                    let label_width = (ui.available_width()
+                        - metrics_width
+                        - raw_width
+                        - date_width
+                        - change_width)
+                        .max(80.0);
                     let label = if state.tree_show_full_paths {
                         node.path.to_string_lossy()
                     } else {
@@ -3824,12 +4527,10 @@ fn show_tree(
                             |ui| {
                                 ui.set_min_size(egui::vec2(label_width, ROW_HEIGHT - 2.0));
                                 ui.add(
-                                    egui::Label::new(
-                                        name,
-                                    )
-                                    .halign(egui::Align::Min)
-                                    .truncate()
-                                    .sense(Sense::click()),
+                                    egui::Label::new(name)
+                                        .halign(egui::Align::Min)
+                                        .truncate()
+                                        .sense(Sense::click()),
                                 )
                             },
                         )
@@ -3839,7 +4540,9 @@ fn show_tree(
                             node.path.display(),
                             node.files,
                             snapshot.metric.label(),
-                            snapshot.metric.text(node.bytes, node.measurement, state.size_units),
+                            snapshot
+                                .metric
+                                .text(node.bytes, node.measurement, state.size_units),
                             node.measurement.unknown,
                             if node.measurement.overflowed {
                                 " · overflowed"
@@ -3856,22 +4559,30 @@ fn show_tree(
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new(snapshot.metric.text(node.bytes, node.measurement, state.size_units))
-                                .size(11.0)
-                                .color(t.text_muted),
+                            egui::RichText::new(snapshot.metric.text(
+                                node.bytes,
+                                node.measurement,
+                                state.size_units,
+                            ))
+                            .size(11.0)
+                            .color(t.text_muted),
                         );
                         let share_label = share_text(share);
                         let share_response = if state.tree_show_share_bars {
                             ui.add(
-                                egui::ProgressBar::new(share.unwrap_or(0).min(1000) as f32 / 1000.0)
-                                    .desired_width(share_width)
-                                    .text(share_label),
+                                egui::ProgressBar::new(
+                                    share.unwrap_or(0).min(1000) as f32 / 1000.0,
+                                )
+                                .desired_width(share_width)
+                                .text(share_label),
                             )
                         } else {
                             ui.add_sized(
                                 [share_width, 0.0],
                                 egui::Label::new(
-                                    egui::RichText::new(share_label).size(11.0).color(t.text_muted),
+                                    egui::RichText::new(share_label)
+                                        .size(11.0)
+                                        .color(t.text_muted),
                                 ),
                             )
                         };
@@ -3892,20 +4603,30 @@ fn show_tree(
                             }
                         ));
                         if let Some(comparison) = &comparison {
-                            let difference = comparison.difference(&node.path, node.bytes, node.measurement);
+                            let difference =
+                                comparison.difference(&node.path, node.bytes, node.measurement);
                             let text = difference.map_or_else(
                                 || "—".to_owned(),
-                                |change| disk_usage_change_label(snapshot.metric, state.size_units, change),
+                                |change| {
+                                    disk_usage_change_label(
+                                        snapshot.metric,
+                                        state.size_units,
+                                        change,
+                                    )
+                                },
                             );
                             ui.label(egui::RichText::new(text).size(10.0).color(t.text_muted))
                                 .on_hover_text("Change from the saved baseline");
                         }
                         if state.tree_show_latest_modified {
                             ui.label(
-                                egui::RichText::new(crate::search::modified_label(node.latest_modified))
-                                    .size(10.0)
-                                    .color(t.text_muted),
-                            ).on_hover_text("Latest observed modification among included entries");
+                                egui::RichText::new(crate::search::modified_label(
+                                    node.latest_modified,
+                                ))
+                                .size(10.0)
+                                .color(t.text_muted),
+                            )
+                            .on_hover_text("Latest observed modification among included entries");
                         }
                         let count = state.tree_show_file_counts.then(|| {
                             ui.label(
@@ -3924,13 +4645,22 @@ fn show_tree(
                         #[cfg(not(test))]
                         let _ = count;
                     });
-                    let can_open_background = state.run.is_none() && state.error.is_none() && !node.unreadable;
+                    let can_open_background =
+                        state.run.is_none() && state.error.is_none() && !node.unreadable;
                     response.context_menu(|ui| {
                         copy_disk_usage_path(ui, &node.path, copy_path);
-                        if let Some(open) = scan_result_location_menu(ui, &node.path, true, can_open_background) {
+                        if let Some(open) =
+                            scan_result_location_menu(ui, &node.path, true, can_open_background)
+                        {
                             *result_action = Some(open);
                         }
-                        if ui.add_enabled(can_open_background, egui::Button::new("Open in background tab")).clicked() {
+                        if ui
+                            .add_enabled(
+                                can_open_background,
+                                egui::Button::new("Open in background tab"),
+                            )
+                            .clicked()
+                        {
                             *background_folder = Some(node.path.clone());
                             ui.close();
                         }
@@ -3942,14 +4672,18 @@ fn show_tree(
                             focus_branch = Some(node.path.clone());
                             ui.close();
                         }
-                        if ui.add_enabled(can_open_background, egui::Button::new("Scan this folder")).clicked() {
+                        if ui
+                            .add_enabled(can_open_background, egui::Button::new("Scan this folder"))
+                            .clicked()
+                        {
                             *scan_target = Some((node.path.clone(), true));
                             ui.close();
                         }
                         if ui
                             .add_enabled(
                                 state.run.is_none()
-                                    && state.excluded_directories.len() < crate::tree_overview::EXCLUDED_DIRECTORY_CAP,
+                                    && state.excluded_directories.len()
+                                        < crate::tree_overview::EXCLUDED_DIRECTORY_CAP,
                                 egui::Button::new("Exclude folder from scan"),
                             )
                             .clicked()
@@ -3990,13 +4724,20 @@ fn show_tree(
 }
 
 fn exclude_disk_usage_folder(state: &mut DiskUsageState, path: PathBuf) -> bool {
-    if path == state.initial.dir || !path.starts_with(&state.initial.dir)
+    if path == state.initial.dir
+        || !path.starts_with(&state.initial.dir)
         || state.excluded_directories.len() >= crate::tree_overview::EXCLUDED_DIRECTORY_CAP
         || state.excluded_directories.contains(&path)
     {
         return false;
     }
-    if state.tree_filter.options.branch.as_ref().is_some_and(|branch| branch.starts_with(&path)) {
+    if state
+        .tree_filter
+        .options
+        .branch
+        .as_ref()
+        .is_some_and(|branch| branch.starts_with(&path))
+    {
         state.tree_filter.options.branch = None;
         if state.tree_share == DiskTreeShare::Branch {
             state.tree_share = DiskTreeShare::Root;
@@ -4018,22 +4759,39 @@ mod tests {
         let mut frame = |events| {
             let mut selected = None;
             crate::testutil::discard_egui_output(ctx.run_ui(
-                egui::RawInput { events, ..Default::default() },
-                |ui| selected = show_bookmarked_scan_roots(ui, Path::new("/first"), &bookmarks.items, &mut query),
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    selected = show_bookmarked_scan_roots(
+                        ui,
+                        Path::new("/first"),
+                        &bookmarks.items,
+                        &mut query,
+                    )
+                },
             ));
             selected
         };
         frame(Vec::new());
-        assert!(ctx.data(|data| data.get_temp::<egui::Rect>(
-            egui::Id::new(("disk-usage-favorite", Path::new("/first"))),
-        )).is_none());
-        let pos = ctx.data(|data| {
-            data.get_temp::<egui::Rect>(egui::Id::new(("disk-usage-favorite", &path)))
-        }).unwrap().center();
+        assert!(
+            ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new((
+                "disk-usage-favorite",
+                Path::new("/first")
+            )),))
+                .is_none()
+        );
+        let pos = ctx
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("disk-usage-favorite", &path))))
+            .unwrap()
+            .center();
         frame(vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             let selected = frame(vec![egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed,
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
                 modifiers: egui::Modifiers::NONE,
             }]);
             assert_eq!(selected.as_ref(), (!pressed).then_some(&path));
@@ -4041,27 +4799,46 @@ mod tests {
     }
     #[test]
     fn forgetting_a_recent_scan_keeps_other_paths_in_order() {
-        let paths = [PathBuf::from("/first"), PathBuf::from("/first/archive"), PathBuf::from("/last")];
+        let paths = [
+            PathBuf::from("/first"),
+            PathBuf::from("/first/archive"),
+            PathBuf::from("/last"),
+        ];
         let mut recent = std::collections::VecDeque::from(paths.clone());
         let mut query = " ARCHIVE ".to_owned();
         let ctx = egui::Context::default();
         let mut frame = |events| {
             crate::testutil::discard_egui_output(ctx.run_ui(
-                egui::RawInput { events, ..Default::default() },
-                |ui| assert!(show_recent_disk_usage_roots(ui, &paths[0], &mut recent, &mut query).is_none()),
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(
+                        show_recent_disk_usage_roots(ui, &paths[0], &mut recent, &mut query)
+                            .is_none()
+                    )
+                },
             ));
         };
         frame(Vec::new());
-        assert!(ctx.data(|data| data.get_temp::<egui::Rect>(
-            egui::Id::new(("disk-usage-forget-recent", &paths[0])),
-        )).is_none());
-        let pos = ctx.data(|data| {
-            data.get_temp::<egui::Rect>(egui::Id::new(("disk-usage-forget-recent", &paths[1])))
-        }).unwrap().center();
+        assert!(
+            ctx.data(|data| data
+                .get_temp::<egui::Rect>(egui::Id::new(("disk-usage-forget-recent", &paths[0])),))
+                .is_none()
+        );
+        let pos = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(egui::Id::new(("disk-usage-forget-recent", &paths[1])))
+            })
+            .unwrap()
+            .center();
         frame(vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             frame(vec![egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed,
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
                 modifiers: egui::Modifiers::NONE,
             }]);
         }
@@ -4070,14 +4847,30 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn volume_sort_compares_capacity_and_used_ratios_with_unknowns_last() {
-        let roots = [PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/c")];
+        let roots = [
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c"),
+        ];
         let mut state = MountedVolumeSpace::default();
-        state.results.insert(roots[1].clone(), Some(crate::native_effect::VolumeSpace {
-            total_bytes: 100, available_bytes: 80, used_bytes: 20, reserved_free_bytes: 0,
-        }));
-        state.results.insert(roots[2].clone(), Some(crate::native_effect::VolumeSpace {
-            total_bytes: 50, available_bytes: 35, used_bytes: 15, reserved_free_bytes: 0,
-        }));
+        state.results.insert(
+            roots[1].clone(),
+            Some(crate::native_effect::VolumeSpace {
+                total_bytes: 100,
+                available_bytes: 80,
+                used_bytes: 20,
+                reserved_free_bytes: 0,
+            }),
+        );
+        state.results.insert(
+            roots[2].clone(),
+            Some(crate::native_effect::VolumeSpace {
+                total_bytes: 50,
+                available_bytes: 35,
+                used_bytes: 15,
+                reserved_free_bytes: 0,
+            }),
+        );
         let mut order: Vec<_> = roots.iter().collect();
         state.sort = VolumeSort::Available;
         state.sort_roots(&mut order);
@@ -4090,12 +4883,23 @@ mod tests {
     #[test]
     fn mounted_volume_space_retains_partial_results_after_worker_finishes() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut state = MountedVolumeSpace { receiver: Some(receiver), ..Default::default() };
+        let mut state = MountedVolumeSpace {
+            receiver: Some(receiver),
+            ..Default::default()
+        };
         let root = PathBuf::from("/");
         let missing = PathBuf::from("/unavailable");
-        sender.send((root.clone(), Some(crate::native_effect::VolumeSpace {
-            total_bytes: 100, available_bytes: 20, used_bytes: 70, reserved_free_bytes: 10,
-        }))).unwrap();
+        sender
+            .send((
+                root.clone(),
+                Some(crate::native_effect::VolumeSpace {
+                    total_bytes: 100,
+                    available_bytes: 20,
+                    used_bytes: 70,
+                    reserved_free_bytes: 10,
+                }),
+            ))
+            .unwrap();
         state.poll();
         assert_eq!(state.results[&root].unwrap().available_bytes, 20);
         assert!(state.receiver.is_some());
@@ -4112,7 +4916,9 @@ mod tests {
         let a = PathBuf::from("/Volumes/Archive A");
         let b = PathBuf::from("/mnt/ARCHIVE B");
         let filesystem = |name: &str, read_only| crate::native_effect::MountedFilesystem {
-            name: name.into(), read_only, source: format!("test-{name}"),
+            name: name.into(),
+            read_only,
+            source: format!("test-{name}"),
         };
         let roots = BTreeMap::from([
             (PathBuf::from("/"), filesystem("apfs", false)),
@@ -4176,9 +4982,24 @@ mod tests {
         ] {
             let mut item = entry(name, is_dir);
             item.path = root.join(name);
-            assert_eq!(MapColor::cleanup(root, Some(&item), Some(&candidates), Some(&build_directories)), expected);
+            assert_eq!(
+                MapColor::cleanup(
+                    root,
+                    Some(&item),
+                    Some(&candidates),
+                    Some(&build_directories)
+                ),
+                expected
+            );
         }
-        assert!(cleanup_folder(Path::new("/fixture/target"), Path::new("/fixture/target/src"), None).is_none());
+        assert!(
+            cleanup_folder(
+                Path::new("/fixture/target"),
+                Path::new("/fixture/target/src"),
+                None
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -4209,29 +5030,49 @@ mod tests {
     fn map_breadcrumb_click_jumps_to_the_selected_ancestor() {
         let ctx = egui::Context::default();
         let root = Path::new("/fixture");
-        let branches = ["first", "first/compressed/second", "first/compressed/second/current"]
-            .map(|path| root.join(path));
+        let branches = [
+            "first",
+            "first/compressed/second",
+            "first/compressed/second/current",
+        ]
+        .map(|path| root.join(path));
         let frame = |events| {
             let mut destination = None;
             crate::testutil::discard_egui_output(ctx.run_ui(
-                egui::RawInput { events, ..Default::default() },
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
                 |ui| destination = map_breadcrumb_destination(ui, root, &branches),
             ));
             destination
         };
         assert_eq!(frame(Vec::new()), None);
-        let pos = ctx.data(|data| {
-            data.get_temp::<egui::Rect>(egui::Id::new(("disk-map-ancestor", &branches[0])))
-        }).unwrap().center();
+        let pos = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(egui::Id::new(("disk-map-ancestor", &branches[0])))
+            })
+            .unwrap()
+            .center();
         assert_eq!(frame(vec![egui::Event::PointerMoved(pos)]), None);
-        assert_eq!(frame(vec![egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Primary, pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        }]), None);
-        assert_eq!(frame(vec![egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Primary, pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        }]), Some(1));
+        assert_eq!(
+            frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            None
+        );
+        assert_eq!(
+            frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            Some(1)
+        );
     }
 
     #[test]
@@ -4247,95 +5088,176 @@ mod tests {
             archive.symlink = FileEntry::observe_lexical(link).unwrap().symlink;
             archive
         };
-        let items = [(archive, 10), (entry("photos", true), 20), (entry("notes.txt", false), 15)];
+        let items = [
+            (archive, 10),
+            (entry("photos", true), 20),
+            (entry("notes.txt", false), 15),
+        ];
         let mut highlight = None;
         let mut opened = None;
         let mut copied = None;
-        let mut frame = |events, highlight: &mut Option<MapColor>, copied: &mut Option<(String, &'static str)>| {
+        let mut frame = |events,
+                         highlight: &mut Option<MapColor>,
+                         copied: &mut Option<(String, &'static str)>| {
             let mut explore = None;
             crate::testutil::discard_egui_output(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO, egui::vec2(800.0, 500.0),
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 500.0),
                     )),
                     events,
                     ..Default::default()
                 },
-                |ui| show_map(
-                    ui, &items, true, true, crate::theme::ThemeColors::dark(), true,
-                    &mut opened, None, None, &mut explore,
-                    MapAppearance {
-                        mode: MapColorMode::Type,
-                        comparison: None,
-                        units: SizeUnits::default(),
-                        root: Path::new("/fixture"),
-                        cleanup_paths: None,
-                        query: "",
-                        highlight,
-                    },
-                    copied,
-                ),
+                |ui| {
+                    show_map(
+                        ui,
+                        &items,
+                        true,
+                        true,
+                        crate::theme::ThemeColors::dark(),
+                        true,
+                        &mut opened,
+                        None,
+                        None,
+                        &mut explore,
+                        MapAppearance {
+                            mode: MapColorMode::Type,
+                            comparison: None,
+                            units: SizeUnits::default(),
+                            root: Path::new("/fixture"),
+                            cleanup_paths: None,
+                            query: "",
+                            highlight,
+                        },
+                        copied,
+                    )
+                },
             ));
             explore
         };
         frame(Vec::new(), &mut highlight, &mut copied);
-        let pos = ctx.data(|data| {
-            data.get_temp::<egui::Rect>(egui::Id::new(("disk-map-legend", Kind::Archive.label())))
-        }).unwrap().center();
+        let pos = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(egui::Id::new((
+                    "disk-map-legend",
+                    Kind::Archive.label(),
+                )))
+            })
+            .unwrap()
+            .center();
         for expected in [Some(MapColor::Type(Kind::Archive)), None] {
-            frame(vec![egui::Event::PointerMoved(pos)], &mut highlight, &mut copied);
+            frame(
+                vec![egui::Event::PointerMoved(pos)],
+                &mut highlight,
+                &mut copied,
+            );
             for pressed in [true, false] {
-                frame(vec![egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed,
-                    modifiers: egui::Modifiers::NONE,
-                }], &mut highlight, &mut copied);
+                frame(
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    &mut highlight,
+                    &mut copied,
+                );
             }
             assert_eq!(highlight, expected);
         }
         let path = &items[0].0.path;
         for (menu_id, expected, label) in [
             ("disk-usage-copy-path", "/fixture/a b#.zip", "path"),
-            ("disk-usage-copy-url", "file:///fixture/a%20b%23.zip", "file URL"),
+            (
+                "disk-usage-copy-url",
+                "file:///fixture/a%20b%23.zip",
+                "file URL",
+            ),
             #[cfg(unix)]
-            ("disk-usage-copy-target", "../archive target.zip", "link target"),
+            (
+                "disk-usage-copy-target",
+                "../archive target.zip",
+                "link target",
+            ),
         ] {
-            let pos = ctx.data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(("disk-map-tile", path)))
-            }).unwrap().center();
-            frame(vec![egui::Event::PointerMoved(pos)], &mut highlight, &mut copied);
+            let pos = ctx
+                .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("disk-map-tile", path))))
+                .unwrap()
+                .center();
+            frame(
+                vec![egui::Event::PointerMoved(pos)],
+                &mut highlight,
+                &mut copied,
+            );
             for pressed in [true, false] {
-                frame(vec![egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Secondary, pressed,
-                    modifiers: egui::Modifiers::NONE,
-                }], &mut highlight, &mut copied);
+                frame(
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    &mut highlight,
+                    &mut copied,
+                );
             }
             frame(Vec::new(), &mut highlight, &mut copied);
-            let pos = ctx.data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((menu_id, path.as_path())))
-            }).unwrap().center();
-            frame(vec![egui::Event::PointerMoved(pos)], &mut highlight, &mut copied);
+            let pos = ctx
+                .data(|data| data.get_temp::<egui::Rect>(egui::Id::new((menu_id, path.as_path()))))
+                .unwrap()
+                .center();
+            frame(
+                vec![egui::Event::PointerMoved(pos)],
+                &mut highlight,
+                &mut copied,
+            );
             for pressed in [true, false] {
-                frame(vec![egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed,
-                    modifiers: egui::Modifiers::NONE,
-                }], &mut highlight, &mut copied);
+                frame(
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    &mut highlight,
+                    &mut copied,
+                );
             }
             assert_eq!(copied.take(), Some((expected.to_owned(), label)));
         }
         for (entry, _) in &items {
-            let pos = ctx.data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(("disk-map-tile", &entry.path)))
-            }).unwrap().center();
-            frame(vec![egui::Event::PointerMoved(pos)], &mut highlight, &mut copied);
+            let pos = ctx
+                .data(|data| {
+                    data.get_temp::<egui::Rect>(egui::Id::new(("disk-map-tile", &entry.path)))
+                })
+                .unwrap()
+                .center();
+            frame(
+                vec![egui::Event::PointerMoved(pos)],
+                &mut highlight,
+                &mut copied,
+            );
             for pressed in [true, false] {
-                let action = frame(vec![egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Middle, pressed,
-                    modifiers: egui::Modifiers::NONE,
-                }], &mut highlight, &mut copied);
+                let action = frame(
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Middle,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    &mut highlight,
+                    &mut copied,
+                );
                 match action {
-                    Some(MapNavigation::OpenBackground(path)) if entry.is_dir && !pressed => assert_eq!(path, entry.path),
+                    Some(MapNavigation::OpenBackground(path)) if entry.is_dir && !pressed => {
+                        assert_eq!(path, entry.path)
+                    }
                     Some(MapNavigation::Action(DiskUsageAction::RevealInBackground(path)))
-                        if !entry.is_dir && entry.symlink.is_none() && !pressed => assert_eq!(path, entry.path),
+                        if !entry.is_dir && entry.symlink.is_none() && !pressed =>
+                    {
+                        assert_eq!(path, entry.path)
+                    }
                     None if pressed || entry.symlink.is_some() => {}
                     _ => panic!("unexpected map navigation"),
                 }
@@ -4349,39 +5271,68 @@ mod tests {
             (&items[2].0, "disk-result-file-pane"),
         ] {
             let path = &entry.path;
-            let pos = ctx.data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(("disk-map-tile", path)))
-            }).unwrap().center();
-            frame(vec![egui::Event::PointerMoved(pos)], &mut highlight, &mut copied);
+            let pos = ctx
+                .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("disk-map-tile", path))))
+                .unwrap()
+                .center();
+            frame(
+                vec![egui::Event::PointerMoved(pos)],
+                &mut highlight,
+                &mut copied,
+            );
             for pressed in [true, false] {
-                frame(vec![egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Secondary, pressed,
-                    modifiers: egui::Modifiers::NONE,
-                }], &mut highlight, &mut copied);
+                frame(
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    &mut highlight,
+                    &mut copied,
+                );
             }
             frame(Vec::new(), &mut highlight, &mut copied);
-            let pos = ctx.data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new((menu_id, path.as_path())))
-            }).unwrap().center();
-            frame(vec![egui::Event::PointerMoved(pos)], &mut highlight, &mut copied);
+            let pos = ctx
+                .data(|data| data.get_temp::<egui::Rect>(egui::Id::new((menu_id, path.as_path()))))
+                .unwrap()
+                .center();
+            frame(
+                vec![egui::Event::PointerMoved(pos)],
+                &mut highlight,
+                &mut copied,
+            );
             for pressed in [true, false] {
-                let action = frame(vec![egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed,
-                    modifiers: egui::Modifiers::NONE,
-                }], &mut highlight, &mut copied);
+                let action = frame(
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    &mut highlight,
+                    &mut copied,
+                );
                 match action {
                     Some(MapNavigation::Action(DiskUsageAction::Preview(selected)))
-                        if !pressed && menu_id == "disk-map-preview" => assert_eq!(&selected, path),
-                    Some(MapNavigation::Action(DiskUsageAction::OpenInNewTab { path: selected, is_dir }))
-                        if !pressed && menu_id == "disk-result-new-tab" => {
-                            assert_eq!(&selected, path);
-                            assert_eq!(is_dir, entry.is_dir);
-                        }
-                    Some(MapNavigation::Action(DiskUsageAction::ShowInFilePane { path: selected, is_dir }))
-                        if !pressed && menu_id == "disk-result-file-pane" => {
-                            assert_eq!(&selected, path);
-                            assert_eq!(is_dir, entry.is_dir);
-                        }
+                        if !pressed && menu_id == "disk-map-preview" =>
+                    {
+                        assert_eq!(&selected, path)
+                    }
+                    Some(MapNavigation::Action(DiskUsageAction::OpenInNewTab {
+                        path: selected,
+                        is_dir,
+                    })) if !pressed && menu_id == "disk-result-new-tab" => {
+                        assert_eq!(&selected, path);
+                        assert_eq!(is_dir, entry.is_dir);
+                    }
+                    Some(MapNavigation::Action(DiskUsageAction::ShowInFilePane {
+                        path: selected,
+                        is_dir,
+                    })) if !pressed && menu_id == "disk-result-file-pane" => {
+                        assert_eq!(&selected, path);
+                        assert_eq!(is_dir, entry.is_dir);
+                    }
                     None if pressed => {}
                     _ => panic!("unexpected map result action"),
                 }
@@ -4439,19 +5390,32 @@ mod tests {
             represented_map_branch(&snapshot, &root.join("branch/compressed")),
             Some(root.join("branch/compressed/target").as_path()),
         );
-        assert_eq!(represented_map_branch(&snapshot, &root.join("missing")), None);
+        assert_eq!(
+            represented_map_branch(&snapshot, &root.join("missing")),
+            None
+        );
         let branch = MapBranch::from_snapshot(&snapshot, &root.join("branch"));
-        assert_eq!(branch.items.iter().map(|(entry, bytes)| (entry.name.as_str(), *bytes)).collect::<Vec<_>>(),
-            [("other", 99), ("compressed/target", 33)]);
+        assert_eq!(
+            branch
+                .items
+                .iter()
+                .map(|(entry, bytes)| (entry.name.as_str(), *bytes))
+                .collect::<Vec<_>>(),
+            [("other", 99), ("compressed/target", 33)]
+        );
         assert!(!branch.truncated);
         assert_eq!(branch.remainder, None);
         let mut with_direct_files = snapshot.clone();
         with_direct_files.nodes[0].bytes += 8;
-        let branch_with_remainder = MapBranch::from_snapshot(&with_direct_files, &root.join("branch"));
+        let branch_with_remainder =
+            MapBranch::from_snapshot(&with_direct_files, &root.join("branch"));
         assert_eq!(branch_with_remainder.remainder, Some(8));
         assert_eq!(map_remainder(30, &branch_with_remainder.items), None);
         with_direct_files.cancelled = true;
-        assert_eq!(MapBranch::from_snapshot(&with_direct_files, &root.join("branch")).remainder, None);
+        assert_eq!(
+            MapBranch::from_snapshot(&with_direct_files, &root.join("branch")).remainder,
+            None
+        );
         let mut state = DiskUsageState {
             scan_history: ScanHistory::default(),
             scan_folder_input: String::new(),
@@ -4538,17 +5502,31 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let mounted = PathBuf::from("/mnt/test-volume");
-            state.mounted_roots = Some(BTreeMap::from([(mounted.clone(), crate::native_effect::MountedFilesystem {
-                name: "testfs".into(), read_only: false, source: String::new(),
-            })]));
+            state.mounted_roots = Some(BTreeMap::from([(
+                mounted.clone(),
+                crate::native_effect::MountedFilesystem {
+                    name: "testfs".into(),
+                    read_only: false,
+                    source: String::new(),
+                },
+            )]));
             let volume_ctx = egui::Context::default();
             let mut volume_frame = |events| {
                 let mut scan = None;
                 let mut background = None;
                 crate::testutil::discard_egui_output(volume_ctx.run_ui(
-                    egui::RawInput { events, ..Default::default() },
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
                     |ui| {
-                        scan = choose_disk_usage_volume(ui, &mut state, &mut background, &mut None, None);
+                        scan = choose_disk_usage_volume(
+                            ui,
+                            &mut state,
+                            &mut background,
+                            &mut None,
+                            None,
+                        );
                     },
                 ));
                 assert!(scan.is_none());
@@ -4556,18 +5534,40 @@ mod tests {
             };
             volume_frame(Vec::new());
             for (id, button, opens_tab) in [
-                (egui::Id::new("disk-volume-menu"), egui::PointerButton::Primary, false),
-                (egui::Id::new(("disk-volume-scan", &mounted)), egui::PointerButton::Middle, true),
-                (egui::Id::new(("disk-volume-open-tab", &mounted)), egui::PointerButton::Primary, true),
+                (
+                    egui::Id::new("disk-volume-menu"),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+                (
+                    egui::Id::new(("disk-volume-scan", &mounted)),
+                    egui::PointerButton::Middle,
+                    true,
+                ),
+                (
+                    egui::Id::new(("disk-volume-open-tab", &mounted)),
+                    egui::PointerButton::Primary,
+                    true,
+                ),
             ] {
                 volume_frame(Vec::new());
-                let pos = volume_ctx.data(|data| data.get_temp::<egui::Rect>(id)).unwrap().center();
+                let pos = volume_ctx
+                    .data(|data| data.get_temp::<egui::Rect>(id))
+                    .unwrap()
+                    .center();
                 volume_frame(vec![egui::Event::PointerMoved(pos)]);
                 for pressed in [true, false] {
                     let background = volume_frame(vec![egui::Event::PointerButton {
-                        pos, button, pressed, modifiers: egui::Modifiers::NONE,
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
                     }]);
-                    assert_eq!(background.as_ref(), (opens_tab && !pressed).then_some(&mounted), "{button:?} pressed={pressed}");
+                    assert_eq!(
+                        background.as_ref(),
+                        (opens_tab && !pressed).then_some(&mounted),
+                        "{button:?} pressed={pressed}"
+                    );
                 }
             }
         }
@@ -4576,23 +5576,35 @@ mod tests {
         let bookmark_frame = |events, favorites: &crate::bookmarks::Bookmarks| {
             let mut selected = None;
             crate::testutil::discard_egui_output(bookmark_ctx.run_ui(
-                egui::RawInput { events, ..Default::default() },
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
                 |ui| selected = bookmark_disk_usage_root(ui, &state, favorites),
             ));
             selected
         };
         bookmark_frame(Vec::new(), &favorites);
-        let bookmark_rect = || bookmark_ctx.data(|data| {
-            data.get_temp::<(egui::Rect, bool)>(egui::Id::new("disk-usage-bookmark-root")).unwrap()
-        });
+        let bookmark_rect = || {
+            bookmark_ctx.data(|data| {
+                data.get_temp::<(egui::Rect, bool)>(egui::Id::new("disk-usage-bookmark-root"))
+                    .unwrap()
+            })
+        };
         let (rect, enabled) = bookmark_rect();
         assert!(enabled);
         let pos = rect.center();
         bookmark_frame(vec![egui::Event::PointerMoved(pos)], &favorites);
         for pressed in [true, false] {
-            let selected = bookmark_frame(vec![egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-            }], &favorites);
+            let selected = bookmark_frame(
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &favorites,
+            );
             assert_eq!(selected.as_ref(), (!pressed).then_some(&root));
         }
         favorites.add("Scanned folder", root.clone());
@@ -4635,17 +5647,23 @@ mod tests {
         let probe = egui::Id::new(("disk-tree-share-value", &target));
         for (full_paths, share_bars) in [(true, false), (false, true)] {
             for label in ["Full paths", "Share bars"] {
-                let pos = ctx.data(|data| {
-                    data.get_temp::<egui::Rect>(egui::Id::new(("disk-tree-display", label)))
-                }).unwrap().center();
+                let pos = ctx
+                    .data(|data| {
+                        data.get_temp::<egui::Rect>(egui::Id::new(("disk-tree-display", label)))
+                    })
+                    .unwrap()
+                    .center();
                 frame(&mut state, vec![egui::Event::PointerMoved(pos)]);
                 for pressed in [true, false] {
-                    frame(&mut state, vec![egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    }]);
+                    frame(
+                        &mut state,
+                        vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    );
                 }
             }
             assert_eq!(state.tree_show_full_paths, full_paths);
@@ -4705,14 +5723,20 @@ mod tests {
             ("share_base_value", "33"),
             ("share_percent", "100.0"),
         ] {
-            assert_eq!(&row[headers.iter().position(|header| header == name).unwrap()], expected);
+            assert_eq!(
+                &row[headers.iter().position(|header| header == name).unwrap()],
+                expected
+            );
         }
         let count_probe = egui::Id::new(("disk-tree-file-count", &target));
         let counts = ctx
             .data(|data| data.get_temp::<egui::Rect>(egui::Id::new("disk-tree-show-file-counts")))
             .unwrap()
             .center();
-        assert_eq!(ctx.data(|data| data.get_temp::<bool>(count_probe)), Some(true));
+        assert_eq!(
+            ctx.data(|data| data.get_temp::<bool>(count_probe)),
+            Some(true)
+        );
         frame(&mut state, vec![egui::Event::PointerMoved(counts)]);
         for pressed in [true, false] {
             frame(
@@ -4725,22 +5749,30 @@ mod tests {
                 }],
             );
         }
-        assert_eq!(ctx.data(|data| data.get_temp::<bool>(count_probe)), Some(false));
+        assert_eq!(
+            ctx.data(|data| data.get_temp::<bool>(count_probe)),
+            Some(false)
+        );
         assert_eq!(state.tree_filter.indices, [2]);
         assert_eq!(
             ctx.data(|data| data.get_temp::<(u64, Option<u128>)>(probe)),
             Some((33, Some(1000)))
         );
-        let up = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new("disk-tree-parent-branch")))
-            .unwrap().center();
+        let up = ctx
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new("disk-tree-parent-branch")))
+            .unwrap()
+            .center();
         frame(&mut state, vec![egui::Event::PointerMoved(up)]);
         for pressed in [true, false] {
-            frame(&mut state, vec![egui::Event::PointerButton {
-                pos: up,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            }]);
+            frame(
+                &mut state,
+                vec![egui::Event::PointerButton {
+                    pos: up,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
         }
         assert_eq!(state.tree_filter.options.branch, Some(root.join("branch")));
         assert_eq!(
@@ -4769,10 +5801,15 @@ mod tests {
         );
         frame(&mut state, vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
-            frame(&mut state, vec![egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Middle, pressed,
-                modifiers: egui::Modifiers::NONE,
-            }]);
+            frame(
+                &mut state,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Middle,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
         }
         assert_eq!(background.borrow_mut().take(), Some(target.clone()));
         assert!(opened.borrow().is_none());
@@ -4800,7 +5837,10 @@ mod tests {
         frame(&mut state, Vec::new());
         for (button_id, expected) in [
             (egui::Id::new("disk-tree-collapse-named"), vec![0]),
-            (egui::Id::new(("disk-tree-collapse", root.join("branch"))), vec![0, 1, 2]),
+            (
+                egui::Id::new(("disk-tree-collapse", root.join("branch"))),
+                vec![0, 1, 2],
+            ),
         ] {
             let button = ctx
                 .data(|data| data.get_temp::<egui::Rect>(button_id))
@@ -4845,19 +5885,25 @@ mod tests {
         assert!(tree_owns_navigation(&ctx, &state));
         frame(&mut state, Vec::new());
         let key = |state: &mut DiskUsageState, key| {
-            frame(state, vec![egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }]);
+            frame(
+                state,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
             frame(state, Vec::new());
         };
         key(&mut state, egui::Key::End);
         let last = root.join("folder-79");
         assert_eq!(state.tree_cursor.as_ref(), Some(&last));
-        assert!(ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("disk-tree-node", &last)))).is_some());
+        assert!(
+            ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("disk-tree-node", &last))))
+                .is_some()
+        );
         key(&mut state, egui::Key::Enter);
         assert!(opened.borrow().is_none());
         key(&mut state, egui::Key::Home);
@@ -4871,15 +5917,21 @@ mod tests {
         key(&mut state, egui::Key::Enter);
         assert_eq!(*opened.borrow(), Some((child, true)));
         *opened.borrow_mut() = None;
-        let pos = ctx.data(|data| {
-            data.get_temp::<egui::Rect>(egui::Id::new("disk-tree-show-branch-map"))
-        }).unwrap().center();
+        let pos = ctx
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new("disk-tree-show-branch-map")))
+            .unwrap()
+            .center();
         frame(&mut state, vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
-            frame(&mut state, vec![egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed,
-                modifiers: egui::Modifiers::NONE,
-            }]);
+            frame(
+                &mut state,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
         }
         assert_eq!(state.mode, DiskUsageMode::Map);
         assert_eq!(state.map_branches, [root.join("branch")]);
@@ -4890,11 +5942,18 @@ mod tests {
         let mut map_frame = |events| {
             let mut action = None;
             crate::testutil::discard_egui_output(ctx.run_ui(
-                egui::RawInput { events, ..Default::default() },
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
                 |ui| {
                     action = show_disk_usage_map(
-                        ui, &mut state, crate::theme::ThemeColors::dark(), true,
-                        &mut None, &mut None,
+                        ui,
+                        &mut state,
+                        crate::theme::ThemeColors::dark(),
+                        true,
+                        &mut None,
+                        &mut None,
                     );
                 },
             ));
@@ -4902,16 +5961,34 @@ mod tests {
         };
         map_frame(Vec::new());
         for (id, button) in [
-            (egui::Id::new(("disk-map-tile", &folder)), egui::PointerButton::Secondary),
-            (egui::Id::new(("disk-map-scan-folder", &folder)), egui::PointerButton::Primary),
-            (egui::Id::new(("disk-map-tile", &folder)), egui::PointerButton::Secondary),
-            (egui::Id::new(("disk-map-exclude", &folder)), egui::PointerButton::Primary),
+            (
+                egui::Id::new(("disk-map-tile", &folder)),
+                egui::PointerButton::Secondary,
+            ),
+            (
+                egui::Id::new(("disk-map-scan-folder", &folder)),
+                egui::PointerButton::Primary,
+            ),
+            (
+                egui::Id::new(("disk-map-tile", &folder)),
+                egui::PointerButton::Secondary,
+            ),
+            (
+                egui::Id::new(("disk-map-exclude", &folder)),
+                egui::PointerButton::Primary,
+            ),
         ] {
-            let pos = ctx.data(|data| data.get_temp::<egui::Rect>(id)).unwrap().center();
+            let pos = ctx
+                .data(|data| data.get_temp::<egui::Rect>(id))
+                .unwrap()
+                .center();
             map_frame(vec![egui::Event::PointerMoved(pos)]);
             for pressed in [true, false] {
                 let action = map_frame(vec![egui::Event::PointerButton {
-                    pos, button, pressed, modifiers: egui::Modifiers::NONE,
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
                 }]);
                 match action {
                     Some(MapNavigation::ScanFolder(path))
@@ -4939,13 +6016,20 @@ mod tests {
         state.file_type_include = "unfinished draft".into();
         state.overview.as_mut().unwrap().extensions.groups.push((
             "zip".into(),
-            crate::tree_overview::ExtensionTotal { files: 2, value: 33, ..Default::default() },
+            crate::tree_overview::ExtensionTotal {
+                files: 2,
+                value: 33,
+                ..Default::default()
+            },
         ));
         state.mode = DiskUsageMode::Extensions;
         let extension_frame = |state: &mut DiskUsageState, events| {
             let mut rescan = false;
             crate::testutil::discard_egui_output(ctx.run_ui(
-                egui::RawInput { events, ..Default::default() },
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
                 |ui| {
                     rescan |= show_file_type_filter(ui, state);
                     if state.mode == DiskUsageMode::Extensions {
@@ -4957,23 +6041,54 @@ mod tests {
         };
         extension_frame(&mut state, Vec::new());
         for (id, mode, excluded) in [
-            (egui::Id::new(("disk-extension-focus", "zip")), DiskUsageMode::Tree, false),
-            (egui::Id::new("disk-extension-back"), DiskUsageMode::Extensions, false),
-            (egui::Id::new(("disk-extension-exclude", "zip")), DiskUsageMode::Extensions, true),
-            (egui::Id::new("disk-extension-back"), DiskUsageMode::Extensions, false),
+            (
+                egui::Id::new(("disk-extension-focus", "zip")),
+                DiskUsageMode::Tree,
+                false,
+            ),
+            (
+                egui::Id::new("disk-extension-back"),
+                DiskUsageMode::Extensions,
+                false,
+            ),
+            (
+                egui::Id::new(("disk-extension-exclude", "zip")),
+                DiskUsageMode::Extensions,
+                true,
+            ),
+            (
+                egui::Id::new("disk-extension-back"),
+                DiskUsageMode::Extensions,
+                false,
+            ),
         ] {
             extension_frame(&mut state, Vec::new());
-            let pos = ctx.data(|data| data.get_temp::<egui::Rect>(id)).unwrap().center();
+            let pos = ctx
+                .data(|data| data.get_temp::<egui::Rect>(id))
+                .unwrap()
+                .center();
             extension_frame(&mut state, vec![egui::Event::PointerMoved(pos)]);
             for pressed in [true, false] {
-                let rescan = extension_frame(&mut state, vec![egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
-                }]);
+                let rescan = extension_frame(
+                    &mut state,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
                 assert_eq!(rescan, !pressed);
             }
             assert_eq!(state.mode, mode);
-            assert_eq!(state.tree_filter.options.require_entries, mode == DiskUsageMode::Tree);
-            assert_eq!(state.file_types.exclude.iter().any(|ext| ext == "zip"), excluded);
+            assert_eq!(
+                state.tree_filter.options.require_entries,
+                mode == DiskUsageMode::Tree
+            );
+            assert_eq!(
+                state.file_types.exclude.iter().any(|ext| ext == "zip"),
+                excluded
+            );
             if excluded {
                 assert_eq!(state.file_types.include, original_types.include);
                 assert_eq!(&*state.file_types.exclude, ["log", "zip"]);
@@ -4989,10 +6104,17 @@ mod tests {
         let unreadable_frame = |events| {
             let mut folder = None;
             crate::testutil::discard_egui_output(ctx.run_ui(
-                egui::RawInput { events, ..Default::default() },
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
                 |ui| {
                     show_unreadable_paths(
-                        ui, snapshot, crate::theme::ThemeColors::dark(), &mut folder, &mut None,
+                        ui,
+                        snapshot,
+                        crate::theme::ThemeColors::dark(),
+                        &mut folder,
+                        &mut None,
                     );
                 },
             ));
@@ -5001,16 +6123,27 @@ mod tests {
         unreadable_frame(Vec::new());
         for (id, expected) in [
             (egui::Id::new("disk-unreadable-header"), None),
-            (egui::Id::new(("disk-unreadable-parent", &unreadable)), Some(root.join("branch"))),
+            (
+                egui::Id::new(("disk-unreadable-parent", &unreadable)),
+                Some(root.join("branch")),
+            ),
         ] {
-            let pos = ctx.data(|data| data.get_temp::<egui::Rect>(id)).unwrap().center();
+            let pos = ctx
+                .data(|data| data.get_temp::<egui::Rect>(id))
+                .unwrap()
+                .center();
             unreadable_frame(vec![egui::Event::PointerMoved(pos)]);
             for pressed in [true, false] {
                 let folder = unreadable_frame(vec![egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed,
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
                     modifiers: egui::Modifiers::NONE,
                 }]);
-                assert_eq!(folder.as_ref(), if pressed { None } else { expected.as_ref() });
+                assert_eq!(
+                    folder.as_ref(),
+                    if pressed { None } else { expected.as_ref() }
+                );
             }
             unreadable_frame(Vec::new());
         }
@@ -5025,25 +6158,43 @@ mod tests {
             let mut frame = |events| {
                 let mut action = None;
                 crate::testutil::discard_egui_output(ctx.run_ui(
-                    egui::RawInput { events, ..Default::default() },
-                    |ui| show_largest_files(
-                        ui, &mut state, &mut None, &mut action, &mut None, &mut None, None,
-                    ),
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        show_largest_files(
+                            ui,
+                            &mut state,
+                            &mut None,
+                            &mut action,
+                            &mut None,
+                            &mut None,
+                            None,
+                        )
+                    },
                 ));
                 action
             };
             frame(Vec::new());
-            let pos = ctx.data(|data| {
-                data.get_temp::<egui::Rect>(egui::Id::new(("disk-ranked-file", &file)))
-            }).unwrap().center();
+            let pos = ctx
+                .data(|data| {
+                    data.get_temp::<egui::Rect>(egui::Id::new(("disk-ranked-file", &file)))
+                })
+                .unwrap()
+                .center();
             frame(vec![egui::Event::PointerMoved(pos)]);
             for pressed in [true, false] {
                 let action = frame(vec![egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Middle, pressed,
+                    pos,
+                    button: egui::PointerButton::Middle,
+                    pressed,
                     modifiers: egui::Modifiers::NONE,
                 }]);
                 match action {
-                    Some(DiskUsageAction::RevealInBackground(path)) if !pressed => assert_eq!(path, file),
+                    Some(DiskUsageAction::RevealInBackground(path)) if !pressed => {
+                        assert_eq!(path, file)
+                    }
                     None if pressed => {}
                     _ => panic!("unexpected ranked file action"),
                 }
@@ -5054,20 +6205,28 @@ mod tests {
             state.metric = crate::disk_usage_metric::Metric::FileAllocation;
             state.skip_hidden_files = true;
             state.excluded_directories = std::sync::Arc::new(BTreeSet::from([root.join("cache")]));
-            state.excluded_files = std::sync::Arc::new(BTreeSet::from([root.join("logs/large.log")]));
-            state.exclusion_patterns = crate::tree_overview::DirectoryPatterns::compile_gitignore(
-                &root, "/build\n",
-            ).unwrap();
+            state.excluded_files =
+                std::sync::Arc::new(BTreeSet::from([root.join("logs/large.log")]));
+            state.exclusion_patterns =
+                crate::tree_overview::DirectoryPatterns::compile_gitignore(&root, "/build\n")
+                    .unwrap();
             state.tree_filter.options.branch = Some(root.join("branch"));
             state.tree_share = DiskTreeShare::Branch;
             let new_root = PathBuf::from("/mnt/new");
             retarget_disk_usage_scan(&mut state, new_root.clone()).unwrap();
             assert_eq!(state.initial.dir, new_root);
             assert!(state.overview.is_none());
-            assert_eq!(state.metric, crate::disk_usage_metric::Metric::FileAllocation);
+            assert_eq!(
+                state.metric,
+                crate::disk_usage_metric::Metric::FileAllocation
+            );
             assert!(state.skip_hidden_files);
             assert!(state.excluded_directories.contains(&new_root.join("cache")));
-            assert!(state.excluded_files.contains(&new_root.join("logs/large.log")));
+            assert!(
+                state
+                    .excluded_files
+                    .contains(&new_root.join("logs/large.log"))
+            );
             assert_eq!(&*state.exclusion_patterns.lines, ["/build"]);
             assert!(state.exclusion_patterns.uses_gitignore());
             assert!(state.tree_filter.options.branch.is_none());
@@ -5076,7 +6235,11 @@ mod tests {
             retarget_disk_usage_scan(&mut state, parent.clone()).unwrap();
             assert_eq!(state.initial.dir, parent);
             assert!(state.excluded_directories.contains(&new_root.join("cache")));
-            assert!(state.excluded_files.contains(&new_root.join("logs/large.log")));
+            assert!(
+                state
+                    .excluded_files
+                    .contains(&new_root.join("logs/large.log"))
+            );
             assert!(!state.excluded_directories.contains(&parent.join("cache")));
             assert!(state.skip_hidden_files);
             let outside = parent.join("outside");
@@ -5084,8 +6247,14 @@ mod tests {
             let previous = ScanLocation::capture(&state);
             retarget_disk_usage_scan(&mut state, new_root.clone()).unwrap();
             state.scan_history.visit(previous);
-            assert_eq!(&*state.excluded_directories, &BTreeSet::from([new_root.join("cache")]));
-            assert_eq!(&*state.excluded_files, &BTreeSet::from([new_root.join("logs/large.log")]));
+            assert_eq!(
+                &*state.excluded_directories,
+                &BTreeSet::from([new_root.join("cache")])
+            );
+            assert_eq!(
+                &*state.excluded_files,
+                &BTreeSet::from([new_root.join("logs/large.log")])
+            );
 
             assert!(step_scan_history(&mut state, ScanDirection::Back, 1).unwrap());
             assert_eq!(state.initial.dir, parent);
@@ -5121,7 +6290,11 @@ mod tests {
     #[test]
     fn scan_history_shortcuts_accept_only_alt_bracket_presses() {
         let key = |key, physical_key, modifiers, pressed, repeat| egui::Event::Key {
-            key, physical_key, modifiers, pressed, repeat,
+            key,
+            physical_key,
+            modifiers,
+            pressed,
+            repeat,
         };
         let alt = egui::Modifiers::ALT;
         let open = egui::Key::OpenBracket;
@@ -5138,10 +6311,20 @@ mod tests {
             scan_history_shortcut(&key(egui::Key::A, Some(open), alt, true, true)),
             Some((ScanDirection::Back, true)),
         );
-        for modifiers in [egui::Modifiers::NONE, alt | egui::Modifiers::SHIFT, egui::Modifiers::COMMAND] {
-            assert_eq!(scan_history_shortcut(&key(open, None, modifiers, true, false)), None);
+        for modifiers in [
+            egui::Modifiers::NONE,
+            alt | egui::Modifiers::SHIFT,
+            egui::Modifiers::COMMAND,
+        ] {
+            assert_eq!(
+                scan_history_shortcut(&key(open, None, modifiers, true, false)),
+                None
+            );
         }
-        assert_eq!(scan_history_shortcut(&key(open, None, alt, false, false)), None);
+        assert_eq!(
+            scan_history_shortcut(&key(open, None, alt, false, false)),
+            None
+        );
     }
 
     #[test]
@@ -5195,7 +6378,11 @@ mod tests {
             entry("a.rs", false),
         ];
         assert_eq!(
-            map_legend(entries.iter().map(|entry| (MapColor::Type(kind_of(entry)), u64::MAX))),
+            map_legend(
+                entries
+                    .iter()
+                    .map(|entry| (MapColor::Type(kind_of(entry)), u64::MAX))
+            ),
             BTreeMap::from([
                 (MapColor::Type(Kind::Folder), u128::from(u64::MAX)),
                 (MapColor::Type(Kind::Code), 2 * u128::from(u64::MAX)),

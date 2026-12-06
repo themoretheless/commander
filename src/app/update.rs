@@ -1384,12 +1384,16 @@ impl App {
 
     fn dispatch_ui_request(&mut self, request: UiRequest, ctx: &egui::Context) {
         match request {
-            UiRequest::Rename(path) => self.open_rename(path, super::rename_dialog::RenameMode::FullName, ctx),
+            UiRequest::Rename(path) => {
+                self.open_rename(path, super::rename_dialog::RenameMode::FullName, ctx)
+            }
             UiRequest::RenameKeepExtension(path) => {
                 self.open_rename(path, super::rename_dialog::RenameMode::KeepExtension, ctx)
             }
             UiRequest::BatchCreate => self.open_batch_create(ctx),
-            UiRequest::NameNewFolder(path) => self.open_rename(path, super::rename_dialog::RenameMode::NewFolder, ctx),
+            UiRequest::NameNewFolder(path) => {
+                self.open_rename(path, super::rename_dialog::RenameMode::NewFolder, ctx)
+            }
             UiRequest::WorkspaceProfiles => {
                 self.ui.modals.workspace_profiles = Some(crate::workspace_profile::Editor::open());
                 Self::mark_modal_opened(ctx, UiModal::WorkspaceProfiles);
@@ -2092,24 +2096,35 @@ impl App {
             self.write_clipboard(text, "displayed preview text", &ctx);
         }
 
-        if let Some(slot) = left_outcome.apply_column_preset_to_both
+        if let Some(slot) = left_outcome
+            .apply_column_preset_to_both
             .or(right_outcome.apply_column_preset_to_both)
         {
-            self.ws.execute(crate::command::Command::ApplyListingColumnsToBoth(slot));
+            self.ws
+                .execute(crate::command::Command::ApplyListingColumnsToBoth(slot));
         }
 
         for (side, preset) in [
-            (ActivePanel::Left, left_outcome.apply_column_preset_to_pane_tabs),
-            (ActivePanel::Right, right_outcome.apply_column_preset_to_pane_tabs),
+            (
+                ActivePanel::Left,
+                left_outcome.apply_column_preset_to_pane_tabs,
+            ),
+            (
+                ActivePanel::Right,
+                right_outcome.apply_column_preset_to_pane_tabs,
+            ),
         ] {
             if let Some(slot) = preset {
                 self.ws.apply_listing_column_preset_to_tabs(side, slot);
             }
         }
 
-        for report in [left_outcome.copy_column_preset, right_outcome.copy_column_preset]
-            .into_iter()
-            .flatten()
+        for report in [
+            left_outcome.copy_column_preset,
+            right_outcome.copy_column_preset,
+        ]
+        .into_iter()
+        .flatten()
         {
             match report {
                 Ok(text) => self.write_clipboard(&text, "column preset JSON", &ctx),
@@ -2124,7 +2139,9 @@ impl App {
         ] {
             match location {
                 Some(FolderLocationAction::Search(folder)) => self.open_find_at(&ctx, folder),
-                Some(FolderLocationAction::FindTabs(folder)) => self.show_tabs_for_folder(&ctx, folder),
+                Some(FolderLocationAction::FindTabs(folder)) => {
+                    self.show_tabs_for_folder(&ctx, folder)
+                }
                 Some(FolderLocationAction::Copy(folder, url)) => {
                     self.copy_folder_location(folder, url, &ctx);
                 }
@@ -2174,13 +2191,15 @@ impl App {
                     self.ws.tab_revision()
                 );
                 let opened = match request.origin {
-                    FolderOrigin::MillerAncestor | FolderOrigin::MillerCurrent => self.ws.open_miller_tab(
-                        side,
-                        &request.owner,
-                        request.generation,
-                        request.folder,
-                        request.activate,
-                    ),
+                    FolderOrigin::MillerAncestor | FolderOrigin::MillerCurrent => {
+                        self.ws.open_miller_tab(
+                            side,
+                            &request.owner,
+                            request.generation,
+                            request.folder,
+                            request.activate,
+                        )
+                    }
                     FolderOrigin::CurrentListing => self.ws.open_listed_folder_tab(
                         side,
                         &request.owner,
@@ -2269,9 +2288,9 @@ impl App {
             // Give tab actions first refusal before routing pointer input to the listing.
             let mut above_footer;
             let ui = if self.folder_tabs_at_bottom {
-                let Some(body) = pane_above_footer(ui, |footer| {
-                    self.render_folder_tabs(footer, side, dragging)
-                }) else {
+                let Some(body) =
+                    pane_above_footer(ui, |footer| self.render_folder_tabs(footer, side, dragging))
+                else {
                     ui.ctx().request_repaint();
                     return super::render::PanelRenderOutcome::default();
                 };

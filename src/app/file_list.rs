@@ -249,7 +249,12 @@ fn unix_access_details(mode: Option<u32>, owner: Option<u64>, group: Option<u64>
     [
         mode.map_or_else(
             || "Unix permissions unavailable".into(),
-            |mode| format!("Unix permissions: {} (octal {mode:04o})", crate::permissions::symbolic_mode(mode)),
+            |mode| {
+                format!(
+                    "Unix permissions: {} (octal {mode:04o})",
+                    crate::permissions::symbolic_mode(mode)
+                )
+            },
         ),
         format!("Owner ID: {}", id(owner)),
         format!("Group ID: {}", id(group)),
@@ -2370,7 +2375,11 @@ mod tests {
     fn unix_access_details_distinguish_zero_ids_from_missing_metadata() {
         assert_eq!(
             super::unix_access_details(Some(0o640), Some(0), None),
-            ["Unix permissions: rw-r----- (octal 0640)", "Owner ID: 0", "Group ID: unavailable"]
+            [
+                "Unix permissions: rw-r----- (octal 0640)",
+                "Owner ID: 0",
+                "Group ID: unavailable"
+            ]
         );
     }
 

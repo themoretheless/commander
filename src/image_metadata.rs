@@ -375,7 +375,9 @@ fn parse(bytes: &[u8], limited: bool) -> Result<Report, String> {
     Ok(Report { rows, note })
 }
 fn load(identity: &Identity, cancelled: impl Fn() -> bool) -> Result<Report, String> {
-    load_with(identity, cancelled, |bytes| parse(bytes, identity.preview.size > MAX_INPUT as u64))
+    load_with(identity, cancelled, |bytes| {
+        parse(bytes, identity.preview.size > MAX_INPUT as u64)
+    })
 }
 
 pub(crate) struct PhotoMetadata {
@@ -397,7 +399,8 @@ pub(crate) fn photo_metadata(
         };
         Ok(PhotoMetadata {
             date: photo_date_from_tags(text),
-            camera_model: text(exif::Tag::Model).map(str::trim)
+            camera_model: text(exif::Tag::Model)
+                .map(str::trim)
                 .filter(|model| !model.is_empty())
                 .map(|model| model.chars().take(64).collect()),
         })
@@ -406,14 +409,24 @@ pub(crate) fn photo_metadata(
 
 #[cfg(test)]
 fn photo_date(identity: &Identity, cancelled: impl Fn() -> bool) -> Result<SystemTime, String> {
-    photo_metadata(identity, cancelled)?.date.ok_or_else(|| "Photo date is missing or invalid".into())
+    photo_metadata(identity, cancelled)?
+        .date
+        .ok_or_else(|| "Photo date is missing or invalid".into())
 }
 
 fn photo_date_from_tags<'a>(text: impl Fn(exif::Tag) -> Option<&'a str>) -> Option<SystemTime> {
     use exif::Tag;
     [
-        (Tag::DateTimeOriginal, Tag::OffsetTimeOriginal, Tag::SubSecTimeOriginal),
-        (Tag::DateTimeDigitized, Tag::OffsetTimeDigitized, Tag::SubSecTimeDigitized),
+        (
+            Tag::DateTimeOriginal,
+            Tag::OffsetTimeOriginal,
+            Tag::SubSecTimeOriginal,
+        ),
+        (
+            Tag::DateTimeDigitized,
+            Tag::OffsetTimeDigitized,
+            Tag::SubSecTimeDigitized,
+        ),
     ]
     .into_iter()
     .find_map(|(date, offset, subsecond)| {
@@ -428,16 +441,24 @@ fn parse_photo_date(
 ) -> Option<SystemTime> {
     let date = date.trim();
     let utc = if let Some(offset) = offset {
-        chrono::DateTime::parse_from_str(&format!("{date} {}", offset.trim()), "%Y:%m:%d %H:%M:%S %:z")
-            .ok()?.to_utc()
+        chrono::DateTime::parse_from_str(
+            &format!("{date} {}", offset.trim()),
+            "%Y:%m:%d %H:%M:%S %:z",
+        )
+        .ok()?
+        .to_utc()
     } else {
-        chrono::NaiveDateTime::parse_from_str(date, "%Y:%m:%d %H:%M:%S").ok()?.and_utc()
+        chrono::NaiveDateTime::parse_from_str(date, "%Y:%m:%d %H:%M:%S")
+            .ok()?
+            .and_utc()
     };
-    let nanos = subsecond.and_then(|digits| {
-        let mut exif_date = exif::DateTime::from_ascii(date.as_bytes()).ok()?;
-        exif_date.parse_subsec(digits.trim().as_bytes()).ok()?;
-        exif_date.nanosecond
-    }).unwrap_or(0);
+    let nanos = subsecond
+        .and_then(|digits| {
+            let mut exif_date = exif::DateTime::from_ascii(date.as_bytes()).ok()?;
+            exif_date.parse_subsec(digits.trim().as_bytes()).ok()?;
+            exif_date.nanosecond
+        })
+        .unwrap_or(0);
     SystemTime::from(utc).checked_add(Duration::from_nanos(u64::from(nanos)))
 }
 
@@ -1111,7 +1132,13 @@ mod tests {
         std::fs::write(&path, fixture()).unwrap();
         let id = identity(&path);
         assert!(!load(&id, || false).unwrap().rows.is_empty());
-        assert_eq!(photo_metadata(&id, || false).unwrap().camera_model.as_deref(), Some("Fixture Camera"));
+        assert_eq!(
+            photo_metadata(&id, || false)
+                .unwrap()
+                .camera_model
+                .as_deref(),
+            Some("Fixture Camera")
+        );
         assert_eq!(
             photo_date(&id, || false).unwrap(),
             parse_photo_date("2026:11:02 07:04:56", None, None).unwrap()

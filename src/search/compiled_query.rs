@@ -258,7 +258,14 @@ impl TextMatcher {
     }
 
     fn evaluate_bounded(&self, candidate: &str, boundary_unknown: bool) -> Option<TextMatch> {
-        if let Self::LinePattern { original, regex, invert, minimum, maximum } = self {
+        if let Self::LinePattern {
+            original,
+            regex,
+            invert,
+            minimum,
+            maximum,
+        } = self
+        {
             let mut offset = 0;
             let mut matched = 0;
             let mut first_match = None;
@@ -306,9 +313,10 @@ impl TextMatcher {
             return if maximum.is_some() && !boundary_unknown && matched >= *minimum {
                 Some(TextMatch {
                     score: 0,
-                    matched_ranges: first_match.into_iter().map(|(start, end)| {
-                        byte_range_to_char_range(candidate, start, end)
-                    }).collect(),
+                    matched_ranges: first_match
+                        .into_iter()
+                        .map(|(start, end)| byte_range_to_char_range(candidate, start, end))
+                        .collect(),
                     detail: format!("{matched} matching lines for {original:?}"),
                 })
             } else {
@@ -317,7 +325,9 @@ impl TextMatcher {
         }
         let (original, regex, detail, whole_line) = match self {
             Self::WholeWord { original, regex } => (original, regex, "whole word literal", false),
-            Self::WholeWordRegex { original, regex } => (original, regex, "whole word regex", false),
+            Self::WholeWordRegex { original, regex } => {
+                (original, regex, "whole word regex", false)
+            }
             Self::WholeLine { original, regex } => (original, regex, "whole line literal", true),
             _ => return self.evaluate(candidate),
         };
@@ -345,10 +355,10 @@ impl TextMatcher {
 
     pub(super) fn evaluate(&self, candidate: &str) -> Option<TextMatch> {
         match self {
-            Self::WholeWord { .. } | Self::WholeWordRegex { .. }
-            | Self::WholeLine { .. } | Self::LinePattern { .. } => {
-                self.evaluate_bounded(candidate, false)
-            }
+            Self::WholeWord { .. }
+            | Self::WholeWordRegex { .. }
+            | Self::WholeLine { .. }
+            | Self::LinePattern { .. } => self.evaluate_bounded(candidate, false),
             Self::NegatedGlob { original, regex } => {
                 (!regex.is_match(candidate)).then(|| TextMatch {
                     score: 0,
@@ -561,11 +571,21 @@ impl CompiledQuery {
                 Predicate::GitRequiredForIgnore(enabled) => require_git_for_ignore = enabled,
                 Predicate::IgnoreRulesCaseInsensitive(enabled) => ignore_case = enabled,
                 Predicate::BypassIgnoreFiles(enabled) => bypass_ignore = enabled,
-                Predicate::IgnoreFileScope(crate::query::IgnoreFileScope::Automatic, enabled) => automatic_ignore = enabled,
-                Predicate::IgnoreFileScope(crate::query::IgnoreFileScope::Custom, enabled) => custom_ignore = enabled,
-                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::DotIgnore, enabled) => dot_ignore = Some(enabled),
-                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::FdIgnore, enabled) => fd_ignore = Some(enabled),
-                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::RgIgnore, enabled) => rg_ignore = Some(enabled),
+                Predicate::IgnoreFileScope(crate::query::IgnoreFileScope::Automatic, enabled) => {
+                    automatic_ignore = enabled
+                }
+                Predicate::IgnoreFileScope(crate::query::IgnoreFileScope::Custom, enabled) => {
+                    custom_ignore = enabled
+                }
+                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::DotIgnore, enabled) => {
+                    dot_ignore = Some(enabled)
+                }
+                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::FdIgnore, enabled) => {
+                    fd_ignore = Some(enabled)
+                }
+                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::RgIgnore, enabled) => {
+                    rg_ignore = Some(enabled)
+                }
                 Predicate::IgnoreFiles(enabled) => {
                     git_ignore = enabled;
                     local_ignore = enabled;
@@ -577,10 +597,14 @@ impl CompiledQuery {
         let custom_ignore_files = Arc::new(if bypass_ignore || !custom_ignore {
             Vec::new()
         } else {
-            query.predicates.iter().filter_map(|predicate| match predicate {
-                Predicate::IgnoreFile(path) => Some(PathBuf::from(path)),
-                _ => None,
-            }).collect()
+            query
+                .predicates
+                .iter()
+                .filter_map(|predicate| match predicate {
+                    Predicate::IgnoreFile(path) => Some(PathBuf::from(path)),
+                    _ => None,
+                })
+                .collect()
         });
         let search_archives = !query.predicates.contains(&Predicate::SearchArchives(false));
         let max_depth = query
@@ -616,15 +640,23 @@ impl CompiledQuery {
                 .collect::<Result<Vec<_>, _>>()?,
         );
         let directory_markers = Arc::new(
-            query.predicates.iter().filter_map(|predicate| match predicate {
-                Predicate::ExcludeMarkedDir(name) => Some(name.clone()),
-                _ => None,
-            }).collect(),
+            query
+                .predicates
+                .iter()
+                .filter_map(|predicate| match predicate {
+                    Predicate::ExcludeMarkedDir(name) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect(),
         );
-        let stop_after = query.predicates.iter().filter_map(|predicate| match predicate {
-            Predicate::StopAfter(count) => Some(*count),
-            _ => None,
-        }).min();
+        let stop_after = query
+            .predicates
+            .iter()
+            .filter_map(|predicate| match predicate {
+                Predicate::StopAfter(count) => Some(*count),
+                _ => None,
+            })
+            .min();
         let mut context = 1;
         let mut context_before = None;
         let mut context_after = None;
@@ -653,7 +685,8 @@ impl CompiledQuery {
                     }
                 }
                 Predicate::PathExactAny(paths) => CompiledPredicate::AnyExactPath(
-                    paths.iter()
+                    paths
+                        .iter()
                         .map(|path| crate::query::compile_search_exact_path(path, case_sensitive))
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
@@ -666,9 +699,21 @@ impl CompiledQuery {
                     },
                     exclude,
                 },
-                Predicate::PathGlob { pattern, exclude, ignore_case, full } => CompiledPredicate::PathMask {
-                    mask: crate::query::compile_query_path_mask(&pattern, case_sensitive && !ignore_case, full)?,
-                    detail: format!("{}:{pattern}", crate::query::path_glob_field(exclude, ignore_case, full)),
+                Predicate::PathGlob {
+                    pattern,
+                    exclude,
+                    ignore_case,
+                    full,
+                } => CompiledPredicate::PathMask {
+                    mask: crate::query::compile_query_path_mask(
+                        &pattern,
+                        case_sensitive && !ignore_case,
+                        full,
+                    )?,
+                    detail: format!(
+                        "{}:{pattern}",
+                        crate::query::path_glob_field(exclude, ignore_case, full)
+                    ),
                     exclude,
                 },
                 Predicate::NameGlob(value) => CompiledPredicate::NameGlob {
@@ -831,15 +876,17 @@ impl CompiledQuery {
                         maximum: None,
                     },
                 },
-                Predicate::MatchingLineRange { minimum, maximum, pattern } => {
-                    CompiledPredicate::Content(TextMatcher::LinePattern {
-                        regex: crate::query::compile_content_line_regex(&pattern, case_sensitive)?,
-                        original: pattern,
-                        invert: false,
-                        minimum,
-                        maximum: Some(maximum),
-                    })
-                }
+                Predicate::MatchingLineRange {
+                    minimum,
+                    maximum,
+                    pattern,
+                } => CompiledPredicate::Content(TextMatcher::LinePattern {
+                    regex: crate::query::compile_content_line_regex(&pattern, case_sensitive)?,
+                    original: pattern,
+                    invert: false,
+                    minimum,
+                    maximum: Some(maximum),
+                }),
                 Predicate::MaxMatchingLines { maximum, pattern } => {
                     CompiledPredicate::Content(TextMatcher::LinePattern {
                         regex: crate::query::compile_content_line_regex(&pattern, case_sensitive)?,
@@ -860,7 +907,11 @@ impl CompiledQuery {
                 }
                 Predicate::ContentLineMismatch { value, regex } => {
                     CompiledPredicate::Content(TextMatcher::LinePattern {
-                        regex: crate::query::compile_content_mismatch_line(&value, case_sensitive, regex)?,
+                        regex: crate::query::compile_content_mismatch_line(
+                            &value,
+                            case_sensitive,
+                            regex,
+                        )?,
                         original: value,
                         invert: true,
                         minimum: 1,
@@ -998,7 +1049,8 @@ impl CompiledQuery {
             rg_ignore: use_automatic_ignore && rg_ignore.unwrap_or(local_ignore),
             ignore_parents,
             git_global_ignore: use_automatic_ignore && git_global_ignore,
-            git_repository_exclude: use_automatic_ignore && git_repository_exclude.unwrap_or(git_ignore),
+            git_repository_exclude: use_automatic_ignore
+                && git_repository_exclude.unwrap_or(git_ignore),
             require_git_for_ignore,
             ignore_case,
             custom_ignore_files,
@@ -1148,7 +1200,10 @@ impl CompiledQuery {
                     });
                 }
                 CompiledPredicate::AnyExactPath(paths) => {
-                    if !paths.iter().any(|mask| mask.matches_path(&entry.path, root)) {
+                    if !paths
+                        .iter()
+                        .any(|mask| mask.matches_path(&entry.path, root))
+                    {
                         return None;
                     }
                     explanation.components.push(MatchComponent {
@@ -1160,7 +1215,11 @@ impl CompiledQuery {
                         matched_ranges: Vec::new(),
                     });
                 }
-                CompiledPredicate::PathMask { mask, exclude, detail } => {
+                CompiledPredicate::PathMask {
+                    mask,
+                    exclude,
+                    detail,
+                } => {
                     if mask.matches_path(&entry.path, root) == *exclude {
                         return None;
                     }
@@ -1173,7 +1232,11 @@ impl CompiledQuery {
                         matched_ranges: Vec::new(),
                     });
                 }
-                CompiledPredicate::Path { matcher, full, exclude } => {
+                CompiledPredicate::Path {
+                    matcher,
+                    full,
+                    exclude,
+                } => {
                     let absolute;
                     let path = if *full {
                         if entry.path.is_absolute() {
@@ -1188,8 +1251,14 @@ impl CompiledQuery {
                     let matched = matcher.evaluate(&path.to_string_lossy());
                     let field = if *full { "full path" } else { "path" };
                     let (score, detail, matched_ranges) = match (*exclude, matched) {
-                        (false, Some(matched)) => (matched.score, matched.detail, matched.matched_ranges),
-                        (true, None) => (0, "excluded full-path pattern did not match".into(), Vec::new()),
+                        (false, Some(matched)) => {
+                            (matched.score, matched.detail, matched.matched_ranges)
+                        }
+                        (true, None) => (
+                            0,
+                            "excluded full-path pattern did not match".into(),
+                            Vec::new(),
+                        ),
                         _ => return None,
                     };
                     explanation.total_score += score;
@@ -1417,8 +1486,14 @@ impl CompiledQuery {
                     return ContentVerdict::NotMatched;
                 };
                 explanation.total_score += matched.score;
-                let (position, line_context) =
-                    content_match_location(content, &matched.matched_ranges, explanation, boundary_unknown, partial, self.match_context);
+                let (position, line_context) = content_match_location(
+                    content,
+                    &matched.matched_ranges,
+                    explanation,
+                    boundary_unknown,
+                    partial,
+                    self.match_context,
+                );
                 explanation.components.push(MatchComponent {
                     position,
                     line_context,
@@ -1448,8 +1523,14 @@ impl CompiledQuery {
                     };
                 };
                 explanation.total_score += matched.score;
-                let (position, line_context) =
-                    content_match_location(content, &matched.matched_ranges, explanation, boundary_unknown, partial, self.match_context);
+                let (position, line_context) = content_match_location(
+                    content,
+                    &matched.matched_ranges,
+                    explanation,
+                    boundary_unknown,
+                    partial,
+                    self.match_context,
+                );
                 explanation.components.push(MatchComponent {
                     position,
                     line_context,
@@ -1503,15 +1584,21 @@ impl CompiledQuery {
                 };
                 supported = true;
                 let visible_content = if incomplete
-                    && matches!(matcher, TextMatcher::WholeWord { .. }
-                        | TextMatcher::WholeWordRegex { .. } | TextMatcher::WholeLine { .. })
-                {
+                    && matches!(
+                        matcher,
+                        TextMatcher::WholeWord { .. }
+                            | TextMatcher::WholeWordRegex { .. }
+                            | TextMatcher::WholeLine { .. }
+                    ) {
                     content.trim_end_matches('\u{fffd}')
                 } else {
                     content
                 };
-                for found in regex.find_iter(visible_content)
-                    .filter(|found| !found.is_empty() && (!incomplete || found.end() < visible_content.len()))
+                for found in regex
+                    .find_iter(visible_content)
+                    .filter(|found| {
+                        !found.is_empty() && (!incomplete || found.end() < visible_content.len())
+                    })
                     .take(ROW_LIMIT + 1)
                 {
                     spans.insert((found.start(), found.end()));
@@ -1529,50 +1616,61 @@ impl CompiledQuery {
         let mut line = 1;
         let mut column = 1;
         let mut byte_column = 1;
-        let rows = spans.into_iter().map(|(start, end)| {
-            for (offset, character) in content[cursor..start].char_indices() {
-                if character == '\n' || (character == '\r'
-                    && content.as_bytes().get(cursor + offset + 1) != Some(&b'\n'))
-                {
-                    line += 1;
-                    column = 1;
-                    byte_column = 1;
-                } else if character != '\r' {
-                    column += 1;
-                    byte_column += character.len_utf8();
-                }
-            }
-            cursor = start;
-            let matched = &content[start..end];
-            let clip_at = matched.char_indices().nth(EXCERPT_CHARS).map(|(offset, _)| offset);
-            let mut end_line = line;
-            let mut end_byte_column = byte_column;
-            let mut characters = matched.char_indices().peekable();
-            while let Some((offset, character)) = characters.next() {
-                if character == '\n' || (character == '\r'
-                    && content.as_bytes().get(start + offset + 1) != Some(&b'\n'))
-                {
-                    if characters.peek().is_some() {
-                        end_line += 1;
-                        end_byte_column = 1;
+        let rows = spans
+            .into_iter()
+            .map(|(start, end)| {
+                for (offset, character) in content[cursor..start].char_indices() {
+                    if character == '\n'
+                        || (character == '\r'
+                            && content.as_bytes().get(cursor + offset + 1) != Some(&b'\n'))
+                    {
+                        line += 1;
+                        column = 1;
+                        byte_column = 1;
+                    } else if character != '\r' {
+                        column += 1;
+                        byte_column += character.len_utf8();
                     }
-                } else if character != '\r' {
-                    end_byte_column += character.len_utf8();
                 }
-            }
-            MatchOccurrence {
-                start_byte_offset: start,
-                end_byte_offset: end,
-                line,
-                column,
-                byte_column,
-                end_line,
-                end_byte_column,
-                text: matched[..clip_at.unwrap_or(matched.len())].to_owned(),
-                text_clipped: clip_at.is_some(),
-            }
-        }).collect();
-        Some(Box::new(MatchOccurrences { rows, incomplete: incomplete || capped }))
+                cursor = start;
+                let matched = &content[start..end];
+                let clip_at = matched
+                    .char_indices()
+                    .nth(EXCERPT_CHARS)
+                    .map(|(offset, _)| offset);
+                let mut end_line = line;
+                let mut end_byte_column = byte_column;
+                let mut characters = matched.char_indices().peekable();
+                while let Some((offset, character)) = characters.next() {
+                    if character == '\n'
+                        || (character == '\r'
+                            && content.as_bytes().get(start + offset + 1) != Some(&b'\n'))
+                    {
+                        if characters.peek().is_some() {
+                            end_line += 1;
+                            end_byte_column = 1;
+                        }
+                    } else if character != '\r' {
+                        end_byte_column += character.len_utf8();
+                    }
+                }
+                MatchOccurrence {
+                    start_byte_offset: start,
+                    end_byte_offset: end,
+                    line,
+                    column,
+                    byte_column,
+                    end_line,
+                    end_byte_column,
+                    text: matched[..clip_at.unwrap_or(matched.len())].to_owned(),
+                    text_clipped: clip_at.is_some(),
+                }
+            })
+            .collect();
+        Some(Box::new(MatchOccurrences {
+            rows,
+            incomplete: incomplete || capped,
+        }))
     }
 }
 
@@ -1582,7 +1680,11 @@ pub(super) const BINARY_SNIFF_BYTES: u64 = 8_192;
 /// Up to `MAX_CONTENT_BYTES` of a text file, or `None` for a binary file or
 /// a read error. The head is sniffed before the rest is read, so a binary
 /// file costs one small read instead of up to 16 MB.
-pub(super) fn read_text_bytes(reader: impl Read, size: u64, options: crate::search_text::ReadOptions) -> Option<Vec<u8>> {
+pub(super) fn read_text_bytes(
+    reader: impl Read,
+    size: u64,
+    options: crate::search_text::ReadOptions,
+) -> Option<Vec<u8>> {
     let mut reader = reader.take(MAX_CONTENT_BYTES);
     let mut bytes = Vec::with_capacity(usize::try_from(size.min(BINARY_SNIFF_BYTES)).ok()?);
     Read::by_ref(&mut reader)
@@ -1656,7 +1758,9 @@ fn content_match_location(
     }
     // A CR immediately before the starting LF is part of the terminator,
     // so it does not add to the previous line's column.
-    let line_prefix = prefix[line_start..].strip_suffix('\r').unwrap_or(&prefix[line_start..]);
+    let line_prefix = prefix[line_start..]
+        .strip_suffix('\r')
+        .unwrap_or(&prefix[line_start..]);
     let column = line_prefix.chars().count() + 1;
     let byte_column = line_prefix.len() + 1;
     let mut chars = content[start_byte..]
@@ -1673,8 +1777,8 @@ fn content_match_location(
         let Some((offset, character)) = chars.next() else {
             break;
         };
-        if character == '\n' || (character == '\r'
-            && !chars.peek().is_some_and(|(_, next)| *next == '\n'))
+        if character == '\n'
+            || (character == '\r' && !chars.peek().is_some_and(|(_, next)| *next == '\n'))
         {
             end_line += 1;
             end_line_start = offset + 1;
@@ -1691,13 +1795,26 @@ fn content_match_location(
     {
         end_byte_column += character.len_utf8();
     }
-    let position = MatchPosition { line, column, byte_column, end_line, end_byte_column };
-    if explanation.components.iter().any(|component| component.line_context.is_some()) {
+    let position = MatchPosition {
+        line,
+        column,
+        byte_column,
+        end_line,
+        end_byte_column,
+    };
+    if explanation
+        .components
+        .iter()
+        .any(|component| component.line_context.is_some())
+    {
         return (Some(position), None);
     }
 
     const MAX_MATCH_TEXT_BYTES: usize = 4096;
-    if !partial && !boundary_unknown && ranges.len() == 1 && end > start
+    if !partial
+        && !boundary_unknown
+        && ranges.len() == 1
+        && end > start
         && let Some((offset, character)) = chars.peek()
     {
         let end_byte = offset + character.len_utf8();
@@ -1709,7 +1826,10 @@ fn content_match_location(
     let mut preceding = Vec::with_capacity(context.before);
     let mut prefix = &content[..line_start];
     for _ in 0..context.before {
-        let Some(body) = prefix.strip_suffix("\r\n").or_else(|| prefix.strip_suffix(['\r', '\n'])) else {
+        let Some(body) = prefix
+            .strip_suffix("\r\n")
+            .or_else(|| prefix.strip_suffix(['\r', '\n']))
+        else {
             break;
         };
         let start = body.rfind(['\r', '\n']).map_or(0, |offset| offset + 1);
@@ -1718,7 +1838,11 @@ fn content_match_location(
     }
     let mut excerpt = String::new();
     for (index, previous) in preceding.iter().rev().enumerate() {
-        excerpt.push_str(&format!("{}  {}\n", line - preceding.len() + index, clip_context_line(previous, 0, false)));
+        excerpt.push_str(&format!(
+            "{}  {}\n",
+            line - preceding.len() + index,
+            clip_context_line(previous, 0, false)
+        ));
     }
     let mut tail = &content[line_start..];
     let mut offset = 0;
@@ -1740,10 +1864,13 @@ fn content_match_location(
         } else {
             0
         };
-        excerpt.push_str(&format!("{}  {}", line + offset, clip_context_line(
-            &tail[..end], skip, boundary_unknown && end == tail.len(),
-        )));
-        let Some(next) = tail[end..].strip_prefix("\r\n")
+        excerpt.push_str(&format!(
+            "{}  {}",
+            line + offset,
+            clip_context_line(&tail[..end], skip, boundary_unknown && end == tail.len(),)
+        ));
+        let Some(next) = tail[end..]
+            .strip_prefix("\r\n")
             .or_else(|| tail[end..].strip_prefix(['\r', '\n']))
             .filter(|rest| !rest.is_empty())
         else {
@@ -1763,7 +1890,9 @@ fn char_offset(text: &str, index: usize) -> Option<usize> {
     if index == 0 {
         return Some(0);
     }
-    chars.nth(index - 1).map(|(offset, character)| offset + character.len_utf8())
+    chars
+        .nth(index - 1)
+        .map(|(offset, character)| offset + character.len_utf8())
 }
 
 fn clip_context_line(line: &str, skip: usize, partial: bool) -> String {
@@ -1773,7 +1902,12 @@ fn clip_context_line(line: &str, skip: usize, partial: bool) -> String {
     if skip > 0 {
         excerpt.push('…');
     }
-    excerpt.extend(chars.by_ref().take(120).map(crate::display_name::visible_char));
+    excerpt.extend(
+        chars
+            .by_ref()
+            .take(120)
+            .map(crate::display_name::visible_char),
+    );
     if partial || chars.next().is_some() {
         excerpt.push('…');
     }

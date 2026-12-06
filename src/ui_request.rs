@@ -100,7 +100,9 @@ impl UiRequest {
             Self::KeyboardHelp => Some(UiModal::KeyboardHelp),
             Self::Permissions(_) | Self::Timestamps(_) => Some(UiModal::Permissions),
             Self::Undo | Self::Redo => Some(UiModal::History),
-            Self::Rename(_) | Self::RenameKeepExtension(_) | Self::NameNewFolder(_) => Some(UiModal::Rename),
+            Self::Rename(_) | Self::RenameKeepExtension(_) | Self::NameNewFolder(_) => {
+                Some(UiModal::Rename)
+            }
             Self::BatchCreate => Some(UiModal::BatchCreate),
             Self::BatchRename => Some(UiModal::BatchRename),
             Self::Find | Self::FindWithPaneFilter { .. } | Self::FindIdentity { .. } => {

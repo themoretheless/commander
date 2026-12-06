@@ -22,7 +22,11 @@ fn filesystem_device(_: &Path, _: bool) -> Option<u64> {
 /// relative path or through another link.
 fn links_to_walk_ancestor(path: &Path, root: &Path) -> std::io::Result<bool> {
     let target = path.canonicalize()?;
-    for ancestor in path.ancestors().skip(1).take_while(|path| path.starts_with(root)) {
+    for ancestor in path
+        .ancestors()
+        .skip(1)
+        .take_while(|path| path.starts_with(root))
+    {
         if ancestor.canonicalize()? == target {
             return Ok(true);
         }
@@ -44,7 +48,12 @@ fn directory_has_marker(path: &Path, markers: &[String]) -> std::io::Result<bool
 
 fn directory_is_marked(path: &Path, request: &ProviderRequest) -> bool {
     directory_has_marker(path, &request.directory_markers).unwrap_or_else(|error| {
-        request.note_filesystem_error(|| format!("Could not check folder markers in {}: {error}", path.display()));
+        request.note_filesystem_error(|| {
+            format!(
+                "Could not check folder markers in {}: {error}",
+                path.display()
+            )
+        });
         true
     })
 }
@@ -120,7 +129,10 @@ impl SearchProvider for FilesystemProvider {
         let root_device = if request.one_file_system {
             let Some(device) = filesystem_device(&self.root, true) else {
                 request.note_filesystem_error(|| {
-                    format!("Could not identify the file system for {}", self.root.display())
+                    format!(
+                        "Could not identify the file system for {}",
+                        self.root.display()
+                    )
                 });
                 return;
             };
@@ -128,10 +140,11 @@ impl SearchProvider for FilesystemProvider {
         } else {
             None
         };
-        let ignore_rules = request.uses_ignore_rules().then(|| {
-            Arc::new(std::sync::Mutex::new(request.ignore_rules(&self.root)))
-        });
-        let unverified_directories = Arc::new(std::sync::Mutex::new(FilesystemDiagnostics::default()));
+        let ignore_rules = request
+            .uses_ignore_rules()
+            .then(|| Arc::new(std::sync::Mutex::new(request.ignore_rules(&self.root))));
+        let unverified_directories =
+            Arc::new(std::sync::Mutex::new(FilesystemDiagnostics::default()));
         let prune_query = request.prune_query.clone();
         if follow_symlinks
             || prune_query.is_some()
@@ -164,7 +177,11 @@ impl SearchProvider for FilesystemProvider {
                         return false;
                     }
                     if let Some(rules) = &ignore_rules
-                        && crate::lock_util::recover(rules).is_ignored(&root, &entry.path(), entry.file_type.is_dir())
+                        && crate::lock_util::recover(rules).is_ignored(
+                            &root,
+                            &entry.path(),
+                            entry.file_type.is_dir(),
+                        )
                     {
                         return false;
                     }
@@ -198,7 +215,10 @@ impl SearchProvider for FilesystemProvider {
                         Ok(false) => {}
                         Err(error) => {
                             crate::lock_util::recover(&unverified_directories).record(|| {
-                                format!("Could not check folder markers in {}: {error}", path.display())
+                                format!(
+                                    "Could not check folder markers in {}: {error}",
+                                    path.display()
+                                )
                             });
                             return false;
                         }
@@ -209,7 +229,10 @@ impl SearchProvider for FilesystemProvider {
                             Some(_) => return false,
                             None => {
                                 crate::lock_util::recover(&unverified_directories).record(|| {
-                                    format!("Could not identify the file system for {}", path.display())
+                                    format!(
+                                        "Could not identify the file system for {}",
+                                        path.display()
+                                    )
                                 });
                                 return false;
                             }
@@ -221,9 +244,14 @@ impl SearchProvider for FilesystemProvider {
                         && let Some(folder) = FileEntry::from_meta(path, &metadata)
                     {
                         let candidate = native_candidate(
-                            folder, &metadata, query.requires_empty, query.requires_broken_symlink,
+                            folder,
+                            &metadata,
+                            query.requires_empty,
+                            query.requires_broken_symlink,
                         );
-                        if super::worker::evaluate_candidate(query, candidate, &root, *now, &mut 0).is_some() {
+                        if super::worker::evaluate_candidate(query, candidate, &root, *now, &mut 0)
+                            .is_some()
+                        {
                             entry.read_children = None;
                         }
                     }
@@ -242,7 +270,10 @@ impl SearchProvider for FilesystemProvider {
                 Err(error) => {
                     request.note_filesystem_error(|| match error.path() {
                         Some(_) => format!("Search could not read an entry: {error}"),
-                        None => format!("Search could not read an entry under {}: {error}", self.root.display()),
+                        None => format!(
+                            "Search could not read an entry under {}: {error}",
+                            self.root.display()
+                        ),
                     });
                     if !emit(None) {
                         break;
@@ -297,7 +328,10 @@ impl SearchProvider for FilesystemProvider {
                 && crate::trust::allows_auto_archive_inspect(&entry.path))
             .then(|| entry.path.clone());
             if !emit(Some(native_candidate(
-                entry, &metadata, request.requires_empty, request.requires_broken_symlink,
+                entry,
+                &metadata,
+                request.requires_empty,
+                request.requires_broken_symlink,
             ))) {
                 break;
             }
@@ -641,9 +675,12 @@ impl SearchProvider for IndexedProvider {
                 } else {
                     entry.path.parent().unwrap_or(root)
                 };
-                if directory.ancestors().take_while(|path| *path != root && path.starts_with(root))
+                if directory
+                    .ancestors()
+                    .take_while(|path| *path != root && path.starts_with(root))
                     .any(|path| {
-                        *marked.entry(path.to_path_buf())
+                        *marked
+                            .entry(path.to_path_buf())
                             .or_insert_with(|| directory_is_marked(path, request))
                     })
                 {

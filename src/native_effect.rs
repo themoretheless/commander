@@ -535,24 +535,42 @@ pub(crate) fn mounted_roots() -> std::collections::BTreeMap<std::path::PathBuf, 
     let count = usize::try_from(count).unwrap_or(0).min(entries.capacity());
     // SAFETY: getfsstat initialized the returned entries that fit in the buffer.
     unsafe { entries.set_len(count) };
-    entries.into_iter().filter_map(|entry| {
-        // SAFETY: each returned record was initialized by getfsstat.
-        let entry = unsafe { entry.assume_init() };
-        let bytes: Vec<u8> = entry.f_mntonname.iter().take_while(|&&byte| byte != 0)
-            .map(|&byte| byte as u8).collect();
-        let path = Path::new(std::ffi::OsStr::from_bytes(&bytes));
-        let filesystem: Vec<u8> = entry.f_fstypename.iter().take_while(|&&byte| byte != 0)
-            .map(|&byte| byte as u8).collect();
-        let source: Vec<u8> = entry.f_mntfromname.iter().take_while(|&&byte| byte != 0)
-            .map(|&byte| byte as u8).collect();
-        path.is_absolute().then(|| (
-            path.to_path_buf(), MountedFilesystem {
-                name: String::from_utf8_lossy(&filesystem).into_owned(),
-                read_only: entry.f_flags & libc::MNT_RDONLY as u32 != 0,
-                source: mount_source_label(&source),
-            },
-        ))
-    }).collect()
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            // SAFETY: each returned record was initialized by getfsstat.
+            let entry = unsafe { entry.assume_init() };
+            let bytes: Vec<u8> = entry
+                .f_mntonname
+                .iter()
+                .take_while(|&&byte| byte != 0)
+                .map(|&byte| byte as u8)
+                .collect();
+            let path = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+            let filesystem: Vec<u8> = entry
+                .f_fstypename
+                .iter()
+                .take_while(|&&byte| byte != 0)
+                .map(|&byte| byte as u8)
+                .collect();
+            let source: Vec<u8> = entry
+                .f_mntfromname
+                .iter()
+                .take_while(|&&byte| byte != 0)
+                .map(|&byte| byte as u8)
+                .collect();
+            path.is_absolute().then(|| {
+                (
+                    path.to_path_buf(),
+                    MountedFilesystem {
+                        name: String::from_utf8_lossy(&filesystem).into_owned(),
+                        read_only: entry.f_flags & libc::MNT_RDONLY as u32 != 0,
+                        source: mount_source_label(&source),
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -561,7 +579,8 @@ pub(crate) fn mounted_roots() -> std::collections::BTreeMap<std::path::PathBuf, 
 
     let mut contents = Vec::new();
     if std::fs::File::open("/proc/self/mountinfo")
-        .and_then(|file| file.take(4 * 1024 * 1024).read_to_end(&mut contents)).is_err()
+        .and_then(|file| file.take(4 * 1024 * 1024).read_to_end(&mut contents))
+        .is_err()
     {
         return Default::default();
     }
@@ -569,31 +588,43 @@ pub(crate) fn mounted_roots() -> std::collections::BTreeMap<std::path::PathBuf, 
 }
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
-fn mountinfo_roots(contents: &[u8]) -> std::collections::BTreeMap<std::path::PathBuf, MountedFilesystem> {
+fn mountinfo_roots(
+    contents: &[u8],
+) -> std::collections::BTreeMap<std::path::PathBuf, MountedFilesystem> {
     use std::os::unix::ffi::OsStrExt;
 
-    contents.split_inclusive(|&byte| byte == b'\n').filter_map(|line| {
-        let line = line.strip_suffix(b"\n")?;
-        let separator = line.windows(3).position(|bytes| bytes == b" - ")?;
-        let mut tail = line[separator + 3..].split(|&byte| byte == b' ');
-        let filesystem = tail.next()?;
-        let source = tail.next()?;
-        let source = decode_mountinfo_field(source).unwrap_or_else(|| source.to_vec());
-        let super_options = tail.next()?;
-        let mut fields = line[..separator].split(|&byte| byte == b' ');
-        let decoded = decode_mountinfo_field(fields.nth(4)?)?;
-        let options = fields.next()?;
-        let read_only = [options, super_options].into_iter()
-            .any(|options| options.split(|&byte| byte == b',').any(|option| option == b"ro"));
-        let path = Path::new(std::ffi::OsStr::from_bytes(&decoded));
-        (path.is_absolute() && !decoded.contains(&0)).then(|| (
-            path.to_path_buf(), MountedFilesystem {
-                name: String::from_utf8_lossy(filesystem).into_owned(),
-                read_only,
-                source: mount_source_label(&source),
-            },
-        ))
-    }).take(512).collect()
+    contents
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let line = line.strip_suffix(b"\n")?;
+            let separator = line.windows(3).position(|bytes| bytes == b" - ")?;
+            let mut tail = line[separator + 3..].split(|&byte| byte == b' ');
+            let filesystem = tail.next()?;
+            let source = tail.next()?;
+            let source = decode_mountinfo_field(source).unwrap_or_else(|| source.to_vec());
+            let super_options = tail.next()?;
+            let mut fields = line[..separator].split(|&byte| byte == b' ');
+            let decoded = decode_mountinfo_field(fields.nth(4)?)?;
+            let options = fields.next()?;
+            let read_only = [options, super_options].into_iter().any(|options| {
+                options
+                    .split(|&byte| byte == b',')
+                    .any(|option| option == b"ro")
+            });
+            let path = Path::new(std::ffi::OsStr::from_bytes(&decoded));
+            (path.is_absolute() && !decoded.contains(&0)).then(|| {
+                (
+                    path.to_path_buf(),
+                    MountedFilesystem {
+                        name: String::from_utf8_lossy(filesystem).into_owned(),
+                        read_only,
+                        source: mount_source_label(&source),
+                    },
+                )
+            })
+        })
+        .take(512)
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
@@ -619,7 +650,12 @@ fn decode_mountinfo_field(mut field: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(any(unix, test))]
-fn volume_space_from_blocks(total: u128, free: u128, available: u128, unit: u128) -> Option<VolumeSpace> {
+fn volume_space_from_blocks(
+    total: u128,
+    free: u128,
+    available: u128,
+    unit: u128,
+) -> Option<VolumeSpace> {
     if total == 0 || unit == 0 || available > free || free > total {
         return None;
     }
@@ -635,15 +671,21 @@ fn volume_space_from_blocks(total: u128, free: u128, available: u128, unit: u128
 #[cfg(unix)]
 pub(crate) fn probe_volume_space(path: &Path) -> Option<VolumeSpace> {
     let path = path.to_path_buf();
-    run_bounded(ProbeKey::VolumeSpace(path.clone()), std::time::Duration::from_millis(200), move || {
-        let stats = filesystem_stats(&path).ok()?;
-        volume_space_from_blocks(
-            stats.f_blocks as u128,
-            stats.f_bfree as u128,
-            stats.f_bavail as u128,
-            u128::from(stats.f_frsize),
-        )
-    }).ok().flatten()
+    run_bounded(
+        ProbeKey::VolumeSpace(path.clone()),
+        std::time::Duration::from_millis(200),
+        move || {
+            let stats = filesystem_stats(&path).ok()?;
+            volume_space_from_blocks(
+                stats.f_blocks as u128,
+                stats.f_bfree as u128,
+                stats.f_bavail as u128,
+                u128::from(stats.f_frsize),
+            )
+        },
+    )
+    .ok()
+    .flatten()
 }
 
 #[cfg(not(unix))]
@@ -726,15 +768,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mount_source_hides_url_userinfo_without_changing_device_paths() {
-        assert_eq!(super::mount_source_label(b"//user:secret@host/share"), "//host/share");
-        assert_eq!(super::mount_source_label(b"smb://DOMAIN;user@host/share"), "smb://host/share");
+        assert_eq!(
+            super::mount_source_label(b"//user:secret@host/share"),
+            "//host/share"
+        );
+        assert_eq!(
+            super::mount_source_label(b"smb://DOMAIN;user@host/share"),
+            "smb://host/share"
+        );
         assert_eq!(super::mount_source_label(b"/dev/disk1"), "/dev/disk1");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn mounted_roots_lists_the_system_root() {
-        assert!(super::mounted_roots().get(std::path::Path::new("/")).is_some_and(|fs| !fs.name.is_empty()));
+        assert!(
+            super::mounted_roots()
+                .get(std::path::Path::new("/"))
+                .is_some_and(|fs| !fs.name.is_empty())
+        );
     }
     #[test]
     fn volume_usage_excludes_reserved_free_blocks_from_used_space() {

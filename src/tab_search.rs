@@ -91,7 +91,12 @@ pub enum Status {
     DuplicateFolder,
 }
 impl Status {
-    pub const ALL: [Self; 4] = [Self::Any, Self::Pinned, Self::Protected, Self::DuplicateFolder];
+    pub const ALL: [Self; 4] = [
+        Self::Any,
+        Self::Pinned,
+        Self::Protected,
+        Self::DuplicateFolder,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -190,13 +195,9 @@ impl Search {
         options: Options,
         folder: Option<&std::path::Path>,
     ) {
-        if self
-            .query
-            .as_ref()
-            .is_some_and(|(old, previous, path)| {
-                old == query && *previous == options && path.as_deref() == folder
-            })
-        {
+        if self.query.as_ref().is_some_and(|(old, previous, path)| {
+            old == query && *previous == options && path.as_deref() == folder
+        }) {
             return;
         }
         self.query = Some((query.into(), options, folder.map(ToOwned::to_owned)));
@@ -285,7 +286,8 @@ impl Search {
                         return None;
                     }
                     let point = entry.return_point.as_deref()?;
-                    score_all(&matchers, |matcher| matcher.score_path(point)).map(|score| (3, score))
+                    score_all(&matchers, |matcher| matcher.score_path(point))
+                        .map(|score| (3, score))
                 });
             if exclude_matches || keep_pane_order {
                 if score.is_some() != exclude_matches {

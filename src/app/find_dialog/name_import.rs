@@ -139,24 +139,33 @@ impl NameImport {
     }
 
     pub(super) fn save_destination(&self, exclude: bool) -> Option<(PathBuf, bool)> {
-        self.destination_with_default(if exclude { "excluded-names.txt" } else { "exact-names.txt" })
+        self.destination_with_default(if exclude {
+            "excluded-names.txt"
+        } else {
+            "exact-names.txt"
+        })
     }
 
     pub(super) fn result_paths_destination(&self, nul: bool) -> Option<(PathBuf, bool)> {
-        self.destination_with_default(if nul { "selected-search-paths.nul" } else { "selected-search-paths.txt" })
+        self.destination_with_default(if nul {
+            "selected-search-paths.nul"
+        } else {
+            "selected-search-paths.txt"
+        })
     }
 
     fn destination_with_default(&self, filename: &str) -> Option<(PathBuf, bool)> {
         let default = self.path.is_empty();
-        let name = if default {
-            filename
-        } else {
-            &self.path
-        };
+        let name = if default { filename } else { &self.path };
         super::export::destination(name, Some(&self.root)).map(|path| (path, default))
     }
 
-    fn start(&mut self, ctx: &egui::Context, workload: &crate::workload::WorkloadHandle, kind: ListKind) {
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        workload: &crate::workload::WorkloadHandle,
+        kind: ListKind,
+    ) {
         self.error = None;
         let path = self.root.join(&self.path);
         let root = self.root.clone();
@@ -174,10 +183,14 @@ impl NameImport {
                 let result = match kind {
                     ListKind::Names => read_names(&path, &cancelled),
                     ListKind::DiskUsageReport => crate::name_list_file::read_text(
-                        &path, crate::disk_usage_export::LIMIT, &cancelled,
+                        &path,
+                        crate::disk_usage_export::LIMIT,
+                        &cancelled,
                     ),
                     ListKind::ResultPaths => read_result_paths(&path, &root, &cancelled),
-                    ListKind::FolderPatterns { gitignore } => read_folder_patterns(&path, gitignore.then_some(root.as_path()), &cancelled),
+                    ListKind::FolderPatterns { gitignore } => {
+                        read_folder_patterns(&path, gitignore.then_some(root.as_path()), &cancelled)
+                    }
                 };
                 let _ = sender.send(result);
                 wake.request_repaint();
@@ -189,7 +202,11 @@ impl NameImport {
     }
 }
 
-fn read_folder_patterns(path: &Path, gitignore_root: Option<&Path>, cancelled: &impl Fn() -> bool) -> Result<String, String> {
+fn read_folder_patterns(
+    path: &Path,
+    gitignore_root: Option<&Path>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<String, String> {
     let text = crate::name_list_file::read_text(
         path,
         crate::tree_overview::EXCLUSION_PATTERN_BYTE_LIMIT,
@@ -220,11 +237,19 @@ fn folder_pattern_import_validates_before_replacing_the_draft() {
     );
     std::fs::write(&path, "bad/[glob").unwrap();
     assert!(read_folder_patterns(&path, None, &|| false).is_err());
-    std::fs::write(&path, vec![b'x'; crate::tree_overview::EXCLUSION_PATTERN_BYTE_LIMIT + 1]).unwrap();
+    std::fs::write(
+        &path,
+        vec![b'x'; crate::tree_overview::EXCLUSION_PATTERN_BYTE_LIMIT + 1],
+    )
+    .unwrap();
     assert!(read_folder_patterns(&path, None, &|| false).is_err());
 }
 
-fn read_result_paths(path: &Path, root: &Path, cancelled: &impl Fn() -> bool) -> Result<String, String> {
+fn read_result_paths(
+    path: &Path,
+    root: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Result<String, String> {
     let limit = super::state::RESULT_PATH_LIST_LIMIT;
     let bytes = crate::name_list_file::read_bytes(path, limit, cancelled)?;
     if bytes.contains(&0) {
@@ -247,7 +272,9 @@ pub(super) fn decode_result_nul_paths(
     if bytes.len() > limit {
         return Err("The path list exceeds 256 KiB".into());
     }
-    let entries = bytes.strip_suffix(&[0]).ok_or("A NUL-separated list must end with NUL")?;
+    let entries = bytes
+        .strip_suffix(&[0])
+        .ok_or("A NUL-separated list must end with NUL")?;
     let mut urls = String::new();
     for entry in entries.split(|&byte| byte == 0) {
         if cancelled() {
@@ -262,13 +289,18 @@ pub(super) fn decode_result_nul_paths(
             Path::new(std::ffi::OsStr::from_bytes(entry))
         };
         #[cfg(not(unix))]
-        let entry = Path::new(std::str::from_utf8(entry).map_err(|_| "The path list must be UTF-8 on this platform")?);
+        let entry = Path::new(
+            std::str::from_utf8(entry)
+                .map_err(|_| "The path list must be UTF-8 on this platform")?,
+        );
         // Match the spelling emitted by the search walker, including for
         // producers that prefix relative paths with "./". Keep ".." because
         // collapsing it across a symlink could change the target.
         let path: PathBuf = root.join(entry).components().collect();
         let url = super::super::tabs::format_folder_tab_urls(std::slice::from_ref(&path))?;
-        if !crate::pathname::parse_local_file_url(&url).is_ok_and(|decoded| decoded.as_os_str() == path.as_os_str()) {
+        if !crate::pathname::parse_local_file_url(&url)
+            .is_ok_and(|decoded| decoded.as_os_str() == path.as_os_str())
+        {
             return Err("A path cannot be represented as a local file URL".into());
         }
         if urls.len() + usize::from(!urls.is_empty()) + url.len() > limit {
@@ -285,7 +317,10 @@ pub(super) fn decode_result_nul_paths(
 pub(super) fn is_relative_list_path(line: &str) -> bool {
     !crate::pathname::is_file_url(line)
         && !Path::new(line).has_root()
-        && !matches!(Path::new(line).components().next(), Some(std::path::Component::Prefix(_)))
+        && !matches!(
+            Path::new(line).components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
 }
 
 pub(super) fn result_path_list_mode(text: &str) -> super::state::ResultPathListMode {
@@ -322,8 +357,14 @@ mod tests {
     #[test]
     fn result_path_import_keeps_full_paths_spaces_and_line_endings() {
         let dir = crate::testutil::TempDir::new();
-        let path = dir.file("paths.txt", "\u{feff}/one/report.pdf\r\n two/report.pdf \r\n");
-        assert_eq!(read_result_paths(&path, dir.path(), &|| false).unwrap(), "/one/report.pdf\r\n two/report.pdf \r\n");
+        let path = dir.file(
+            "paths.txt",
+            "\u{feff}/one/report.pdf\r\n two/report.pdf \r\n",
+        );
+        assert_eq!(
+            read_result_paths(&path, dir.path(), &|| false).unwrap(),
+            "/one/report.pdf\r\n two/report.pdf \r\n"
+        );
         assert!(read_result_paths(&path, dir.path(), &|| true).is_err());
         assert!(read_result_paths(&dir.file("empty.txt", "\n"), dir.path(), &|| false).is_err());
     }

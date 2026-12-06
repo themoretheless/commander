@@ -21,11 +21,22 @@ fn saved_search_transition<T>(cancel_requested: bool, open: Option<T>) -> SavedS
     }
 }
 
-pub(super) fn matches_saved_search(definition: &crate::smart_folder::Definition, needle: &str) -> bool {
+pub(super) fn matches_saved_search(
+    definition: &crate::smart_folder::Definition,
+    needle: &str,
+) -> bool {
     needle.is_empty()
         || definition.name.to_lowercase().contains(needle)
-        || definition.root.to_string_lossy().to_lowercase().contains(needle)
-        || definition.query.to_expression().to_lowercase().contains(needle)
+        || definition
+            .root
+            .to_string_lossy()
+            .to_lowercase()
+            .contains(needle)
+        || definition
+            .query
+            .to_expression()
+            .to_lowercase()
+            .contains(needle)
 }
 
 /// Temp-memory key of the saved search whose delete is armed.
@@ -87,7 +98,11 @@ fn pin_and_save(
     pinned: bool,
     save: impl FnOnce(&crate::smart_folder::SmartFolders) -> bool,
 ) -> bool {
-    let Some(index) = store.items.iter().position(|definition| definition.name == name) else {
+    let Some(index) = store
+        .items
+        .iter()
+        .position(|definition| definition.name == name)
+    else {
         return false;
     };
     let previous = std::mem::replace(&mut store.items[index].pinned, pinned);
@@ -222,172 +237,200 @@ impl App {
                         scroll = scroll.vertical_scroll_offset(0.0);
                     }
                     let needle = filter.trim().to_lowercase();
-                    let matching = store.ordered().filter(|def| {
-                        matches_saved_search(def, &needle)
-                            || renaming.as_ref().is_some_and(|(old, _)| old == &def.name)
-                    }).collect::<Vec<_>>();
+                    let matching = store
+                        .ordered()
+                        .filter(|def| {
+                            matches_saved_search(def, &needle)
+                                || renaming.as_ref().is_some_and(|(old, _)| old == &def.name)
+                        })
+                        .collect::<Vec<_>>();
                     if matching.is_empty() {
                         ui.label("No matching saved searches");
                     }
                     scroll.show(ui, |ui| {
-                            for def in matching {
-                                if let Some((old, draft)) =
-                                    renaming.as_mut().filter(|(old, _)| *old == def.name)
-                                {
-                                    ui.horizontal(|ui| {
-                                        let edit = ui.add(
-                                            egui::TextEdit::singleline(draft).desired_width(
-                                                (ui.available_width() - 120.0).max(80.0),
-                                            ),
-                                        );
-                                        edit.widget_info(|| {
-                                            egui::WidgetInfo::labeled(
-                                                egui::WidgetType::TextEdit,
-                                                true,
-                                                format!("New name for saved search {old}"),
-                                            )
-                                        });
-                                        let focus_now = ui.ctx().data_mut(|data| {
-                                            data.remove_temp::<bool>(egui::Id::new(RENAME_FOCUS))
-                                        });
-                                        if focus_now == Some(true) {
-                                            edit.request_focus();
-                                        }
-                                        let enter = edit.lost_focus()
-                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        if ui.small_button("Save").clicked() || enter {
-                                            commit_rename = Some((old.clone(), draft.clone()));
-                                        }
-                                        if ui.small_button("Cancel").clicked() {
-                                            rename_action = Some(RenameAction::Cancel);
-                                        }
-                                        if first_focus.is_none() {
-                                            first_focus = Some(edit);
-                                        }
-                                    });
-                                    continue;
-                                }
+                        for def in matching {
+                            if let Some((old, draft)) =
+                                renaming.as_mut().filter(|(old, _)| *old == def.name)
+                            {
                                 ui.horizontal(|ui| {
-                                    let text =
-                                        format!("{}{}   \u{00b7}   {}", if def.pinned { "Pinned · " } else { "" }, def.name, def.root.display());
-                                    // A focusable button, so Tab and Enter
-                                    // open it; it comes before the delete
-                                    // button in the focus order.
-                                    let open_width = (ui.available_width() - 120.0).max(0.0);
-                                    let resp = ui
-                                        .scope(|ui| {
-                                            ui.set_max_width(open_width);
-                                            ui.add(
-                                                egui::Button::new(
-                                                    egui::RichText::new(&text)
-                                                        .size(12.0)
-                                                        .color(t.text_secondary),
-                                                )
-                                                .frame(false)
-                                                .truncate(),
-                                            )
-                                        })
-                                        .inner
-                                        .on_hover_text(&text);
-                                    if resp.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    if resp.clicked() {
-                                        open_def = Some((def.clone(), true));
-                                    }
-                                    resp.context_menu(|ui| {
-                                        if ui.button(if def.pinned { "Unpin search" } else { "Pin search" }).clicked() {
-                                            pin = Some((def.name.clone(), !def.pinned));
-                                            ui.close();
-                                        }
-                                        if ui.button("Edit query before searching").clicked() {
-                                            open_def = Some((def.clone(), false));
-                                            ui.close();
-                                        }
-                                        if ui.button("Copy search template (JSON)").clicked() {
-                                            copy_template = Some(crate::smart_folder::export_template(def));
-                                            ui.close();
-                                        }
-                                        if &def.root != active_root || &def.root != opposite_root {
-                                            ui.separator();
-                                            for (label, root) in [
-                                                ("Run in active pane folder", active_root),
-                                                ("Run in opposite pane folder", opposite_root),
-                                            ] {
-                                                if ui.button(label).on_hover_text(root.display().to_string()).clicked() {
-                                                    let mut request = def.clone();
-                                                    request.root = root.clone();
-                                                    open_def = Some((request, true));
-                                                    ui.close();
-                                                }
-                                            }
-                                        }
+                                    let edit =
+                                        ui.add(egui::TextEdit::singleline(draft).desired_width(
+                                            (ui.available_width() - 120.0).max(80.0),
+                                        ));
+                                    edit.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::TextEdit,
+                                            true,
+                                            format!("New name for saved search {old}"),
+                                        )
                                     });
+                                    let focus_now = ui.ctx().data_mut(|data| {
+                                        data.remove_temp::<bool>(egui::Id::new(RENAME_FOCUS))
+                                    });
+                                    if focus_now == Some(true) {
+                                        edit.request_focus();
+                                    }
+                                    let enter = edit.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if ui.small_button("Save").clicked() || enter {
+                                        commit_rename = Some((old.clone(), draft.clone()));
+                                    }
+                                    if ui.small_button("Cancel").clicked() {
+                                        rename_action = Some(RenameAction::Cancel);
+                                    }
                                     if first_focus.is_none() {
-                                        first_focus = Some(resp);
-                                    }
-                                    ui.add_space(4.0);
-                                    let rename_resp = ui
-                                        .small_button("Rename")
-                                        .on_hover_text("Rename this saved search");
-                                    rename_resp.widget_info(|| {
-                                        egui::WidgetInfo::labeled(
-                                            egui::WidgetType::Button,
-                                            true,
-                                            format!("Rename saved search {}", def.name),
-                                        )
-                                    });
-                                    if rename_resp.clicked() {
-                                        rename_action = Some(RenameAction::Start(def.name.clone()));
-                                    }
-                                    let is_armed = armed.as_deref() == Some(def.name.as_str());
-                                    let (glyph, hover, label) = if is_armed {
-                                        (
-                                            "Delete?",
-                                            "Click again to delete",
-                                            format!("Confirm delete saved search {}", def.name),
-                                        )
-                                    } else {
-                                        (
-                                            "\u{00d7}",
-                                            "Delete",
-                                            format!("Delete saved search {}", def.name),
-                                        )
-                                    };
-                                    let delete_resp = ui
-                                        .small_button(
-                                            egui::RichText::new(glyph).color(t.accent_red),
-                                        )
-                                        .on_hover_text(hover);
-                                    delete_resp.widget_info(|| {
-                                        egui::WidgetInfo::labeled(
-                                            egui::WidgetType::Button,
-                                            true,
-                                            &label,
-                                        )
-                                    });
-                                    if delete_resp.clicked()
-                                        && super::ui_state::confirm_on_second_click(
-                                            &mut armed, &def.name,
-                                        )
-                                    {
-                                        delete = Some(def.name.clone());
+                                        first_focus = Some(edit);
                                     }
                                 });
+                                continue;
                             }
-                        });
+                            ui.horizontal(|ui| {
+                                let text = format!(
+                                    "{}{}   \u{00b7}   {}",
+                                    if def.pinned { "Pinned · " } else { "" },
+                                    def.name,
+                                    def.root.display()
+                                );
+                                // A focusable button, so Tab and Enter
+                                // open it; it comes before the delete
+                                // button in the focus order.
+                                let open_width = (ui.available_width() - 120.0).max(0.0);
+                                let resp = ui
+                                    .scope(|ui| {
+                                        ui.set_max_width(open_width);
+                                        ui.add(
+                                            egui::Button::new(
+                                                egui::RichText::new(&text)
+                                                    .size(12.0)
+                                                    .color(t.text_secondary),
+                                            )
+                                            .frame(false)
+                                            .truncate(),
+                                        )
+                                    })
+                                    .inner
+                                    .on_hover_text(&text);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    open_def = Some((def.clone(), true));
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui
+                                        .button(if def.pinned {
+                                            "Unpin search"
+                                        } else {
+                                            "Pin search"
+                                        })
+                                        .clicked()
+                                    {
+                                        pin = Some((def.name.clone(), !def.pinned));
+                                        ui.close();
+                                    }
+                                    if ui.button("Edit query before searching").clicked() {
+                                        open_def = Some((def.clone(), false));
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy search template (JSON)").clicked() {
+                                        copy_template =
+                                            Some(crate::smart_folder::export_template(def));
+                                        ui.close();
+                                    }
+                                    if &def.root != active_root || &def.root != opposite_root {
+                                        ui.separator();
+                                        for (label, root) in [
+                                            ("Run in active pane folder", active_root),
+                                            ("Run in opposite pane folder", opposite_root),
+                                        ] {
+                                            if ui
+                                                .button(label)
+                                                .on_hover_text(root.display().to_string())
+                                                .clicked()
+                                            {
+                                                let mut request = def.clone();
+                                                request.root = root.clone();
+                                                open_def = Some((request, true));
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                });
+                                if first_focus.is_none() {
+                                    first_focus = Some(resp);
+                                }
+                                ui.add_space(4.0);
+                                let rename_resp = ui
+                                    .small_button("Rename")
+                                    .on_hover_text("Rename this saved search");
+                                rename_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        format!("Rename saved search {}", def.name),
+                                    )
+                                });
+                                if rename_resp.clicked() {
+                                    rename_action = Some(RenameAction::Start(def.name.clone()));
+                                }
+                                let is_armed = armed.as_deref() == Some(def.name.as_str());
+                                let (glyph, hover, label) = if is_armed {
+                                    (
+                                        "Delete?",
+                                        "Click again to delete",
+                                        format!("Confirm delete saved search {}", def.name),
+                                    )
+                                } else {
+                                    (
+                                        "\u{00d7}",
+                                        "Delete",
+                                        format!("Delete saved search {}", def.name),
+                                    )
+                                };
+                                let delete_resp = ui
+                                    .small_button(egui::RichText::new(glyph).color(t.accent_red))
+                                    .on_hover_text(hover);
+                                delete_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        &label,
+                                    )
+                                });
+                                if delete_resp.clicked()
+                                    && super::ui_state::confirm_on_second_click(
+                                        &mut armed, &def.name,
+                                    )
+                                {
+                                    delete = Some(def.name.clone());
+                                }
+                            });
+                        }
+                    });
                 }
 
                 ui.collapsing("Import search template", |ui| {
-                    if ui.add(egui::TextEdit::multiline(&mut template_input)
-                        .desired_rows(4)
-                        .hint_text("Paste a Commander search template"))
+                    if ui
+                        .add(
+                            egui::TextEdit::multiline(&mut template_input)
+                                .desired_rows(4)
+                                .hint_text("Paste a Commander search template"),
+                        )
                         .changed()
                     {
                         template_error = None;
                     }
-                    if ui.add_enabled(!template_input.trim().is_empty(), egui::Button::new("Open template in active pane folder")).clicked() {
-                        match crate::smart_folder::import_template(&template_input, active_root.clone()) {
+                    if ui
+                        .add_enabled(
+                            !template_input.trim().is_empty(),
+                            egui::Button::new("Open template in active pane folder"),
+                        )
+                        .clicked()
+                    {
+                        match crate::smart_folder::import_template(
+                            &template_input,
+                            active_root.clone(),
+                        ) {
                             Ok(definition) => {
                                 if !items.iter().any(|item| item.name == definition.name) {
                                     import_name = Some(definition.name.clone());
@@ -468,9 +511,19 @@ impl App {
             return;
         }
         if let Some((name, pinned)) = pin
-            && !pin_and_save(self.smart_folders_mut(), &name, pinned, crate::smart_folder::save)
+            && !pin_and_save(
+                self.smart_folders_mut(),
+                &name,
+                pinned,
+                crate::smart_folder::save,
+            )
         {
-            self.toast(ctx, crate::toasts::ToastKind::Error, "Could not save the search pin", false);
+            self.toast(
+                ctx,
+                crate::toasts::ToastKind::Error,
+                "Could not save the search pin",
+                false,
+            );
         }
         if let Some(name) = delete
             && !remove_and_save(self.smart_folders_mut(), &name, crate::smart_folder::save)
@@ -549,7 +602,10 @@ mod tests {
         assert!(!store.items[1].pinned);
         assert!(pin_and_save(&mut store, "b", true, |_| true));
         assert_eq!(
-            store.ordered().map(|def| def.name.as_str()).collect::<Vec<_>>(),
+            store
+                .ordered()
+                .map(|def| def.name.as_str())
+                .collect::<Vec<_>>(),
             ["b", "a", "c"]
         );
         let mut replacement = store.items[1].clone();
@@ -558,7 +614,10 @@ mod tests {
         assert!(store.items[1].pinned);
         assert!(pin_and_save(&mut store, "b", false, |_| true));
         assert_eq!(
-            store.ordered().map(|def| def.name.as_str()).collect::<Vec<_>>(),
+            store
+                .ordered()
+                .map(|def| def.name.as_str())
+                .collect::<Vec<_>>(),
             ["a", "b", "c"]
         );
     }

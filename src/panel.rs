@@ -377,7 +377,9 @@ impl FileEntry {
         self.changed_str = listing_date(self.changed);
     }
     pub(crate) fn name_byte_len(&self) -> usize {
-        self.path.file_name().map_or(self.name.len(), std::ffi::OsStr::len)
+        self.path
+            .file_name()
+            .map_or(self.name.len(), std::ffi::OsStr::len)
     }
 
     pub(crate) fn name_without_extension(&self) -> &str {
@@ -822,9 +824,21 @@ pub enum SortColumn {
 
 impl SortColumn {
     pub(crate) const fn is_listing_metadata(self) -> bool {
-        matches!(self, Self::Modified | Self::Created | Self::Accessed | Self::Changed
-            | Self::Extension | Self::NameLength | Self::Kind | Self::Permissions | Self::Owner | Self::Group
-            | Self::HardLinks | Self::Inode)
+        matches!(
+            self,
+            Self::Modified
+                | Self::Created
+                | Self::Accessed
+                | Self::Changed
+                | Self::Extension
+                | Self::NameLength
+                | Self::Kind
+                | Self::Permissions
+                | Self::Owner
+                | Self::Group
+                | Self::HardLinks
+                | Self::Inode
+        )
     }
 }
 
@@ -2001,7 +2015,9 @@ impl PanelState {
     }
 
     pub(crate) fn shuffle_listing(&mut self) {
-        let config = self.view.config()
+        let config = self
+            .view
+            .config()
             .with_sort(SortColumn::Random, SortOrder::Asc)
             .with_random_order_seed(rand::random());
         self.view.commit_config(config);

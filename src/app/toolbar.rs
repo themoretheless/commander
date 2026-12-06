@@ -112,15 +112,21 @@ fn document_template_menu(ui: &mut egui::Ui, directory: &std::path::Path) -> Opt
         .show(ui, |ui| {
             for entry in entries {
                 let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
-                let selected = ui.push_id(&entry.path, |ui| {
-                    if entry.is_folder {
-                        ui.menu_button(name.as_ref(), |ui| document_template_menu(ui, &entry.path))
+                let selected = ui
+                    .push_id(&entry.path, |ui| {
+                        if entry.is_folder {
+                            ui.menu_button(name.as_ref(), |ui| {
+                                document_template_menu(ui, &entry.path)
+                            })
                             .inner
                             .flatten()
-                    } else {
-                        ui.button(name.as_ref()).clicked().then(|| entry.path.clone())
-                    }
-                }).inner;
+                        } else {
+                            ui.button(name.as_ref())
+                                .clicked()
+                                .then(|| entry.path.clone())
+                        }
+                    })
+                    .inner;
                 if selected.is_some() {
                     ui.close();
                     return selected;
@@ -335,10 +341,19 @@ impl App {
             ("Stage files for copy", Command::StageFilesForCopy),
             ("Stage files for move", Command::StageFilesForMove),
             ("Paste staged files here", Command::PasteStagedFiles),
-            ("Paste and replace existing items", Command::PasteStagedFilesOverwrite),
-            ("Paste and copy link targets", Command::PasteStagedFilesFollowLinks),
+            (
+                "Paste and replace existing items",
+                Command::PasteStagedFilesOverwrite,
+            ),
+            (
+                "Paste and copy link targets",
+                Command::PasteStagedFilesFollowLinks,
+            ),
             ("Create symlinks here", Command::LinkStagedFiles),
-            ("Create relative symlinks here", Command::RelativeLinkStagedFiles),
+            (
+                "Create relative symlinks here",
+                Command::RelativeLinkStagedFiles,
+            ),
             ("Create hard links here", Command::HardLinkStagedFiles),
             ("Clear staged files", Command::ClearStagedFiles),
         ] {
@@ -364,21 +379,32 @@ impl App {
             self.ws.create_empty_file(); ui.close();
         }
         ui.add_enabled_ui(actions.create_empty_file.enabled, |ui| {
-            let template = ui.menu_button("New file from template", |ui| {
-                let Some(root) = crate::workspace::document_templates_dir() else {
-                    ui.label("Templates folder unavailable");
-                    return None;
-                };
-                document_template_menu(ui, &root)
-            }).inner.flatten();
+            let template = ui
+                .menu_button("New file from template", |ui| {
+                    let Some(root) = crate::workspace::document_templates_dir() else {
+                        ui.label("Templates folder unavailable");
+                        return None;
+                    };
+                    document_template_menu(ui, &root)
+                })
+                .inner
+                .flatten();
             if let Some(template) = template {
                 self.ws.create_file_from_template(&template);
                 ui.close();
             }
         });
         if ui
-            .add_enabled(actions.create_empty_file.enabled, menu_item("Create files and folders from list…", crate::command::Command::BatchCreate))
-            .on_hover_text("Create empty files and folders in the active pane from one name per line.")
+            .add_enabled(
+                actions.create_empty_file.enabled,
+                menu_item(
+                    "Create files and folders from list…",
+                    crate::command::Command::BatchCreate,
+                ),
+            )
+            .on_hover_text(
+                "Create empty files and folders in the active pane from one name per line.",
+            )
             .clicked()
         {
             self.ws.execute(crate::command::Command::BatchCreate);
@@ -447,7 +473,10 @@ impl App {
 
         let duplicate = crate::command::Command::DuplicateSelection;
         if ui
-            .add_enabled(actions.duplicate_selection.enabled, menu_item("Duplicate selection here", duplicate))
+            .add_enabled(
+                actions.duplicate_selection.enabled,
+                menu_item("Duplicate selection here", duplicate),
+            )
             .on_disabled_hover_text(actions.duplicate_selection.reason.unwrap_or_default())
             .clicked()
         {
@@ -505,7 +534,11 @@ impl App {
                     .on_disabled_hover_text(action.reason.unwrap_or_default());
                 let response = if command == Command::GoToReturnPoint {
                     response.on_hover_text(
-                        self.ws.active_panel_ref().return_point.display().to_string(),
+                        self.ws
+                            .active_panel_ref()
+                            .return_point
+                            .display()
+                            .to_string(),
                     )
                 } else {
                     response
@@ -644,20 +677,35 @@ impl App {
             &mut self.hide_single_folder_tab_bar,
             "Hide tab bar with one tab",
         ).on_hover_text("Applies separately to each pane. New tabs and closed tab history are still available from the command palette.");
-        ui.checkbox(&mut self.folder_tabs_at_bottom, "Show folder tabs at bottom");
-        ui.checkbox(&mut self.wrap_folder_tabs, "Wrap folder tabs onto multiple rows");
-        ui.checkbox(&mut self.show_tab_close_buttons, "Show close button on each folder tab");
+        ui.checkbox(
+            &mut self.folder_tabs_at_bottom,
+            "Show folder tabs at bottom",
+        );
+        ui.checkbox(
+            &mut self.wrap_folder_tabs,
+            "Wrap folder tabs onto multiple rows",
+        );
+        ui.checkbox(
+            &mut self.show_tab_close_buttons,
+            "Show close button on each folder tab",
+        );
         ui.checkbox(
             &mut self.keep_pane_focus_on_tab_click,
             "Keep pane focus when clicking another pane's tab",
         ).on_hover_text("Switch the visible folder in the other pane while keeping file commands in the current pane.");
-        ui.checkbox(&mut self.ws.new_tabs_at_end, "Open new folder tabs at the end");
+        ui.checkbox(
+            &mut self.ws.new_tabs_at_end,
+            "Open new folder tabs at the end",
+        );
         ui.checkbox(
             &mut self.show_transfer_destination_tabs,
             "Show destination tabs in copy and move dialogs",
         );
-        ui.checkbox(&mut self.select_full_name_on_rename, "Select full filename when renaming")
-            .on_hover_text("Include the extension in the initial selection when it is editable.");
+        ui.checkbox(
+            &mut self.select_full_name_on_rename,
+            "Select full filename when renaming",
+        )
+        .on_hover_text("Include the extension in the initial selection when it is editable.");
         ui.horizontal(|ui| {
             ui.label("View (this panel)");
             for (mode, label) in [
@@ -926,8 +974,14 @@ mod tests {
         use super::{TransferKind, staged_transfer_button_text};
 
         assert_eq!(staged_transfer_button_text(TransferKind::Copy, 1), "Copy 1");
-        assert_eq!(staged_transfer_button_text(TransferKind::Move, 999), "Move 999");
-        assert_eq!(staged_transfer_button_text(TransferKind::Move, 1000), "Move 999+");
+        assert_eq!(
+            staged_transfer_button_text(TransferKind::Move, 999),
+            "Move 999"
+        );
+        assert_eq!(
+            staged_transfer_button_text(TransferKind::Move, 1000),
+            "Move 999+"
+        );
     }
 
     #[test]

@@ -249,11 +249,24 @@ impl Group {
                     member.parent().unwrap_or_else(|| std::path::Path::new("")),
                 ),
             },
-            Self::OwnerId => hit.entry.owner_uid.map_or(GroupKey::UnknownOwner, GroupKey::OwnerId),
-            Self::GroupId => hit.entry.owner_gid.map_or(GroupKey::UnknownGroup, GroupKey::GroupId),
-            Self::MatchLine => hit.explanation.first_position()
-                .map_or(GroupKey::NoMatchPosition, |position| GroupKey::MatchLine(position.line)),
-            Self::MatchedText => hit.explanation.first_match_text.as_deref()
+            Self::OwnerId => hit
+                .entry
+                .owner_uid
+                .map_or(GroupKey::UnknownOwner, GroupKey::OwnerId),
+            Self::GroupId => hit
+                .entry
+                .owner_gid
+                .map_or(GroupKey::UnknownGroup, GroupKey::GroupId),
+            Self::MatchLine => hit
+                .explanation
+                .first_position()
+                .map_or(GroupKey::NoMatchPosition, |position| {
+                    GroupKey::MatchLine(position.line)
+                }),
+            Self::MatchedText => hit
+                .explanation
+                .first_match_text
+                .as_deref()
                 .map_or(GroupKey::NoMatchedText, GroupKey::MatchedText),
             Self::NameInitial => match hit.entry.sort_key.chars().next() {
                 Some(initial) if initial.is_numeric() => GroupKey::NameNumber,
@@ -351,7 +364,11 @@ pub fn order(hits: &[SearchHit], pivot: TimePivot, sort: Sort, clock: SystemTime
     };
     let match_positions: Vec<_> = if sort.field == Field::MatchPosition {
         hits.iter()
-            .map(|hit| hit.explanation.first_position().map(|position| (position.line, position.column)))
+            .map(|hit| {
+                hit.explanation
+                    .first_position()
+                    .map(|position| (position.line, position.column))
+            })
             .collect()
     } else {
         Vec::new()
@@ -399,7 +416,9 @@ pub fn order(hits: &[SearchHit], pivot: TimePivot, sort: Sort, clock: SystemTime
                 sort.field.ownership_value(&b.entry),
                 sort.descending,
             ),
-            Field::MatchPosition => observed(match_positions[i], match_positions[j], sort.descending),
+            Field::MatchPosition => {
+                observed(match_positions[i], match_positions[j], sort.descending)
+            }
             Field::Modified => observed(a.entry.modified, b.entry.modified, sort.descending),
             Field::Accessed => observed(a.accessed, b.accessed, sort.descending),
             Field::Created => observed(
@@ -449,12 +468,27 @@ mod tests {
         high.entry.owner_uid = Some(u64::MAX);
         high.entry.owner_gid = Some(20);
         let unknown = hit("unknown", 0);
-        for (field, group) in [(Field::OwnerId, Group::OwnerId), (Field::GroupId, Group::GroupId)] {
-            assert_eq!(Group::SameAsSort.resolve(TimePivot::None, field), (group, TimePivot::None));
-            assert_eq!(group.key(&zero).compare(&group.key(&high), false), Ordering::Less);
-            assert_eq!(group.key(&high).compare(&group.key(&zero), true), Ordering::Less);
+        for (field, group) in [
+            (Field::OwnerId, Group::OwnerId),
+            (Field::GroupId, Group::GroupId),
+        ] {
+            assert_eq!(
+                Group::SameAsSort.resolve(TimePivot::None, field),
+                (group, TimePivot::None)
+            );
+            assert_eq!(
+                group.key(&zero).compare(&group.key(&high), false),
+                Ordering::Less
+            );
+            assert_eq!(
+                group.key(&high).compare(&group.key(&zero), true),
+                Ordering::Less
+            );
             for descending in [false, true] {
-                assert_eq!(group.key(&zero).compare(&group.key(&unknown), descending), Ordering::Less);
+                assert_eq!(
+                    group.key(&zero).compare(&group.key(&unknown), descending),
+                    Ordering::Less
+                );
             }
         }
     }
@@ -462,7 +496,13 @@ mod tests {
     #[test]
     fn match_position_orders_line_then_column_with_unknowns_last() {
         use crate::search::{MatchComponent, MatchPosition};
-        let mut hits = [hit("later", 1), hit("unknown", 1), hit("left", 1), hit("right", 1), hit("tie", 1)];
+        let mut hits = [
+            hit("later", 1),
+            hit("unknown", 1),
+            hit("left", 1),
+            hit("right", 1),
+            hit("tie", 1),
+        ];
         for (index, line, column) in [(0, 9, 1), (2, 2, 3), (3, 2, 8), (4, 2, 3)] {
             hits[index].explanation.components.push(MatchComponent {
                 field: "content",
@@ -470,7 +510,11 @@ mod tests {
                 score: 0,
                 matched_ranges: Vec::new(),
                 position: Some(MatchPosition {
-                    line, column, byte_column: column, end_line: line, end_byte_column: column + 1,
+                    line,
+                    column,
+                    byte_column: column,
+                    end_line: line,
+                    end_byte_column: column + 1,
                 }),
                 line_context: None,
             });
@@ -481,16 +525,28 @@ mod tests {
         );
         assert!(Group::MatchLine.key(&hits[2]) == Group::MatchLine.key(&hits[3]));
         assert_eq!(
-            Group::MatchLine.key(&hits[0]).compare(&Group::MatchLine.key(&hits[2]), true),
+            Group::MatchLine
+                .key(&hits[0])
+                .compare(&Group::MatchLine.key(&hits[2]), true),
             Ordering::Less
         );
         assert_eq!(
-            Group::MatchLine.key(&hits[1]).compare(&Group::MatchLine.key(&hits[0]), true),
+            Group::MatchLine
+                .key(&hits[1])
+                .compare(&Group::MatchLine.key(&hits[0]), true),
             Ordering::Greater
         );
         for (descending, expected) in [(false, [2, 4, 3, 0, 1]), (true, [0, 3, 2, 4, 1])] {
             assert_eq!(
-                order(&hits, TimePivot::None, Sort { field: Field::MatchPosition, descending }, SystemTime::UNIX_EPOCH),
+                order(
+                    &hits,
+                    TimePivot::None,
+                    Sort {
+                        field: Field::MatchPosition,
+                        descending
+                    },
+                    SystemTime::UNIX_EPOCH
+                ),
                 expected
             );
         }

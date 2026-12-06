@@ -138,7 +138,9 @@ pub struct MatchExplanation {
 
 impl MatchExplanation {
     pub fn first_position(&self) -> Option<MatchPosition> {
-        self.components.iter().find_map(|component| component.position)
+        self.components
+            .iter()
+            .find_map(|component| component.position)
     }
 
     pub fn summary(&self) -> String {
@@ -151,7 +153,8 @@ impl MatchExplanation {
                         position.line, position.end_line, position.column, component.detail,
                     ),
                     Some(position) => format!(
-                        "Line {}, column {} — {}", position.line, position.column, component.detail,
+                        "Line {}, column {} — {}",
+                        position.line, position.column, component.detail,
                     ),
                     None => component.detail.clone(),
                 };
@@ -220,7 +223,8 @@ impl FilesystemDiagnostics {
         }
         let remaining = self.remaining();
         if remaining > 0 {
-            writeln!(report, "{remaining} additional errors").expect("writing to String cannot fail");
+            writeln!(report, "{remaining} additional errors")
+                .expect("writing to String cannot fail");
         }
         report
     }
@@ -239,7 +243,8 @@ impl FilesystemDiagnostics {
     fn merge(&mut self, other: &Self) {
         self.count = self.count.saturating_add(other.count);
         let remaining = FILESYSTEM_DIAGNOSTIC_LIMIT.saturating_sub(self.examples.len());
-        self.examples.extend(other.examples.iter().take(remaining).cloned());
+        self.examples
+            .extend(other.examples.iter().take(remaining).cloned());
     }
 }
 
@@ -253,7 +258,12 @@ pub struct IgnoredPathExample {
 
 impl IgnoredPathExample {
     pub(crate) fn rule_location(&self) -> String {
-        let path = self.rule_file.path.to_string_lossy().escape_debug().to_string();
+        let path = self
+            .rule_file
+            .path
+            .to_string_lossy()
+            .escape_debug()
+            .to_string();
         match self.rule_line {
             Some(line) => format!("{path}:{line}"),
             None => path,
@@ -368,8 +378,13 @@ pub struct ProviderRequest {
 
 impl ProviderRequest {
     fn uses_ignore_rules(&self) -> bool {
-        self.git_ignore || self.dot_ignore || self.fd_ignore || self.rg_ignore || self.git_global_ignore
-            || self.git_repository_exclude || !self.custom_ignore_files.is_empty()
+        self.git_ignore
+            || self.dot_ignore
+            || self.fd_ignore
+            || self.rg_ignore
+            || self.git_global_ignore
+            || self.git_repository_exclude
+            || !self.custom_ignore_files.is_empty()
     }
 
     fn cancelled(&self) -> bool {
@@ -378,7 +393,10 @@ impl ProviderRequest {
     }
 
     fn ignore_rules(&self, root: &Path) -> ignore_files::Rules {
-        let global = self.git_global_ignore.then(ignore::gitignore::gitconfig_excludes_path).flatten();
+        let global = self
+            .git_global_ignore
+            .then(ignore::gitignore::gitconfig_excludes_path)
+            .flatten();
         ignore_files::Rules::new(
             root,
             ignore_files::RuleSources {
@@ -406,16 +424,21 @@ impl ProviderRequest {
     }
 
     fn merge_filesystem_errors(&self, errors: &FilesystemDiagnostics) {
-        self.unsearched.set(self.unsearched.get().saturating_add(errors.count));
+        self.unsearched
+            .set(self.unsearched.get().saturating_add(errors.count));
         self.filesystem_errors.borrow_mut().merge(errors);
     }
 
     fn collect_ignore_diagnostics(&self, rules: &mut ignore_files::Rules) {
         let problems = &rules.problems;
-        self.ignored_path_examples.replace(std::mem::take(&mut rules.examples));
-        self.unsearched.set(self.unsearched.get().saturating_add(problems.count));
+        self.ignored_path_examples
+            .replace(std::mem::take(&mut rules.examples));
+        self.unsearched
+            .set(self.unsearched.get().saturating_add(problems.count));
         if let Some(error) = &problems.first {
-            self.ignore_error.borrow_mut().get_or_insert_with(|| error.clone());
+            self.ignore_error
+                .borrow_mut()
+                .get_or_insert_with(|| error.clone());
         }
     }
 

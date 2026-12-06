@@ -176,7 +176,11 @@ pub fn apply_batch_rename_in(
     if context.targets.is_empty() {
         return Err("Nothing selected to rename".into());
     }
-    if let Some(error) = rule.batch_label.as_ref().and_then(crate::rename::BatchLabel::error) {
+    if let Some(error) = rule
+        .batch_label
+        .as_ref()
+        .and_then(crate::rename::BatchLabel::error)
+    {
         return Err(error.into());
     }
     if let Some(error) = crate::rename::name_list_error(rule, context.targets.len()) {
@@ -196,9 +200,15 @@ pub fn apply_batch_rename_in(
             "\"{name}\" is not valid UTF-8 and cannot be batch renamed; rename it on its own first"
         ));
     }
-    if rule.date_stamp.as_ref().is_some_and(|stamp| stamp.source == crate::rename::DateSource::Photographed)
+    if rule
+        .date_stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.source == crate::rename::DateSource::Photographed)
         && context.targets.iter().any(|name| {
-            !context.photo_bindings.get(name).is_some_and(crate::image_metadata::Identity::still_matches)
+            !context
+                .photo_bindings
+                .get(name)
+                .is_some_and(crate::image_metadata::Identity::still_matches)
         })
     {
         return Err("Photo dates are missing or stale; read them again before renaming".into());
@@ -206,10 +216,14 @@ pub fn apply_batch_rename_in(
     if context.camera_counter_needs_metadata(rule) {
         return Err("Read photo metadata to count by camera model".into());
     }
-    if rule.numbering.is_some() && rule.number_by_camera
+    if rule.numbering.is_some()
+        && rule.number_by_camera
         && context.targets.iter().any(|name| {
             context.camera_models.contains_key(name)
-                && !context.photo_bindings.get(name).is_some_and(crate::image_metadata::Identity::still_matches)
+                && !context
+                    .photo_bindings
+                    .get(name)
+                    .is_some_and(crate::image_metadata::Identity::still_matches)
         })
     {
         return Err("Camera models are stale; read photo metadata again before renaming".into());
@@ -234,8 +248,7 @@ pub fn apply_batch_rename_in(
         .any(|p| p.status == crate::rename::PlanStatus::DateUnavailable)
     {
         return Err(
-            "Date format or the chosen timestamps are unavailable; no names were changed"
-                .into(),
+            "Date format or the chosen timestamps are unavailable; no names were changed".into(),
         );
     }
     if plans

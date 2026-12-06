@@ -338,9 +338,13 @@ impl App {
             self.custom_shortcuts.cancel();
             return;
         }
-        if self.ui.tools.treemap.as_ref().is_some_and(|state| {
-            super::treemap_dialog::tree_owns_navigation(ctx, state)
-        }) {
+        if self
+            .ui
+            .tools
+            .treemap
+            .as_ref()
+            .is_some_and(|state| super::treemap_dialog::tree_owns_navigation(ctx, state))
+        {
             self.ui.type_ahead = None;
             self.ui.chord = None;
             self.custom_shortcuts.cancel();
@@ -1294,11 +1298,13 @@ mod tests {
             [Command::GoToTab(7)]
         );
         assert!(presses_for(egui::Key::Num9, egui::Modifiers::ALT).is_empty());
-        assert!(presses_for(
-            egui::Key::Num1,
-            egui::Modifiers::ALT | egui::Modifiers::COMMAND
-        )
-        .is_empty());
+        assert!(
+            presses_for(
+                egui::Key::Num1,
+                egui::Modifiers::ALT | egui::Modifiers::COMMAND
+            )
+            .is_empty()
+        );
         assert_eq!(
             map_keys(&presses_for(egui::Key::Num1, egui::Modifiers::COMMAND)),
             [Command::JumpSlot(1)]
@@ -1333,7 +1339,10 @@ mod tests {
             folder_tab_shortcut_command(commands[0], true),
             Command::OpenFolderTab,
         );
-        assert_eq!(folder_tab_shortcut_command(Command::NewTab, true), Command::NewTab);
+        assert_eq!(
+            folder_tab_shortcut_command(Command::NewTab, true),
+            Command::NewTab
+        );
     }
 
     #[test]

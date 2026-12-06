@@ -72,9 +72,9 @@ pub(crate) struct ResultMaskPreset {
 
 impl ResultMaskPreset {
     pub(crate) fn fits_editor(&self) -> bool {
-        [&self.included, &self.excluded]
-            .into_iter()
-            .all(|text| text.chars().take(RESULT_MASK_TEXT_LIMIT + 1).count() <= RESULT_MASK_TEXT_LIMIT)
+        [&self.included, &self.excluded].into_iter().all(|text| {
+            text.chars().take(RESULT_MASK_TEXT_LIMIT + 1).count() <= RESULT_MASK_TEXT_LIMIT
+        })
     }
 
     pub(super) fn compile_mask_lists(
@@ -84,7 +84,8 @@ impl ResultMaskPreset {
         mode: ResultMaskMode,
     ) -> Result<(Vec<ResultMask>, Vec<ResultMask>), String> {
         let compile = |text: &str, label: &str| {
-            text.lines().enumerate()
+            text.lines()
+                .enumerate()
                 .filter(|(_, line)| !line.is_empty())
                 .map(|(index, line)| {
                     ResultMask::compile(line, case_sensitive, mode)
@@ -116,9 +117,11 @@ impl ResultMask {
             ResultMaskMode::Regex => crate::name_filter::compile_regex(pattern, case_sensitive)
                 .map(Self::Regex)
                 .map_err(|error| error.to_string()),
-            ResultMaskMode::Glob => crate::name_filter::compile_extended_glob(pattern, case_sensitive)
-                .map(Self::Glob)
-                .map_err(|error| error.to_string()),
+            ResultMaskMode::Glob => {
+                crate::name_filter::compile_extended_glob(pattern, case_sensitive)
+                    .map(Self::Glob)
+                    .map_err(|error| error.to_string())
+            }
             ResultMaskMode::Exact => {
                 let literal = format!(r"\A{}\z", regex::escape(pattern));
                 crate::name_filter::compile_regex(&literal, case_sensitive)
@@ -246,11 +249,23 @@ pub(super) fn occurrences_csv<'a>(
 ) -> Option<(String, usize)> {
     use crate::search::SearchLocation;
     let mut writer = csv::Writer::from_writer(Vec::new());
-    writer.write_record([
-        "path", "archive_member", "archive_index", "line", "character_column",
-        "matched_text", "text_clipped", "list_incomplete", "byte_column", "end_line", "end_byte_column",
-        "start_byte_offset", "end_byte_offset",
-    ]).ok()?;
+    writer
+        .write_record([
+            "path",
+            "archive_member",
+            "archive_index",
+            "line",
+            "character_column",
+            "matched_text",
+            "text_clipped",
+            "list_incomplete",
+            "byte_column",
+            "end_line",
+            "end_byte_column",
+            "start_byte_offset",
+            "end_byte_offset",
+        ])
+        .ok()?;
     let mut count = 0;
     for hit in hits {
         let Some(occurrences) = hit.explanation.occurrences.as_deref() else {
@@ -258,19 +273,33 @@ pub(super) fn occurrences_csv<'a>(
         };
         let (path, member, index) = match &hit.location {
             SearchLocation::Native(path) => (path.to_str(), Some(""), None),
-            SearchLocation::ArchiveMember { archive, member, index } => {
-                (archive.to_str(), member.to_str(), Some(*index))
-            }
+            SearchLocation::ArchiveMember {
+                archive,
+                member,
+                index,
+            } => (archive.to_str(), member.to_str(), Some(*index)),
         };
         let (Some(path), Some(member)) = (path, member) else {
             continue;
         };
         for row in &occurrences.rows {
-            writer.serialize((
-                path, member, index, row.line, row.column, &row.text,
-                row.text_clipped, occurrences.incomplete, row.byte_column, row.end_line, row.end_byte_column,
-                row.start_byte_offset, row.end_byte_offset,
-            )).ok()?;
+            writer
+                .serialize((
+                    path,
+                    member,
+                    index,
+                    row.line,
+                    row.column,
+                    &row.text,
+                    row.text_clipped,
+                    occurrences.incomplete,
+                    row.byte_column,
+                    row.end_line,
+                    row.end_byte_column,
+                    row.start_byte_offset,
+                    row.end_byte_offset,
+                ))
+                .ok()?;
             count += 1;
         }
     }
@@ -294,7 +323,9 @@ pub(super) fn match_excerpt(hit: &crate::search::SearchHit) -> Option<String> {
     let context = match_context(hit)?;
     let heading = match &hit.location {
         SearchLocation::Native(path) => visible_controls(&path.to_string_lossy()).into_owned(),
-        SearchLocation::ArchiveMember { archive, member, .. } => format!(
+        SearchLocation::ArchiveMember {
+            archive, member, ..
+        } => format!(
             "{}!/{}",
             visible_controls(&archive.to_string_lossy()),
             visible_controls(&member.to_string_lossy()),
@@ -326,7 +357,10 @@ pub(super) fn result_file_url(path: &std::path::Path) -> Option<String> {
     Some(crate::clipboard::file_url(path))
 }
 
-pub(super) fn result_markdown_link(label: &std::path::Path, target: &std::path::Path) -> Option<String> {
+pub(super) fn result_markdown_link(
+    label: &std::path::Path,
+    target: &std::path::Path,
+) -> Option<String> {
     let label = label.to_string_lossy();
     let label = crate::listing_export::md_escape(&label);
     let url = result_file_url(target)?;
@@ -335,12 +369,18 @@ pub(super) fn result_markdown_link(label: &std::path::Path, target: &std::path::
 
 fn format_result_path_rows(hits: &[&crate::search::SearchHit], urls: bool) -> Option<String> {
     if urls {
-        return hits.iter().map(|hit| result_file_url(hit.reveal_path()))
+        return hits
+            .iter()
+            .map(|hit| result_file_url(hit.reveal_path()))
             .collect::<Option<Vec<_>>>()
             .map(|rows| rows.join("\n"));
     }
     let paths: Vec<_> = hits.iter().map(|hit| hit.entry.path.clone()).collect();
-    Some(crate::clipboard::format(&paths, crate::clipboard::PathStyle::FullPath, None))
+    Some(crate::clipboard::format(
+        &paths,
+        crate::clipboard::PathStyle::FullPath,
+        None,
+    ))
 }
 
 pub(super) fn relative_result_path<'a>(
@@ -769,7 +809,8 @@ impl FindState {
         }
         let locations: std::collections::HashSet<_> = preview.matches.iter().collect();
         let mut seen = std::collections::HashSet::new();
-        self.visible_result_order(clock).into_iter()
+        self.visible_result_order(clock)
+            .into_iter()
             .map(|index| &self.results[index])
             .filter_map(|hit| {
                 let crate::search::SearchLocation::Native(path) = &hit.location else {
@@ -882,7 +923,11 @@ impl FindState {
     }
 
     pub(super) fn copyable_match_location(&self, hit: &crate::search::SearchHit) -> Option<String> {
-        match_location(hit, self.match_location_coordinates, self.match_location_root().ok()?)
+        match_location(
+            hit,
+            self.match_location_coordinates,
+            self.match_location_root().ok()?,
+        )
     }
 
     pub(super) fn nul_match_locations(
@@ -910,7 +955,10 @@ impl FindState {
             #[cfg(unix)]
             let path = path.as_os_str().as_encoded_bytes();
             #[cfg(not(unix))]
-            let path = path.to_str().ok_or("A match path cannot be represented as UTF-8")?.as_bytes();
+            let path = path
+                .to_str()
+                .ok_or("A match path cannot be represented as UTF-8")?
+                .as_bytes();
             if path.contains(&0) {
                 return Err("A match path contains a NUL byte".into());
             }
@@ -920,7 +968,8 @@ impl FindState {
             match match_column(position, self.match_location_coordinates) {
                 Some(column) => writeln!(bytes, "{line}:{column}"),
                 None => writeln!(bytes, "{line}"),
-            }.expect("writing to Vec cannot fail");
+            }
+            .expect("writing to Vec cannot fail");
             count += 1;
         }
         if count == 0 {
@@ -1016,7 +1065,9 @@ impl FindState {
                     self.result_relative_paths_clipboard(clock, selected_only)
                 }
                 FindCopyFormat::ExactNameList => self.result_exact_name_list(clock, selected_only),
-                FindCopyFormat::CustomTemplate => self.formatted_results(clock, selected_only, false),
+                FindCopyFormat::CustomTemplate => {
+                    self.formatted_results(clock, selected_only, false)
+                }
                 _ => self.result_json(clock, selected_only),
             };
             match result {
@@ -1033,9 +1084,15 @@ impl FindState {
                 self.visible_result_paths_clipboard(clock)
             };
             if result.is_none()
-                && matches!(self.result_copy_format, FindCopyFormat::MatchLocations | FindCopyFormat::VimQuickfix | FindCopyFormat::MatchDetailsCsv)
+                && matches!(
+                    self.result_copy_format,
+                    FindCopyFormat::MatchLocations
+                        | FindCopyFormat::VimQuickfix
+                        | FindCopyFormat::MatchDetailsCsv
+                )
             {
-                self.result_action_error = Some("No exportable match locations in these results".into());
+                self.result_action_error =
+                    Some("No exportable match locations in these results".into());
             }
             if result.is_none() && self.result_copy_format == FindCopyFormat::MatchOccurrencesCsv {
                 self.result_action_error = Some("No exportable occurrences. Enable List literal and regex matches and run the search.".into());
@@ -1044,7 +1101,12 @@ impl FindState {
                 self.result_action_error = Some("No match excerpts in these results".into());
             }
             if result.is_none()
-                && matches!(self.result_copy_format, FindCopyFormat::MatchText | FindCopyFormat::UniqueMatchText | FindCopyFormat::MatchTextCounts)
+                && matches!(
+                    self.result_copy_format,
+                    FindCopyFormat::MatchText
+                        | FindCopyFormat::UniqueMatchText
+                        | FindCopyFormat::MatchTextCounts
+                )
             {
                 self.result_action_error = Some("No retained matched text in these results".into());
             }
@@ -1057,7 +1119,9 @@ impl FindState {
         selected_only: bool,
         nul_terminated: bool,
     ) -> Result<Option<(String, usize)>, String> {
-        let rows = self.visible_result_order(clock).into_iter()
+        let rows = self
+            .visible_result_order(clock)
+            .into_iter()
             .map(|index| &self.results[index])
             .filter(|hit| !selected_only || self.selected_results.contains(&hit.location))
             .map(super::result_template::Row::from);
@@ -1066,7 +1130,9 @@ impl FindState {
     }
 
     pub(super) fn result_template_example(&self) -> Result<Option<String>, String> {
-        let row = self.results.iter()
+        let row = self
+            .results
+            .iter()
             .find(|hit| !self.hidden_results.contains(&hit.location))
             .map(super::result_template::Row::from);
         let root = self.last_query.as_ref().map(|(_, _, root)| root.as_path());
@@ -1308,7 +1374,10 @@ impl FindState {
         }
         let text = match self.result_copy_format {
             FindCopyFormat::CustomTemplate => {
-                return self.formatted_results(clock, selected_only, false).ok().flatten();
+                return self
+                    .formatted_results(clock, selected_only, false)
+                    .ok()
+                    .flatten();
             }
             FindCopyFormat::ExactNameList => {
                 return self
@@ -1350,14 +1419,17 @@ impl FindState {
                         && let Some(occurrences) = &hit.explanation.occurrences
                         && !occurrences.rows.is_empty()
                     {
-                        entries.extend(occurrences.rows.iter().map(|row| QuickfixEntry {
-                            filename,
-                            lnum: row.line,
-                            col: row.byte_column,
-                            end_lnum: (row.end_line > row.line).then_some(row.end_line),
-                            end_col: (row.end_line > row.line || row.end_byte_column > row.byte_column)
-                                .then_some(row.end_byte_column),
-                            text: crate::display_name::truncate_path(&row.text, 160),
+                        entries.extend(occurrences.rows.iter().map(|row| {
+                            QuickfixEntry {
+                                filename,
+                                lnum: row.line,
+                                col: row.byte_column,
+                                end_lnum: (row.end_line > row.line).then_some(row.end_line),
+                                end_col: (row.end_line > row.line
+                                    || row.end_byte_column > row.byte_column)
+                                    .then_some(row.end_byte_column),
+                                text: crate::display_name::truncate_path(&row.text, 160),
+                            }
                         }));
                         continue;
                     }
@@ -1367,10 +1439,13 @@ impl FindState {
                     let Some(filename) = path.to_str() else {
                         continue;
                     };
-                    let text = hit.explanation.first_match_text.as_deref().map_or(
-                        std::borrow::Cow::Borrowed("Search match"),
-                        |text| crate::display_name::truncate_path(text, 160),
-                    );
+                    let text = hit
+                        .explanation
+                        .first_match_text
+                        .as_deref()
+                        .map_or(std::borrow::Cow::Borrowed("Search match"), |text| {
+                            crate::display_name::truncate_path(text, 160)
+                        });
                     entries.push(QuickfixEntry {
                         filename,
                         lnum: position.line,
@@ -1391,27 +1466,50 @@ impl FindState {
             FindCopyFormat::MatchDetailsCsv => {
                 use crate::search::SearchLocation;
                 let mut writer = csv::Writer::from_writer(Vec::new());
-                writer.write_record([
-                    "path", "archive_member", "line", "byte_column",
-                    "end_line", "end_byte_column", "matched_text",
-                ]).ok()?;
+                writer
+                    .write_record([
+                        "path",
+                        "archive_member",
+                        "line",
+                        "byte_column",
+                        "end_line",
+                        "end_byte_column",
+                        "matched_text",
+                    ])
+                    .ok()?;
                 let mut count = 0;
                 for hit in hits {
-                    let Some(position) = hit.explanation.components.iter().find_map(|component| component.position) else {
+                    let Some(position) = hit
+                        .explanation
+                        .components
+                        .iter()
+                        .find_map(|component| component.position)
+                    else {
                         continue;
                     };
                     let (path, member) = match &hit.location {
                         SearchLocation::Native(path) => (path.to_str(), Some("")),
-                        SearchLocation::ArchiveMember { archive, member, .. } => (archive.to_str(), member.to_str()),
+                        SearchLocation::ArchiveMember {
+                            archive, member, ..
+                        } => (archive.to_str(), member.to_str()),
                     };
                     let (Some(path), Some(member)) = (path, member) else {
                         continue;
                     };
-                    writer.serialize((
-                        path, member, position.line, position.byte_column,
-                        position.end_line, position.end_byte_column,
-                        hit.explanation.first_match_text.as_deref().unwrap_or_default(),
-                    )).ok()?;
+                    writer
+                        .serialize((
+                            path,
+                            member,
+                            position.line,
+                            position.byte_column,
+                            position.end_line,
+                            position.end_byte_column,
+                            hit.explanation
+                                .first_match_text
+                                .as_deref()
+                                .unwrap_or_default(),
+                        ))
+                        .ok()?;
                     count += 1;
                 }
                 if count == 0 {
@@ -1422,7 +1520,10 @@ impl FindState {
             FindCopyFormat::MatchTextCounts => {
                 let mut indices = std::collections::HashMap::new();
                 let mut counts: Vec<(&str, usize)> = Vec::new();
-                for text in hits.iter().filter_map(|hit| hit.explanation.first_match_text.as_deref()) {
+                for text in hits
+                    .iter()
+                    .filter_map(|hit| hit.explanation.first_match_text.as_deref())
+                {
                     let index = *indices.entry(text).or_insert_with(|| {
                         counts.push((text, 0));
                         counts.len() - 1
@@ -1444,7 +1545,8 @@ impl FindState {
             FindCopyFormat::MatchText | FindCopyFormat::UniqueMatchText => {
                 let unique = self.result_copy_format == FindCopyFormat::UniqueMatchText;
                 let mut seen = std::collections::HashSet::new();
-                let rows: Vec<_> = hits.into_iter()
+                let rows: Vec<_> = hits
+                    .into_iter()
                     .filter_map(|hit| hit.explanation.first_match_text.as_deref())
                     .filter(|text| !unique || seen.insert(*text))
                     .collect();
@@ -1456,7 +1558,8 @@ impl FindState {
             }
             FindCopyFormat::MatchLocations => {
                 let root = self.match_location_root().ok()?;
-                let rows: Vec<_> = hits.into_iter()
+                let rows: Vec<_> = hits
+                    .into_iter()
                     .filter_map(|hit| match_location(hit, self.match_location_coordinates, root))
                     .collect();
                 return (!rows.is_empty()).then(|| (rows.join("\n"), rows.len()));
@@ -1512,7 +1615,10 @@ impl FindState {
         self.result_selection_anchor = None;
     }
 
-    pub(super) fn invert_visible_result_selection_for(&mut self, target: crate::panel::SelectionTarget) {
+    pub(super) fn invert_visible_result_selection_for(
+        &mut self,
+        target: crate::panel::SelectionTarget,
+    ) {
         self.edit_visible_result_selection_for(target, super::results::GroupSelectionEdit::Invert);
     }
 
@@ -1526,19 +1632,18 @@ impl FindState {
             .results
             .iter()
             .filter(|hit| {
-                !self.hidden_results.contains(&hit.location)
-                    && {
-                        let selected = self.selected_results.contains(&hit.location);
-                        if target.accepts(hit.entry.is_dir) {
-                            match edit {
-                                GroupSelectionEdit::Add => true,
-                                GroupSelectionEdit::Remove => false,
-                                GroupSelectionEdit::Invert => !selected,
-                            }
-                        } else {
-                            selected
+                !self.hidden_results.contains(&hit.location) && {
+                    let selected = self.selected_results.contains(&hit.location);
+                    if target.accepts(hit.entry.is_dir) {
+                        match edit {
+                            GroupSelectionEdit::Add => true,
+                            GroupSelectionEdit::Remove => false,
+                            GroupSelectionEdit::Invert => !selected,
                         }
+                    } else {
+                        selected
                     }
+                }
             })
             .map(|hit| hit.location.clone())
             .collect();
@@ -1598,7 +1703,10 @@ impl FindState {
         self.apply_remembered_result_selection(ResultSelectionSetEdit::Replace)
     }
 
-    pub(super) fn apply_remembered_result_selection(&mut self, edit: ResultSelectionSetEdit) -> bool {
+    pub(super) fn apply_remembered_result_selection(
+        &mut self,
+        edit: ResultSelectionSetEdit,
+    ) -> bool {
         if !self.results_match_current_root() {
             return false;
         }
@@ -1632,8 +1740,12 @@ impl FindState {
         match edit {
             ResultSelectionSetEdit::Replace => self.selected_results = locations,
             ResultSelectionSetEdit::Add => self.selected_results.extend(locations),
-            ResultSelectionSetEdit::Intersect => self.selected_results.retain(|location| locations.contains(location)),
-            ResultSelectionSetEdit::Subtract => self.selected_results.retain(|location| !locations.contains(location)),
+            ResultSelectionSetEdit::Intersect => self
+                .selected_results
+                .retain(|location| locations.contains(location)),
+            ResultSelectionSetEdit::Subtract => self
+                .selected_results
+                .retain(|location| !locations.contains(location)),
         }
         self.result_selection_anchor = None;
         true
@@ -1815,7 +1927,11 @@ impl FindState {
         }
     }
 
-    fn result_mask_text<'a>(&self, hit: &'a crate::search::SearchHit, field: ResultMaskField) -> Option<&'a str> {
+    fn result_mask_text<'a>(
+        &self,
+        hit: &'a crate::search::SearchHit,
+        field: ResultMaskField,
+    ) -> Option<&'a str> {
         match field {
             ResultMaskField::Name => Some(hit.entry.name.as_str()),
             ResultMaskField::MatchedText => hit.explanation.first_match_text.as_deref(),
@@ -1847,10 +1963,17 @@ impl FindState {
                 crate::pathname::parse_local_file_url(line)
                     .map(PathBuf::into_os_string)
                     .map_err(|_| "Enter a valid local file URL")?
-            } else if mode == ResultPathListMode::Mixed && super::name_import::is_relative_list_path(line) {
-                let (_, _, root) = self.last_query.as_ref()
+            } else if mode == ResultPathListMode::Mixed
+                && super::name_import::is_relative_list_path(line)
+            {
+                let (_, _, root) = self
+                    .last_query
+                    .as_ref()
                     .ok_or("Relative paths need results bound to a search folder")?;
-                root.join(line).components().collect::<PathBuf>().into_os_string()
+                root.join(line)
+                    .components()
+                    .collect::<PathBuf>()
+                    .into_os_string()
             } else if relative {
                 let path: PathBuf = std::path::Path::new(line)
                     .components()
@@ -1869,13 +1992,20 @@ impl FindState {
         let mut found = std::collections::HashSet::new();
         let mut matches = Vec::new();
         if !paths.is_empty() {
-            for hit in self.results.iter().filter(|hit| !self.hidden_results.contains(&hit.location)) {
+            for hit in self
+                .results
+                .iter()
+                .filter(|hit| !self.hidden_results.contains(&hit.location))
+            {
                 let path = if relative {
-                    self.result_mask_text(hit, ResultMaskField::RelativePath).map(std::ffi::OsStr::new)
+                    self.result_mask_text(hit, ResultMaskField::RelativePath)
+                        .map(std::ffi::OsStr::new)
                 } else {
                     Some(hit.entry.path.as_os_str())
                 };
-                if let Some(path) = path && paths.contains_key(path) {
+                if let Some(path) = path
+                    && paths.contains_key(path)
+                {
                     found.insert(path);
                     matches.push(hit.location.clone());
                 }
@@ -1883,7 +2013,8 @@ impl FindState {
         }
         Ok(ResultPathListPreview {
             matches,
-            missing_paths: paths.into_iter()
+            missing_paths: paths
+                .into_iter()
                 .filter_map(|(path, line)| (!found.contains(path.as_os_str())).then_some(line))
                 .collect(),
         })
@@ -1911,16 +2042,32 @@ impl FindState {
         self.filter_visible_result_locations(preview.matches.into_iter().collect(), keep_matches)
     }
 
-    pub(super) fn selected_result_mask_text(&self, clock: SystemTime, field: ResultMaskField) -> Result<String, &'static str> {
-        self.selected_result_lines(clock, field, false).map(|(text, _)| text)
+    pub(super) fn selected_result_mask_text(
+        &self,
+        clock: SystemTime,
+        field: ResultMaskField,
+    ) -> Result<String, &'static str> {
+        self.selected_result_lines(clock, field, false)
+            .map(|(text, _)| text)
     }
 
-    pub(super) fn selected_result_path_list(&self, clock: SystemTime, relative: bool) -> Result<(String, usize), &'static str> {
-        let field = if relative { ResultMaskField::RelativePath } else { ResultMaskField::FullPath };
+    pub(super) fn selected_result_path_list(
+        &self,
+        clock: SystemTime,
+        relative: bool,
+    ) -> Result<(String, usize), &'static str> {
+        let field = if relative {
+            ResultMaskField::RelativePath
+        } else {
+            ResultMaskField::FullPath
+        };
         self.selected_result_lines(clock, field, true)
     }
 
-    pub(super) fn selected_result_url_list(&self, clock: SystemTime) -> Result<(String, usize), &'static str> {
+    pub(super) fn selected_result_url_list(
+        &self,
+        clock: SystemTime,
+    ) -> Result<(String, usize), &'static str> {
         let mut output = String::new();
         let mut seen = std::collections::HashSet::new();
         for index in self.visible_result_order(clock) {
@@ -1962,18 +2109,23 @@ impl FindState {
         let mut seen = std::collections::HashSet::new();
         let mut pattern = String::new();
         let mut length = 0;
-        let limit = if for_file { RESULT_PATH_LIST_LIMIT } else { RESULT_MASK_TEXT_LIMIT };
+        let limit = if for_file {
+            RESULT_PATH_LIST_LIMIT
+        } else {
+            RESULT_MASK_TEXT_LIMIT
+        };
         for index in self.visible_result_order(clock) {
             let hit = &self.results[index];
             if !self.selected_results.contains(&hit.location) {
                 continue;
             }
-            let name = self.result_mask_text(hit, field)
-                .ok_or(if field == ResultMaskField::MatchedText {
+            let name = self.result_mask_text(hit, field).ok_or(
+                if field == ResultMaskField::MatchedText {
                     "A selected result has no retained matched text"
                 } else {
                     "A selected path cannot be represented in this mode"
-                })?;
+                },
+            )?;
             if !seen.insert(name) {
                 continue;
             }
@@ -1990,10 +2142,18 @@ impl FindState {
                 }
                 name
             };
-            length += if for_file { name.len() } else { name.chars().count() };
+            length += if for_file {
+                name.len()
+            } else {
+                name.chars().count()
+            };
             length += usize::from(!pattern.is_empty());
             if length > limit {
-                return Err(if for_file { "The selection exceeds the path list's 256 KiB limit" } else { "The selection exceeds the mask editor's 512-character limit" });
+                return Err(if for_file {
+                    "The selection exceeds the path list's 256 KiB limit"
+                } else {
+                    "The selection exceeds the mask editor's 512-character limit"
+                });
             }
             if !pattern.is_empty() {
                 pattern.push('\n');
@@ -2010,12 +2170,12 @@ impl FindState {
         target: crate::panel::SelectionTarget,
         field: ResultMaskField,
     ) -> impl Iterator<Item = &'a crate::search::SearchLocation> {
-        self.results.iter()
+        self.results
+            .iter()
             .filter(move |hit| {
                 target.accepts(hit.entry.is_dir)
                     && !self.hidden_results.contains(&hit.location)
-                    && self.result_mask_text(hit, field)
-                    .is_some_and(|text| {
+                    && self.result_mask_text(hit, field).is_some_and(|text| {
                         (masks.is_empty() || masks.iter().any(|mask| mask.is_match(text)))
                             && !exclusions.iter().any(|mask| mask.is_match(text))
                             && !(masks.is_empty() && exclusions.is_empty())
@@ -2033,7 +2193,10 @@ impl FindState {
             return Err("Relative masks need results bound to a search folder".into());
         }
         let (included, excluded) = ResultMaskPreset::compile_mask_lists(
-            &preset.included, &preset.excluded, preset.case_sensitive, preset.mode,
+            &preset.included,
+            &preset.excluded,
+            preset.case_sensitive,
+            preset.mode,
         )?;
         if included.is_empty() && excluded.is_empty() {
             return Err("The preset contains no masks".into());
@@ -2041,13 +2204,22 @@ impl FindState {
         match action {
             ResultMaskPresetAction::EditSelection(edit) => {
                 self.edit_result_selection_by_mask(
-                    &included, &excluded, preset.target, preset.field, edit,
+                    &included,
+                    &excluded,
+                    preset.target,
+                    preset.field,
+                    edit,
                 );
             }
             ResultMaskPresetAction::FilterResults { keep_matches } => {
                 if self.hide_results_by_mask(
-                    &included, &excluded, preset.target, preset.field, keep_matches,
-                ) == 0 {
+                    &included,
+                    &excluded,
+                    preset.target,
+                    preset.field,
+                    keep_matches,
+                ) == 0
+                {
                     return Err("No visible results would be hidden by this preset".into());
                 }
             }
@@ -2128,14 +2300,22 @@ impl FindState {
         locations: &std::collections::HashSet<&crate::search::SearchLocation>,
         clock: SystemTime,
     ) -> Vec<usize> {
-        self.visible_result_order(clock).into_iter().enumerate()
-            .filter_map(|(row, index)| locations.contains(&self.results[index].location).then_some(row))
+        self.visible_result_order(clock)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, index)| {
+                locations
+                    .contains(&self.results[index].location)
+                    .then_some(row)
+            })
             .collect()
     }
 
     fn jump_to_result_match_row(&mut self, rows: &[usize], forward: bool) -> bool {
         let target = if forward {
-            let index = self.highlighted_result.map_or(0, |current| rows.partition_point(|&row| row <= current));
+            let index = self
+                .highlighted_result
+                .map_or(0, |current| rows.partition_point(|&row| row <= current));
             rows.get(index).or_else(|| rows.first())
         } else {
             self.highlighted_result
@@ -2456,15 +2636,21 @@ impl FindState {
 
     pub(super) fn applied_preview_read_options(&self) -> Option<crate::search_text::ReadOptions> {
         let (expression, mode, _) = self.last_query.as_ref()?;
-        let options = crate::query::Query::parse(expression, *mode).ok()?.content_read_options();
+        let options = crate::query::Query::parse(expression, *mode)
+            .ok()?
+            .content_read_options();
         (options != crate::search_text::ReadOptions::default()).then_some(options)
     }
 
-    pub(super) fn set_search_encoding(&mut self, encoding: crate::search_text::SearchEncoding) -> bool {
+    pub(super) fn set_search_encoding(
+        &mut self,
+        encoding: crate::search_text::SearchEncoding,
+    ) -> bool {
         use crate::query::Predicate;
         self.replace_search_condition(
             |predicate| matches!(predicate, Predicate::SearchEncoding(_)),
-            (encoding != crate::search_text::SearchEncoding::Auto).then_some(Predicate::SearchEncoding(encoding)),
+            (encoding != crate::search_text::SearchEncoding::Auto)
+                .then_some(Predicate::SearchEncoding(encoding)),
         )
     }
 
@@ -2487,7 +2673,14 @@ impl FindState {
     pub(super) fn set_match_context(&mut self, count: usize) -> bool {
         use crate::query::Predicate;
         self.replace_search_condition(
-            |predicate| matches!(predicate, Predicate::MatchContext(_) | Predicate::MatchContextBefore(_) | Predicate::MatchContextAfter(_)),
+            |predicate| {
+                matches!(
+                    predicate,
+                    Predicate::MatchContext(_)
+                        | Predicate::MatchContextBefore(_)
+                        | Predicate::MatchContextAfter(_)
+                )
+            },
             Some(Predicate::MatchContext(count)),
         )
     }
@@ -2522,7 +2715,12 @@ impl FindState {
     pub(super) fn set_search_ignore(&mut self, condition: Option<crate::query::Predicate>) -> bool {
         use crate::query::Predicate;
         self.replace_search_condition(
-            |predicate| matches!(predicate, Predicate::GitIgnore(_) | Predicate::IgnoreFiles(_)),
+            |predicate| {
+                matches!(
+                    predicate,
+                    Predicate::GitIgnore(_) | Predicate::IgnoreFiles(_)
+                )
+            },
             condition,
         )
     }
@@ -2601,22 +2799,37 @@ impl FindState {
 
     pub(super) fn custom_ignore_files_text(&self) -> Result<String, String> {
         let query = self.build_query().map_err(|error| error.to_string())?;
-        Ok(query.predicates.iter().filter_map(|predicate| match predicate {
-            crate::query::Predicate::IgnoreFile(path) => Some(path.as_str()),
-            _ => None,
-        }).collect::<Vec<_>>().join("\n"))
+        Ok(query
+            .predicates
+            .iter()
+            .filter_map(|predicate| match predicate {
+                crate::query::Predicate::IgnoreFile(path) => Some(path.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     pub(super) fn set_custom_ignore_files(&mut self, text: &str) -> Result<bool, String> {
         use crate::query::Predicate;
 
         let mut query = self.build_query().map_err(|error| error.to_string())?;
-        let paths: Vec<_> = text.lines().filter(|path| !path.is_empty())
-            .map(|path| Predicate::IgnoreFile(path.to_owned())).collect();
-        if query.predicates.iter().filter(|p| matches!(p, Predicate::IgnoreFile(_))).eq(&paths) {
+        let paths: Vec<_> = text
+            .lines()
+            .filter(|path| !path.is_empty())
+            .map(|path| Predicate::IgnoreFile(path.to_owned()))
+            .collect();
+        if query
+            .predicates
+            .iter()
+            .filter(|p| matches!(p, Predicate::IgnoreFile(_)))
+            .eq(&paths)
+        {
             return Ok(false);
         }
-        query.predicates.retain(|predicate| !matches!(predicate, Predicate::IgnoreFile(_)));
+        query
+            .predicates
+            .retain(|predicate| !matches!(predicate, Predicate::IgnoreFile(_)));
         query.predicates.extend(paths);
         query.validate().map_err(|error| error.to_string())?;
         self.expression = query.to_expression();
@@ -2787,12 +3000,15 @@ impl FindState {
         use crate::query::Predicate;
 
         let query = self.build_query().map_err(|error| error.to_string())?;
-        Ok(query.predicates.iter().filter_map(|predicate| {
-            match predicate {
+        Ok(query
+            .predicates
+            .iter()
+            .filter_map(|predicate| match predicate {
                 Predicate::ExcludeMarkedDir(name) => Some(name.as_str()),
                 _ => None,
-            }
-        }).collect::<Vec<_>>().join("\n"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     pub(super) fn set_folder_markers(&mut self, text: &str) -> Result<bool, String> {
@@ -2800,16 +3016,22 @@ impl FindState {
 
         let mut query = self.build_query().map_err(|error| error.to_string())?;
         let mut seen = std::collections::HashSet::new();
-        let markers: Vec<_> = text.lines()
+        let markers: Vec<_> = text
+            .lines()
             .filter(|name| !name.is_empty() && seen.insert(*name))
             .map(|name| Predicate::ExcludeMarkedDir(name.to_owned()))
             .collect();
-        if query.predicates.iter().filter(|predicate| {
-            matches!(predicate, Predicate::ExcludeMarkedDir(_))
-        }).eq(markers.iter()) {
+        if query
+            .predicates
+            .iter()
+            .filter(|predicate| matches!(predicate, Predicate::ExcludeMarkedDir(_)))
+            .eq(markers.iter())
+        {
             return Ok(false);
         }
-        query.predicates.retain(|predicate| !matches!(predicate, Predicate::ExcludeMarkedDir(_)));
+        query
+            .predicates
+            .retain(|predicate| !matches!(predicate, Predicate::ExcludeMarkedDir(_)));
         query.predicates.extend(markers);
         query.validate().map_err(|error| error.to_string())?;
         self.expression = query.to_expression();
@@ -2817,14 +3039,24 @@ impl FindState {
         Ok(true)
     }
 
-    pub(super) fn path_mask_fields(&self, ignore_case: bool, full: bool) -> Result<(String, String), String> {
+    pub(super) fn path_mask_fields(
+        &self,
+        ignore_case: bool,
+        full: bool,
+    ) -> Result<(String, String), String> {
         use crate::query::Predicate;
 
         let query = self.build_query().map_err(|error| error.to_string())?;
         let mut include = Vec::new();
         let mut exclude = Vec::new();
         for predicate in &query.predicates {
-            let Predicate::PathGlob { pattern, exclude: negative, ignore_case: folded, full: absolute } = predicate else {
+            let Predicate::PathGlob {
+                pattern,
+                exclude: negative,
+                ignore_case: folded,
+                full: absolute,
+            } = predicate
+            else {
                 continue;
             };
             if *folded != ignore_case || *absolute != full {
@@ -2857,11 +3089,16 @@ impl FindState {
         let mut query = self.build_query().map_err(|error| error.to_string())?;
         query.predicates.retain(|predicate| !matches!(predicate, Predicate::PathGlob { ignore_case: folded, full: absolute, .. } if *folded == ignore_case && *absolute == full));
         for (text, exclude) in [(include, false), (exclude, true)] {
-            query.predicates.extend(
-                text.lines()
-                    .filter(|line| !line.is_empty())
-                    .map(|line| Predicate::PathGlob { pattern: line.to_owned(), exclude, ignore_case, full }),
-            );
+            query
+                .predicates
+                .extend(text.lines().filter(|line| !line.is_empty()).map(|line| {
+                    Predicate::PathGlob {
+                        pattern: line.to_owned(),
+                        exclude,
+                        ignore_case,
+                        full,
+                    }
+                }));
         }
         query.validate().map_err(|error| error.to_string())?;
         let expression = query.to_expression();
@@ -2976,13 +3213,19 @@ impl FindState {
     fn exact_search_path_values(query: &crate::query::Query, exclude: bool) -> Vec<&str> {
         use crate::query::Predicate;
 
-        query.predicates.iter().flat_map(|predicate| match predicate {
-            Predicate::PathExactAny(paths) if !exclude => paths.as_slice(),
-            Predicate::PathExact { path, exclude: negative } if *negative == exclude => {
-                std::slice::from_ref(path)
-            }
-            _ => &[],
-        }).map(String::as_str).collect()
+        query
+            .predicates
+            .iter()
+            .flat_map(|predicate| match predicate {
+                Predicate::PathExactAny(paths) if !exclude => paths.as_slice(),
+                Predicate::PathExact {
+                    path,
+                    exclude: negative,
+                } if *negative == exclude => std::slice::from_ref(path),
+                _ => &[],
+            })
+            .map(String::as_str)
+            .collect()
     }
 
     pub(super) fn set_exact_search_paths_text(
@@ -2993,12 +3236,18 @@ impl FindState {
         if input.len() > crate::query::MAX_ALTERNATIVE_BYTES {
             return Err("Exact path lists are limited to 64 KiB".into());
         }
-        let paths: std::collections::BTreeSet<String> = input.lines()
-            .filter(|path| !path.is_empty()).map(str::to_owned).collect();
+        let paths: std::collections::BTreeSet<String> = input
+            .lines()
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect();
         let query = self.build_query().map_err(|error| error.to_string())?;
         let current = Self::exact_search_path_values(&query, exclude);
-        if current.into_iter().collect::<std::collections::BTreeSet<_>>()
-            .into_iter().eq(paths.iter().map(String::as_str))
+        if current
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .eq(paths.iter().map(String::as_str))
         {
             return Ok(false);
         }
@@ -3011,8 +3260,10 @@ impl FindState {
             self.selected_results.contains(&hit.location)
                 && !self.hidden_results.contains(&hit.location)
         }) {
-            paths.insert(self.result_exact_path(&hit.location)
-                .ok_or("A selected result has no exact path in the current search folder")?);
+            paths.insert(
+                self.result_exact_path(&hit.location)
+                    .ok_or("A selected result has no exact path in the current search folder")?,
+            );
             if paths.len() > crate::query::MAX_ALTERNATIVE_TERMS {
                 return Err("Select results with at most 64 distinct paths".into());
             }
@@ -3022,7 +3273,11 @@ impl FindState {
         }
         let query = self.build_query().map_err(|error| error.to_string())?;
         if exclude {
-            paths.extend(Self::exact_search_path_values(&query, true).into_iter().map(str::to_owned));
+            paths.extend(
+                Self::exact_search_path_values(&query, true)
+                    .into_iter()
+                    .map(str::to_owned),
+            );
         }
         self.replace_exact_search_paths(query, paths, exclude)
     }
@@ -3042,16 +3297,22 @@ impl FindState {
         }
         query.predicates.retain(|predicate| match predicate {
             Predicate::PathExactAny(_) => exclude,
-            Predicate::PathExact { exclude: negative, .. } => *negative != exclude,
+            Predicate::PathExact {
+                exclude: negative, ..
+            } => *negative != exclude,
             _ => true,
         });
         if exclude {
-            query.predicates.extend(paths.into_iter().map(|path| Predicate::PathExact {
-                path,
-                exclude: true,
-            }));
+            query
+                .predicates
+                .extend(paths.into_iter().map(|path| Predicate::PathExact {
+                    path,
+                    exclude: true,
+                }));
         } else if !paths.is_empty() {
-            query.predicates.push(Predicate::PathExactAny(paths.into_iter().collect()));
+            query
+                .predicates
+                .push(Predicate::PathExactAny(paths.into_iter().collect()));
         }
         query.validate().map_err(|error| error.to_string())?;
         let expression = query.to_expression();

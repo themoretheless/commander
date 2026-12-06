@@ -168,8 +168,17 @@ pub fn json_for_shown_groups(state: &DupState, order: &[usize]) -> Result<String
             modified_before: state.result_limits.modified_before.trim(),
             scanned_groups: state.groups.len(),
             trash_plan: state.result_limits.plan.report_key(),
-            folder: state.result_limits.folder.as_ref().map(|(folder, _)| path(folder)).transpose()?,
-            include_subfolders: state.result_limits.folder.as_ref().map(|(_, recursive)| *recursive),
+            folder: state
+                .result_limits
+                .folder
+                .as_ref()
+                .map(|(folder, _)| path(folder))
+                .transpose()?,
+            include_subfolders: state
+                .result_limits
+                .folder
+                .as_ref()
+                .map(|(_, recursive)| *recursive),
         }),
     )
 }
@@ -190,7 +199,10 @@ fn render_json(
         }
         crate::dedup::validate_group_order(state.groups.len(), order)?;
     }
-    if order.iter().all(|&index| state.groups[index].files.is_empty()) {
+    if order
+        .iter()
+        .all(|&index| state.groups[index].files.is_empty())
+    {
         return Err("No duplicate records to copy".into());
     }
     let mut summary = Summary {
@@ -217,7 +229,9 @@ fn render_json(
         snapshot: "retained_duplicate_scan_proposal",
         context: Context {
             root: path(&state.root)?,
-            excluded_folders: state.excluded_folders.iter()
+            excluded_folders: state
+                .excluded_folders
+                .iter()
                 .map(|folder| path(folder))
                 .collect::<Result<_, _>>()?,
             additional_root: if state.include_other {

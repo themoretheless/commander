@@ -2505,7 +2505,11 @@ fn compressed_tar_limits_and_cancellation_keep_partial_inspection_explicit() {
             visit_tar(
                 &path,
                 kind_of(&path).unwrap(),
-                if needs_content { SearchContent::Text(Default::default()) } else { SearchContent::None },
+                if needs_content {
+                    SearchContent::Text(Default::default())
+                } else {
+                    SearchContent::None
+                },
                 1024,
                 &mut budget,
                 || false,
@@ -2651,7 +2655,11 @@ fn tar_stream_budget_includes_skipped_payloads_and_cancels_between_members() {
         visit_tar(
             &path,
             ArchiveKind::TarGz,
-            if needs_content { SearchContent::Text(Default::default()) } else { SearchContent::None },
+            if needs_content {
+                SearchContent::Text(Default::default())
+            } else {
+                SearchContent::None
+            },
             1024,
             &mut budget,
             || false,

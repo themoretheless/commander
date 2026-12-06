@@ -73,16 +73,21 @@ impl DirectoryPatterns {
         }
         let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
         let mut lines = Vec::new();
-        for (index, line) in input.strip_prefix('\u{feff}').unwrap_or(input).lines().enumerate() {
+        for (index, line) in input
+            .strip_prefix('\u{feff}')
+            .unwrap_or(input)
+            .lines()
+            .enumerate()
+        {
             if line.trim().is_empty() || line.starts_with('#') {
                 continue;
             }
             if lines.len() == 64 {
                 return Err("Use at most 64 folder patterns".into());
             }
-            builder
-                .add_line(None, line)
-                .map_err(|error| format!("Invalid .gitignore rule on line {}: {error}", index + 1))?;
+            builder.add_line(None, line).map_err(|error| {
+                format!("Invalid .gitignore rule on line {}: {error}", index + 1)
+            })?;
             lines.push(line.to_owned());
         }
         Ok(Self {
@@ -102,7 +107,9 @@ impl DirectoryPatterns {
         }
         self.names.is_match(Path::new(name))
             || (!self.paths.is_empty()
-                && path.strip_prefix(root).is_ok_and(|relative| self.paths.is_match(relative)))
+                && path
+                    .strip_prefix(root)
+                    .is_ok_and(|relative| self.paths.is_match(relative)))
     }
 }
 
@@ -134,15 +141,19 @@ impl FileTypes {
     pub fn supports_extension(extension: &str) -> bool {
         !extension.is_empty()
             && extension.len() <= 32
-            && extension.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+')
-            })
+            && extension
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+'))
     }
 
     pub fn parse(include: &str, exclude: &str) -> Result<Self, &'static str> {
         fn parse_extensions(input: &str) -> Result<Arc<[String]>, &'static str> {
             let mut extensions = BTreeSet::new();
-            for item in input.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+            for item in input
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+            {
                 let extension = item.strip_prefix('.').unwrap_or(item);
                 if !FileTypes::supports_extension(extension) {
                     return Err("Enter comma-separated extensions such as mp4, mkv, zip");
@@ -162,7 +173,11 @@ impl FileTypes {
         })
     }
 
-    pub fn with_name_patterns(mut self, include: &str, exclude: &str) -> Result<Self, &'static str> {
+    pub fn with_name_patterns(
+        mut self,
+        include: &str,
+        exclude: &str,
+    ) -> Result<Self, &'static str> {
         fn compile(pattern: &str) -> Result<Option<Arc<regex::bytes::Regex>>, &'static str> {
             if pattern.is_empty() {
                 return Ok(None);
@@ -182,8 +197,14 @@ impl FileTypes {
     }
 
     pub fn name_patterns(&self) -> (Option<&str>, Option<&str>) {
-        (self.include_name.as_deref().map(regex::bytes::Regex::as_str),
-         self.exclude_name.as_deref().map(regex::bytes::Regex::as_str))
+        (
+            self.include_name
+                .as_deref()
+                .map(regex::bytes::Regex::as_str),
+            self.exclude_name
+                .as_deref()
+                .map(regex::bytes::Regex::as_str),
+        )
     }
 
     pub fn only_extension(&self, extension: &str) -> Self {
@@ -202,17 +223,26 @@ impl FileTypes {
         let index = self.exclude.binary_search(&extension).err()?;
         let mut exclude = self.exclude.to_vec();
         exclude.insert(index, extension);
-        Some(Self { exclude: exclude.into(), ..self.clone() })
+        Some(Self {
+            exclude: exclude.into(),
+            ..self.clone()
+        })
     }
 
     pub fn with_logical_size(mut self, minimum: &str, maximum: &str) -> Result<Self, &'static str> {
         fn bound(input: &str) -> Result<Option<u64>, &'static str> {
             let input = input.trim();
-            (!input.is_empty()).then(|| crate::query::parse_bytes(input)).transpose()
+            (!input.is_empty())
+                .then(|| crate::query::parse_bytes(input))
+                .transpose()
         }
         self.min_logical_size = bound(minimum)?;
         self.max_logical_size = bound(maximum)?;
-        if self.min_logical_size.zip(self.max_logical_size).is_some_and(|(min, max)| min > max) {
+        if self
+            .min_logical_size
+            .zip(self.max_logical_size)
+            .is_some_and(|(min, max)| min > max)
+        {
             return Err("Minimum file size must not exceed maximum file size");
         }
         Ok(self)
@@ -224,9 +254,12 @@ impl FileTypes {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.include.is_empty() && self.exclude.is_empty()
-            && self.include_name.is_none() && self.exclude_name.is_none()
-            && self.min_logical_size.is_none() && self.max_logical_size.is_none()
+        self.include.is_empty()
+            && self.exclude.is_empty()
+            && self.include_name.is_none()
+            && self.exclude_name.is_none()
+            && self.min_logical_size.is_none()
+            && self.max_logical_size.is_none()
     }
 
     fn admits(&self, path: &Path) -> bool {
@@ -236,14 +269,24 @@ impl FileTypes {
         let extension = path.extension().map(std::ffi::OsStr::as_encoded_bytes);
         let matches = |list: &[String]| {
             extension.is_some_and(|extension| {
-                list.iter().any(|item| extension.eq_ignore_ascii_case(item.as_bytes()))
+                list.iter()
+                    .any(|item| extension.eq_ignore_ascii_case(item.as_bytes()))
             })
         };
-        let name = path.file_name().map(std::ffi::OsStr::as_encoded_bytes).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(std::ffi::OsStr::as_encoded_bytes)
+            .unwrap_or_default();
         (self.include.is_empty() || matches(&self.include))
             && !matches(&self.exclude)
-            && self.include_name.as_ref().is_none_or(|regex| regex.is_match(name))
-            && !self.exclude_name.as_ref().is_some_and(|regex| regex.is_match(name))
+            && self
+                .include_name
+                .as_ref()
+                .is_none_or(|regex| regex.is_match(name))
+            && !self
+                .exclude_name
+                .as_ref()
+                .is_some_and(|regex| regex.is_match(name))
     }
 }
 
@@ -256,14 +299,22 @@ pub struct FileAge {
 impl FileAge {
     pub fn parse(minimum: &str, maximum: &str) -> Result<Self, &'static str> {
         let parse = |input: &str| {
-            (!input.trim().is_empty()).then(|| crate::query::parse_age_seconds(input)).transpose()
+            (!input.trim().is_empty())
+                .then(|| crate::query::parse_age_seconds(input))
+                .transpose()
         };
         let minimum_seconds = parse(minimum)?;
         let maximum_seconds = parse(maximum)?;
-        if minimum_seconds.zip(maximum_seconds).is_some_and(|(min, max)| min > max) {
+        if minimum_seconds
+            .zip(maximum_seconds)
+            .is_some_and(|(min, max)| min > max)
+        {
             return Err("Minimum age cannot exceed maximum age");
         }
-        Ok(Self { minimum_seconds, maximum_seconds })
+        Ok(Self {
+            minimum_seconds,
+            maximum_seconds,
+        })
     }
 
     pub fn is_empty(self) -> bool {
@@ -273,8 +324,11 @@ impl FileAge {
     fn matches(self, reference: SystemTime, modified: SystemTime) -> bool {
         match reference.duration_since(modified) {
             Ok(age) => {
-                self.minimum_seconds.is_none_or(|min| age >= Duration::from_secs(min))
-                    && self.maximum_seconds.is_none_or(|max| age <= Duration::from_secs(max))
+                self.minimum_seconds
+                    .is_none_or(|min| age >= Duration::from_secs(min))
+                    && self
+                        .maximum_seconds
+                        .is_none_or(|max| age <= Duration::from_secs(max))
             }
             Err(_) => self.minimum_seconds.is_none(),
         }
@@ -379,7 +433,13 @@ pub struct ExtensionTotal {
 }
 
 impl ExtensionTotal {
-    fn add(&mut self, files: usize, value: u64, measurement: Measurement, modified: Option<SystemTime>) {
+    fn add(
+        &mut self,
+        files: usize,
+        value: u64,
+        measurement: Measurement,
+        modified: Option<SystemTime>,
+    ) {
         self.latest_modified = self.latest_modified.max(modified);
         self.files = self.files.saturating_add(files);
         self.measurement.add(&mut self.value, value, measurement);
@@ -403,7 +463,9 @@ pub enum ExtensionSort {
 
 impl ExtensionUsage {
     pub fn known_total(&self) -> Option<u64> {
-        self.groups.iter().map(|(_, total)| total)
+        self.groups
+            .iter()
+            .map(|(_, total)| total)
             .chain(std::iter::once(&self.other))
             .try_fold(0u64, |sum, total| {
                 if total.measurement.overflowed {
@@ -424,17 +486,24 @@ impl ExtensionUsage {
             }),
             ExtensionSort::Name => groups.sort_unstable_by(|(a, _), (b, _)| a.cmp(b)),
             ExtensionSort::Newest => groups.sort_unstable_by(|(a_key, a), (b_key, b)| {
-                b.latest_modified.cmp(&a.latest_modified).then_with(|| a_key.cmp(b_key))
+                b.latest_modified
+                    .cmp(&a.latest_modified)
+                    .then_with(|| a_key.cmp(b_key))
             }),
         }
-        groups.into_iter().map(|(extension, total)| (Some(extension.as_str()), total))
+        groups
+            .into_iter()
+            .map(|(extension, total)| (Some(extension.as_str()), total))
             .chain((self.other.files > 0).then_some((None, &self.other)))
             .filter(|(extension, _)| {
-                query.is_empty() || match extension {
-                    Some("") => "no extension".contains(&query),
-                    Some(extension) => extension.contains(query.strip_prefix('.').unwrap_or(&query)),
-                    None => "other extensions".contains(&query),
-                }
+                query.is_empty()
+                    || match extension {
+                        Some("") => "no extension".contains(&query),
+                        Some(extension) => {
+                            extension.contains(query.strip_prefix('.').unwrap_or(&query))
+                        }
+                        None => "other extensions".contains(&query),
+                    }
             })
             .collect()
     }
@@ -449,7 +518,13 @@ struct ExtensionScan {
 }
 
 impl ExtensionScan {
-    fn observe(&mut self, path: &Path, value: u64, measurement: Measurement, modified: Option<SystemTime>) {
+    fn observe(
+        &mut self,
+        path: &Path,
+        value: u64,
+        measurement: Measurement,
+        modified: Option<SystemTime>,
+    ) {
         self.changed = true;
         let extension = match path.extension() {
             None => "",
@@ -472,12 +547,21 @@ impl ExtensionScan {
         }
         if self.groups.len() == EXTENSION_CAP {
             // Retain a stable set regardless of directory traversal order.
-            if self.groups.last_key_value().is_some_and(|(last, _)| last.as_str() <= key.as_ref()) {
+            if self
+                .groups
+                .last_key_value()
+                .is_some_and(|(last, _)| last.as_str() <= key.as_ref())
+            {
                 self.other.add(1, value, measurement, modified);
                 return;
             }
             if let Some((_, evicted)) = self.groups.pop_last() {
-                self.other.add(evicted.files, evicted.value, evicted.measurement, evicted.latest_modified);
+                self.other.add(
+                    evicted.files,
+                    evicted.value,
+                    evicted.measurement,
+                    evicted.latest_modified,
+                );
             }
         }
         let mut total = ExtensionTotal::default();
@@ -486,15 +570,19 @@ impl ExtensionScan {
     }
 
     fn take_preview(&mut self, now: Instant) -> Option<ExtensionUsage> {
-        if !self.changed || self.last_preview.is_some_and(|last| {
-            now.duration_since(last) < EXTENSION_PREVIEW_INTERVAL
-        }) {
+        if !self.changed
+            || self
+                .last_preview
+                .is_some_and(|last| now.duration_since(last) < EXTENSION_PREVIEW_INTERVAL)
+        {
             return None;
         }
         self.last_preview = Some(now);
         self.changed = false;
         Some(Self::sorted(
-            self.groups.iter().map(|(key, total)| (key.clone(), total.clone())),
+            self.groups
+                .iter()
+                .map(|(key, total)| (key.clone(), total.clone())),
             self.other.clone(),
         ))
     }
@@ -508,9 +596,8 @@ impl ExtensionScan {
         other: ExtensionTotal,
     ) -> ExtensionUsage {
         let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_by(|(a_key, a), (b_key, b)| {
-            b.value.cmp(&a.value).then_with(|| a_key.cmp(b_key))
-        });
+        groups
+            .sort_by(|(a_key, a), (b_key, b)| b.value.cmp(&a.value).then_with(|| a_key.cmp(b_key)));
         ExtensionUsage { groups, other }
     }
 }
@@ -581,7 +668,13 @@ pub fn spawn_scoped(
 }
 #[cfg(test)]
 fn spawn_with_cap(root: PathBuf, node_cap: usize, notify: Notify) -> OverviewRun {
-    spawn_metric_with_cap(root, Metric::Logical, ScanScope::default(), node_cap, notify)
+    spawn_metric_with_cap(
+        root,
+        Metric::Logical,
+        ScanScope::default(),
+        node_cap,
+        notify,
+    )
 }
 fn spawn_metric_with_cap(
     root: PathBuf,
@@ -657,7 +750,10 @@ impl BuildMarkers {
 
 /// Materialize a directory before descending so the traversal stack does not
 /// retain one open directory descriptor per level.
-fn drain_directory(path: &Path, cancelled: &AtomicBool) -> io::Result<(Vec<DirEntry>, bool, BuildMarkers)> {
+fn drain_directory(
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> io::Result<(Vec<DirEntry>, bool, BuildMarkers)> {
     let mut entries = Vec::new();
     let mut had_read_error = false;
     let mut build_markers = BuildMarkers::default();
@@ -749,7 +845,13 @@ impl TopLevelSet {
         self.push_entry(entry, bytes, measurement, false);
     }
 
-    fn push_entry(&mut self, entry: FileEntry, bytes: u64, measurement: Measurement, symlink: bool) {
+    fn push_entry(
+        &mut self,
+        entry: FileEntry,
+        bytes: u64,
+        measurement: Measurement,
+        symlink: bool,
+    ) {
         let candidate = Reverse(TopLevelItem {
             symlink,
             entry,
@@ -777,7 +879,10 @@ impl TopLevelSet {
             .iter()
             .map(|item| (item.0.entry.path.clone(), item.0.measurement))
             .collect();
-        let link_targets = self.items.iter().filter(|item| item.0.symlink)
+        let link_targets = self
+            .items
+            .iter()
+            .filter(|item| item.0.symlink)
             .map(|item| {
                 let entry = &item.0.entry;
                 let target = fs::read_link(&entry.path).ok().filter(|_| {
@@ -788,7 +893,8 @@ impl TopLevelSet {
                         .is_ok_and(|current| expected.same_shallow_binding(&current))
                 });
                 (entry.path.clone(), target)
-            }).collect();
+            })
+            .collect();
         let mut items: Vec<_> = self
             .items
             .into_iter()
@@ -808,7 +914,11 @@ pub struct RankedFile {
 
 impl RankedFile {
     pub(crate) fn new(path: PathBuf, bytes: u64, modified: Option<SystemTime>) -> Self {
-        Self { path, bytes, modified }
+        Self {
+            path,
+            bytes,
+            modified,
+        }
     }
 
     pub fn bytes(&self) -> u64 {
@@ -822,10 +932,20 @@ pub fn matching_ranked_files<'a>(
     query: &str,
 ) -> Vec<(usize, &'a RankedFile)> {
     let query = query.trim().to_lowercase();
-    files.iter().enumerate().filter(|(_, file)| {
-        query.is_empty() || file.path.strip_prefix(root).unwrap_or(&file.path)
-            .to_string_lossy().to_lowercase().contains(&query)
-    }).collect()
+    files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| {
+            query.is_empty()
+                || file
+                    .path
+                    .strip_prefix(root)
+                    .unwrap_or(&file.path)
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(&query)
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -870,8 +990,13 @@ impl<const SMALLEST: bool> FileRanking<SMALLEST> {
         Self::preview(self.items, self.truncated)
     }
 
-    fn preview(items: BinaryHeap<(u64, PathBuf, Option<SystemTime>)>, truncated: bool) -> RankedFilesPreview {
-        let files = items.into_sorted_vec().into_iter()
+    fn preview(
+        items: BinaryHeap<(u64, PathBuf, Option<SystemTime>)>,
+        truncated: bool,
+    ) -> RankedFilesPreview {
+        let files = items
+            .into_sorted_vec()
+            .into_iter()
             .map(|(rank, path, modified)| RankedFile::new(path, Self::rank(rank), modified))
             .collect();
         RankedFilesPreview { files, truncated }
@@ -985,7 +1110,8 @@ fn run_worker(
     state.progress.age_reference = (!file_age.is_empty()).then_some(age_reference);
     state.progress.exclusion_patterns = patterns.lines.clone();
     state.progress.gitignore_patterns = patterns.uses_gitignore();
-    let Ok((root_entries, root_read_error, root_markers)) = drain_directory(&root, &cancelled) else {
+    let Ok((root_entries, root_read_error, root_markers)) = drain_directory(&root, &cancelled)
+    else {
         state.inaccessible(root.clone(), true);
         finish(
             root,
@@ -1062,7 +1188,9 @@ fn run_worker(
                     let name = dir_entry.file_name();
                     let skipped = if state.progress.excluded_directories.contains(&path) {
                         Some(&mut state.progress.skipped_excluded_directories)
-                    } else if skip_hidden_directories && name.as_encoded_bytes().first() == Some(&b'.') {
+                    } else if skip_hidden_directories
+                        && name.as_encoded_bytes().first() == Some(&b'.')
+                    {
                         Some(&mut state.progress.skipped_hidden_directories)
                     } else if patterns.matches(&root, &path, &name) {
                         Some(&mut state.progress.skipped_pattern_directories)
@@ -1078,23 +1206,27 @@ fn run_worker(
                     }
                 }
                 if !file_type.is_dir() && state.progress.excluded_files.contains(&path) {
-                    state.progress.skipped_excluded_files = state.progress.skipped_excluded_files.saturating_add(1);
+                    state.progress.skipped_excluded_files =
+                        state.progress.skipped_excluded_files.saturating_add(1);
                     if !state.send_progress(&sender, &notify) {
                         return;
                     }
                     continue;
                 }
-                if !file_type.is_dir() && skip_hidden_files
+                if !file_type.is_dir()
+                    && skip_hidden_files
                     && dir_entry.file_name().as_encoded_bytes().first() == Some(&b'.')
                 {
-                    state.progress.skipped_hidden_files = state.progress.skipped_hidden_files.saturating_add(1);
+                    state.progress.skipped_hidden_files =
+                        state.progress.skipped_hidden_files.saturating_add(1);
                     if !state.send_progress(&sender, &notify) {
                         return;
                     }
                     continue;
                 }
                 if !file_type.is_dir() && !state.progress.file_types.admits(&path) {
-                    state.progress.skipped_file_types = state.progress.skipped_file_types.saturating_add(1);
+                    state.progress.skipped_file_types =
+                        state.progress.skipped_file_types.saturating_add(1);
                     if !state.send_progress(&sender, &notify) {
                         return;
                     }
@@ -1115,7 +1247,8 @@ fn run_worker(
                         entry.modified = None;
                     }
                     if skip_mount(cross_filesystems, root_device, metadata.as_ref()) {
-                        state.progress.skipped_mounts = state.progress.skipped_mounts.saturating_add(1);
+                        state.progress.skipped_mounts =
+                            state.progress.skipped_mounts.saturating_add(1);
                         // Another mount (e.g. /proc or a network share under
                         // the scanned root): list it, but do not walk into it.
                         let node = RawNode {
@@ -1149,7 +1282,9 @@ fn run_worker(
                     match drain_directory(&path, &cancelled) {
                         Ok((entries, had_read_error, build_markers)) => {
                             if state.build_directories.len() < node_cap
-                                && stack.last().is_some_and(|parent| parent.build_markers.matches(&path))
+                                && stack
+                                    .last()
+                                    .is_some_and(|parent| parent.build_markers.matches(&path))
                             {
                                 state.build_directories.insert(path.clone());
                             }
@@ -1234,7 +1369,8 @@ fn run_worker(
                         continue;
                     };
                     if !state.progress.file_types.admits_size(metadata.len()) {
-                        state.progress.skipped_file_size = state.progress.skipped_file_size.saturating_add(1);
+                        state.progress.skipped_file_size =
+                            state.progress.skipped_file_size.saturating_add(1);
                         if !state.send_progress(&sender, &notify) {
                             return;
                         }
@@ -1267,20 +1403,29 @@ fn run_worker(
                     }
                     state.progress.entries = state.progress.entries.saturating_add(1);
                     // Count byte measurements once per identity unless aliases are requested.
-                    let additional_link = metric != Metric::FileCount
-                        && !first_link(&mut seen_links, &metadata);
-                    let include_measurement = !additional_link || state.progress.count_hard_link_aliases;
+                    let additional_link =
+                        metric != Metric::FileCount && !first_link(&mut seen_links, &metadata);
+                    let include_measurement =
+                        !additional_link || state.progress.count_hard_link_aliases;
                     let measured = metric.observe(&metadata);
                     if additional_link {
-                        state.progress.hard_link_aliases = state.progress.hard_link_aliases.saturating_add(1);
-                        let (bytes, measurement) = measured.map_or((0, Measurement::unknown()), |bytes| {
-                            (bytes, Measurement::default())
-                        });
+                        state.progress.hard_link_aliases =
+                            state.progress.hard_link_aliases.saturating_add(1);
+                        let (bytes, measurement) = measured
+                            .map_or((0, Measurement::unknown()), |bytes| {
+                                (bytes, Measurement::default())
+                            });
                         state.progress.hard_link_alias_measurement.add(
-                            &mut state.progress.hard_link_alias_bytes, bytes, measurement,
+                            &mut state.progress.hard_link_alias_bytes,
+                            bytes,
+                            measurement,
                         );
                     }
-                    let observation = if include_measurement { measured } else { Some(0) };
+                    let observation = if include_measurement {
+                        measured
+                    } else {
+                        Some(0)
+                    };
                     if metric != Metric::FileCount
                         && include_measurement
                         && metadata.is_file()
@@ -1294,7 +1439,9 @@ fn run_worker(
                             (bytes, Measurement::default())
                         });
                     state.progress.files = state.progress.files.saturating_add(1);
-                    state.extensions.observe(&path, bytes, measurement, timestamp);
+                    state
+                        .extensions
+                        .observe(&path, bytes, measurement, timestamp);
                     state.progress.latest_modified = state.progress.latest_modified.max(timestamp);
                     state
                         .progress
@@ -1434,7 +1581,11 @@ fn device_of(path: &Path) -> Option<u64> {
         .and_then(|metadata| crate::fs_util::device_of(&metadata))
 }
 
-fn skip_mount(cross_filesystems: bool, root_device: Option<u64>, metadata: Option<&fs::Metadata>) -> bool {
+fn skip_mount(
+    cross_filesystems: bool,
+    root_device: Option<u64>,
+    metadata: Option<&fs::Metadata>,
+) -> bool {
     !cross_filesystems && crosses_device(root_device, metadata)
 }
 
@@ -1491,7 +1642,8 @@ fn finish(
     let elapsed = state.started.elapsed();
     state.progress.elapsed = elapsed;
     let nodes = root_node.map_or_else(Vec::new, |root| compress_tree(&raw_nodes, root));
-    let (top_level, top_level_truncated, map_measurements, map_link_targets) = top_level.into_sorted();
+    let (top_level, top_level_truncated, map_measurements, map_link_targets) =
+        top_level.into_sorted();
     let largest_files = state.largest_files.finish();
     let snapshot = OverviewSnapshot {
         metric: state.metric,
@@ -1606,15 +1758,22 @@ mod tests {
             temp.file(file, "x");
         }
         let snapshot = completed(&spawn_scoped(
-            temp.path().to_path_buf(), Metric::Logical,
-            ScanScope { file_types: FileTypes::parse("", "toml,json,txt").unwrap(), ..Default::default() },
+            temp.path().to_path_buf(),
+            Metric::Logical,
+            ScanScope {
+                file_types: FileTypes::parse("", "toml,json,txt").unwrap(),
+                ..Default::default()
+            },
             Arc::new(|| {}),
         ));
-        assert_eq!(snapshot.build_directories, BTreeSet::from([
-            temp.path().join("rust/target"),
-            temp.path().join("web/dist"),
-            temp.path().join("cpp/build"),
-        ]));
+        assert_eq!(
+            snapshot.build_directories,
+            BTreeSet::from([
+                temp.path().join("rust/target"),
+                temp.path().join("web/dist"),
+                temp.path().join("cpp/build"),
+            ])
+        );
     }
 
     #[test]
@@ -1626,7 +1785,13 @@ mod tests {
         let next = |state: &mut ScanState| {
             state.last_progress = Instant::now() - PROGRESS_INTERVAL;
             assert!(state.send_progress(&sender, &notify));
-            let OverviewEvent::Progress { progress, largest, smallest, .. } = receiver.try_recv().unwrap() else {
+            let OverviewEvent::Progress {
+                progress,
+                largest,
+                smallest,
+                ..
+            } = receiver.try_recv().unwrap()
+            else {
                 panic!("expected progress");
             };
             assert!(progress.elapsed >= PROGRESS_INTERVAL);
@@ -1634,7 +1799,9 @@ mod tests {
         };
         state.started = Instant::now() - PROGRESS_INTERVAL;
         for index in 0..LARGEST_FILE_CAP {
-            state.largest_files.observe(&root.join(index.to_string()), index as u64 + 1, None);
+            state
+                .largest_files
+                .observe(&root.join(index.to_string()), index as u64 + 1, None);
         }
         let (largest, smallest) = next(&mut state);
         assert!(smallest.is_none());
@@ -1645,15 +1812,21 @@ mod tests {
         let (largest, smallest) = next(&mut state);
         assert!(largest.is_none() && smallest.is_none());
 
-        state.largest_files.observe(&root.join("too-small"), 0, None);
-        state.smallest_files.observe(&root.join("empty"), 0, Some(SystemTime::UNIX_EPOCH));
+        state
+            .largest_files
+            .observe(&root.join("too-small"), 0, None);
+        state
+            .smallest_files
+            .observe(&root.join("empty"), 0, Some(SystemTime::UNIX_EPOCH));
         let (largest, smallest) = next(&mut state);
         assert!(largest.unwrap().truncated);
         let smallest = smallest.unwrap();
         assert_eq!(smallest.files[0].bytes(), 0);
         assert_eq!(smallest.files[0].modified, Some(SystemTime::UNIX_EPOCH));
 
-        state.smallest_files.observe(&root.join("one-byte"), 1, None);
+        state
+            .smallest_files
+            .observe(&root.join("one-byte"), 1, None);
         let (largest, smallest) = next(&mut state);
         assert!(largest.is_none());
         assert_eq!(smallest.unwrap().files.len(), 2);
@@ -1673,12 +1846,20 @@ mod tests {
         let largest = temp.file("largest.bin", "largest");
         let empty = temp.file("empty.bin", "");
         let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1234);
-        fs::File::options().write(true).open(&empty).unwrap()
-            .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&empty)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
         temp.file("excluded.txt", "not in the scan");
         let snapshot = completed(&spawn_scoped(
-            root.to_path_buf(), Metric::Logical,
-            ScanScope { file_types: FileTypes::parse("bin", "").unwrap(), ..Default::default() },
+            root.to_path_buf(),
+            Metric::Logical,
+            ScanScope {
+                file_types: FileTypes::parse("bin", "").unwrap(),
+                ..Default::default()
+            },
             Arc::new(|| {}),
         ));
         assert!(snapshot.largest_files_truncated);
@@ -1686,15 +1867,24 @@ mod tests {
         assert_eq!(snapshot.largest_files[0].path, largest);
         assert_eq!(snapshot.largest_files[0].bytes(), 7);
         assert_eq!(snapshot.largest_files[1].path, nested.join("file-000.bin"));
-        assert_eq!(snapshot.largest_files.last().unwrap().path, nested.join("file-098.bin"));
+        assert_eq!(
+            snapshot.largest_files.last().unwrap().path,
+            nested.join("file-098.bin")
+        );
         assert_eq!(snapshot.progress.files, LARGEST_FILE_CAP + 4);
         assert!(snapshot.smallest_files.truncated);
         assert_eq!(snapshot.smallest_files.files.len(), LARGEST_FILE_CAP);
         assert_eq!(snapshot.smallest_files.files[0].path, empty);
         assert_eq!(snapshot.smallest_files.files[0].bytes(), 0);
         assert_eq!(snapshot.smallest_files.files[0].modified, Some(modified));
-        assert_eq!(snapshot.smallest_files.files[1].path, nested.join("file-000.bin"));
-        assert_eq!(snapshot.smallest_files.files.last().unwrap().path, nested.join("file-098.bin"));
+        assert_eq!(
+            snapshot.smallest_files.files[1].path,
+            nested.join("file-000.bin")
+        );
+        assert_eq!(
+            snapshot.smallest_files.files.last().unwrap().path,
+            nested.join("file-098.bin")
+        );
     }
 
     #[test]
@@ -1712,12 +1902,20 @@ mod tests {
         let old = temp.file("old", "keep");
         let now = SystemTime::now();
         for (path, time) in [(recent, now), (old, now - Duration::from_secs(7200))] {
-            fs::File::options().write(true).open(path).unwrap()
-                .set_times(fs::FileTimes::new().set_modified(time)).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(time))
+                .unwrap();
         }
         let snapshot = completed(&spawn_scoped(
-            temp.path().to_path_buf(), Metric::Logical,
-            ScanScope { file_age: age, ..Default::default() },
+            temp.path().to_path_buf(),
+            Metric::Logical,
+            ScanScope {
+                file_age: age,
+                ..Default::default()
+            },
             Arc::new(|| {}),
         ));
         assert_eq!(snapshot.progress.bytes, 4);
@@ -1743,11 +1941,16 @@ mod tests {
         ] {
             let path = root.join(path);
             fs::write(&path, contents).unwrap();
-            fs::File::options().write(true).open(path).unwrap()
-                .set_times(fs::FileTimes::new().set_modified(time)).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(time))
+                .unwrap();
         }
         let snapshot = completed(&spawn_scoped(
-            root.to_path_buf(), Metric::Logical,
+            root.to_path_buf(),
+            Metric::Logical,
             ScanScope {
                 modified: ModifiedFilter::compile("1970-01-02").unwrap(),
                 file_types: FileTypes::parse("mp4", "").unwrap(),
@@ -1758,9 +1961,16 @@ mod tests {
         assert_eq!(snapshot.progress.bytes, 5);
         assert_eq!(snapshot.progress.files, 2);
         assert_eq!(snapshot.progress.skipped_modified, 2);
-        assert_eq!(snapshot.progress.latest_modified, Some(end - Duration::from_secs(1)));
+        assert_eq!(
+            snapshot.progress.latest_modified,
+            Some(end - Duration::from_secs(1))
+        );
         assert_eq!(snapshot.nodes[0].latest_modified, Some(start));
-        let (folder, _) = snapshot.top_level.iter().find(|(entry, _)| entry.is_dir).unwrap();
+        let (folder, _) = snapshot
+            .top_level
+            .iter()
+            .find(|(entry, _)| entry.is_dir)
+            .unwrap();
         assert_eq!(folder.modified, Some(start));
         assert_eq!(snapshot.progress.skipped_file_types, 1);
         assert_eq!(snapshot.progress.unknown_modified, 0);
@@ -1775,20 +1985,34 @@ mod tests {
         fs::write(temp.path().join("two.txt"), b"12345").unwrap();
         fs::write(temp.path().join("archive.tar.gz"), b"12").unwrap();
         fs::write(temp.path().join("README"), b"1234").unwrap();
-        let run = |metric, scope| completed(&spawn_scoped(
-            temp.path().to_path_buf(), metric, scope, Arc::new(|| {}),
-        ));
+        let run = |metric, scope| {
+            completed(&spawn_scoped(
+                temp.path().to_path_buf(),
+                metric,
+                scope,
+                Arc::new(|| {}),
+            ))
+        };
         let snapshot = run(Metric::Logical, ScanScope::default());
-        let groups = snapshot.extensions.groups.iter()
+        let groups = snapshot
+            .extensions
+            .groups
+            .iter()
             .map(|(key, total)| (key.as_str(), total.files, total.value))
             .collect::<Vec<_>>();
         assert_eq!(groups, [("txt", 2, 8), ("", 1, 4), ("gz", 1, 2)]);
-        assert_eq!(groups.iter().map(|(_, _, value)| value).sum::<u64>(), snapshot.progress.bytes);
+        assert_eq!(
+            groups.iter().map(|(_, _, value)| value).sum::<u64>(),
+            snapshot.progress.bytes
+        );
 
-        let snapshot = run(Metric::FileCount, ScanScope {
-            file_types: FileTypes::parse("txt", "").unwrap(),
-            ..Default::default()
-        });
+        let snapshot = run(
+            Metric::FileCount,
+            ScanScope {
+                file_types: FileTypes::parse("txt", "").unwrap(),
+                ..Default::default()
+            },
+        );
         assert_eq!(snapshot.extensions.groups.len(), 1);
         let (key, total) = &snapshot.extensions.groups[0];
         assert_eq!((key.as_str(), total.files, total.value), ("txt", 2, 2));
@@ -1799,7 +2023,12 @@ mod tests {
         let mut scan = ExtensionScan::default();
         let now = Instant::now();
         assert!(scan.take_preview(now).is_none());
-        scan.observe(Path::new("first.txt"), 4, Measurement::default(), Some(SystemTime::UNIX_EPOCH));
+        scan.observe(
+            Path::new("first.txt"),
+            4,
+            Measurement::default(),
+            Some(SystemTime::UNIX_EPOCH),
+        );
         let first = scan.take_preview(now).unwrap();
         assert_eq!(first.groups[0].1.value, 4);
 
@@ -1808,8 +2037,14 @@ mod tests {
         let second = scan.take_preview(now + EXTENSION_PREVIEW_INTERVAL).unwrap();
         assert_eq!(second.groups[0].1.value, 11);
         assert_eq!(second.groups[0].1.files, 2);
-        assert_eq!(second.groups[0].1.latest_modified, Some(SystemTime::UNIX_EPOCH));
-        assert!(scan.take_preview(now + 2 * EXTENSION_PREVIEW_INTERVAL).is_none());
+        assert_eq!(
+            second.groups[0].1.latest_modified,
+            Some(SystemTime::UNIX_EPOCH)
+        );
+        assert!(
+            scan.take_preview(now + 2 * EXTENSION_PREVIEW_INTERVAL)
+                .is_none()
+        );
 
         scan.observe(Path::new("third.txt"), 2, Measurement::default(), None);
         assert_eq!(scan.finish().groups[0].1.value, 13);
@@ -1819,9 +2054,19 @@ mod tests {
     fn extension_limit_retains_totals_of_evicted_and_unlisted_groups() {
         let mut scan = ExtensionScan::default();
         for index in (0..=EXTENSION_CAP).rev() {
-            scan.observe(&PathBuf::from(format!("file.{index:04}")), 2, Measurement::default(), (index == EXTENSION_CAP).then_some(SystemTime::UNIX_EPOCH));
+            scan.observe(
+                &PathBuf::from(format!("file.{index:04}")),
+                2,
+                Measurement::default(),
+                (index == EXTENSION_CAP).then_some(SystemTime::UNIX_EPOCH),
+            );
         }
-        scan.observe(&PathBuf::from(format!("another.{EXTENSION_CAP:04}")), 0, Measurement::unknown(), None);
+        scan.observe(
+            &PathBuf::from(format!("another.{EXTENSION_CAP:04}")),
+            0,
+            Measurement::unknown(),
+            None,
+        );
         let usage = scan.finish();
         assert_eq!(usage.groups.len(), EXTENSION_CAP);
         assert_eq!(usage.groups[0].0, "0000");
@@ -1834,15 +2079,28 @@ mod tests {
     #[test]
     fn logical_file_size_bounds_apply_before_counting_and_preserve_boundaries() {
         let temp = TempDir::new();
-        for (name, bytes) in [("empty.txt", 0), ("lower.txt", 2), ("upper.txt", 4), ("large.txt", 5), ("other.zip", 3)] {
+        for (name, bytes) in [
+            ("empty.txt", 0),
+            ("lower.txt", 2),
+            ("upper.txt", 4),
+            ("large.txt", 5),
+            ("other.zip", 3),
+        ] {
             fs::write(temp.path().join(name), vec![0; bytes]).unwrap();
         }
-        let types = FileTypes::parse("txt", "").unwrap().with_logical_size("2 B", "4 B").unwrap();
+        let types = FileTypes::parse("txt", "")
+            .unwrap()
+            .with_logical_size("2 B", "4 B")
+            .unwrap();
         assert!(types.clone().with_logical_size("4 B", "2 B").is_err());
         for (metric, total) in [(Metric::Logical, 6), (Metric::FileCount, 2)] {
             let snapshot = completed(&spawn_scoped(
-                temp.path().to_path_buf(), metric,
-                ScanScope { file_types: types.clone(), ..Default::default() },
+                temp.path().to_path_buf(),
+                metric,
+                ScanScope {
+                    file_types: types.clone(),
+                    ..Default::default()
+                },
                 Arc::new(|| {}),
             ));
             assert_eq!(snapshot.progress.files, 2);
@@ -1859,7 +2117,8 @@ mod tests {
         let excluded = temp.file("a/large.bin", "123456");
         let retained = temp.file("b/large.bin", "12");
         let snapshot = completed(&spawn_scoped(
-            temp.path().to_path_buf(), Metric::Logical,
+            temp.path().to_path_buf(),
+            Metric::Logical,
             ScanScope {
                 excluded_files: Arc::new(BTreeSet::from([excluded])),
                 ..Default::default()
@@ -1877,16 +2136,30 @@ mod tests {
     fn filename_regex_filters_files_without_pruning_directories() {
         let temp = TempDir::new();
         fs::create_dir(temp.path().join("sub")).unwrap();
-        for name in ["sub/Keep.TXT", "sub/Keep-draft.txt", "sub/omit.txt", "sub/Keep.zip"] {
+        for name in [
+            "sub/Keep.TXT",
+            "sub/Keep-draft.txt",
+            "sub/omit.txt",
+            "sub/Keep.zip",
+        ] {
             fs::write(temp.path().join(name), b"x").unwrap();
         }
-        let types = FileTypes::parse("txt", "").unwrap()
-            .with_name_patterns("(?i)^keep", "-draft").unwrap();
+        let types = FileTypes::parse("txt", "")
+            .unwrap()
+            .with_name_patterns("(?i)^keep", "-draft")
+            .unwrap();
         assert!(types.clone().with_name_patterns("(", "").is_err());
-        assert_eq!(types.only_extension("txt").name_patterns(), types.name_patterns());
+        assert_eq!(
+            types.only_extension("txt").name_patterns(),
+            types.name_patterns()
+        );
         let scan = completed(&spawn_scoped(
-            temp.path().to_path_buf(), Metric::FileCount,
-            ScanScope { file_types: types.clone(), ..Default::default() },
+            temp.path().to_path_buf(),
+            Metric::FileCount,
+            ScanScope {
+                file_types: types.clone(),
+                ..Default::default()
+            },
             Arc::new(|| {}),
         ));
         assert_eq!(scan.progress.files, 1);
@@ -1900,15 +2173,24 @@ mod tests {
         let temp = TempDir::new();
         let root = temp.path();
         fs::create_dir(root.join("library.zip")).unwrap();
-        for (path, data) in [("clip.MP4", "abc"), ("library.zip/movie.mp4", "de"), ("archive.ZIP", "skip"), ("README", "skip")] {
+        for (path, data) in [
+            ("clip.MP4", "abc"),
+            ("library.zip/movie.mp4", "de"),
+            ("archive.ZIP", "skip"),
+            ("README", "skip"),
+        ] {
             fs::write(root.join(path), data).unwrap();
         }
         assert!(FileTypes::parse("movie.mp4", "").is_err());
         let file_types = FileTypes::parse(".MP4, zip, mp4", "ZIP").unwrap();
         for (metric, expected) in [(Metric::Logical, 5), (Metric::FileCount, 2)] {
             let snapshot = completed(&spawn_scoped(
-                root.to_path_buf(), metric,
-                ScanScope { file_types: file_types.clone(), ..Default::default() },
+                root.to_path_buf(),
+                metric,
+                ScanScope {
+                    file_types: file_types.clone(),
+                    ..Default::default()
+                },
                 Arc::new(|| {}),
             ));
             assert_eq!(snapshot.progress.bytes, expected);
@@ -1916,7 +2198,12 @@ mod tests {
             assert_eq!(snapshot.progress.skipped_file_types, 2);
             assert_eq!(snapshot.progress.file_types, file_types);
             assert_eq!(snapshot.nodes[0].path, root.join("library.zip"));
-            assert!(snapshot.top_level.iter().all(|(entry, _)| entry.path != root.join("archive.ZIP")));
+            assert!(
+                snapshot
+                    .top_level
+                    .iter()
+                    .all(|(entry, _)| entry.path != root.join("archive.ZIP"))
+            );
             assert!(snapshot.measurement_complete());
         }
     }
@@ -1925,16 +2212,30 @@ mod tests {
     fn gitignore_folder_patterns_respect_root_anchors_negation_and_pruning() {
         let temp = TempDir::new();
         let root = temp.path();
-        for folder in ["build", "nested/build", "cache/drop", "cache/keep", "blocked/keep"] {
+        for folder in [
+            "build",
+            "nested/build",
+            "cache/drop",
+            "cache/keep",
+            "blocked/keep",
+        ] {
             fs::create_dir_all(root.join(folder)).unwrap();
             fs::write(root.join(folder).join("payload"), "x").unwrap();
         }
         fs::write(root.join("cache-file"), "x").unwrap();
         let rules = DirectoryPatterns::compile_gitignore(
-            root, "# comment\n/build/\ncache/*\n!cache/keep/\nblocked/\n!blocked/keep/\ncache-file",
-        ).unwrap();
+            root,
+            "# comment\n/build/\ncache/*\n!cache/keep/\nblocked/\n!blocked/keep/\ncache-file",
+        )
+        .unwrap();
         let snapshot = completed(&spawn_scoped(
-            root.to_path_buf(), Metric::Logical, ScanScope { patterns: rules, ..Default::default() }, Arc::new(|| {}),
+            root.to_path_buf(),
+            Metric::Logical,
+            ScanScope {
+                patterns: rules,
+                ..Default::default()
+            },
+            Arc::new(|| {}),
         ));
         assert!(snapshot.progress.gitignore_patterns);
         assert_eq!(snapshot.progress.skipped_pattern_directories, 3);
@@ -1946,7 +2247,13 @@ mod tests {
     fn folder_patterns_match_names_and_root_relative_paths_without_excluding_files() {
         let temp = TempDir::new();
         let root = temp.path();
-        for folder in ["a/node_modules/pkg", "b/node_modules", "a/build", "b/build", "a/nested/build"] {
+        for folder in [
+            "a/node_modules/pkg",
+            "b/node_modules",
+            "a/build",
+            "b/build",
+            "a/nested/build",
+        ] {
             fs::create_dir_all(root.join(folder)).unwrap();
             fs::write(root.join(folder).join("payload"), "x").unwrap();
         }
@@ -1956,21 +2263,31 @@ mod tests {
         let snapshot = completed(&spawn_scoped(
             root.to_path_buf(),
             Metric::Logical,
-            ScanScope { patterns, ..Default::default() },
+            ScanScope {
+                patterns,
+                ..Default::default()
+            },
             Arc::new(|| {}),
         ));
         assert_eq!(snapshot.progress.skipped_pattern_directories, 3);
         assert_eq!(snapshot.progress.bytes, 4);
         assert_eq!(snapshot.progress.files, 3);
         assert!(snapshot.measurement_complete());
-        assert_eq!(&*snapshot.progress.exclusion_patterns, ["node_modules", "a/*build"]);
+        assert_eq!(
+            &*snapshot.progress.exclusion_patterns,
+            ["node_modules", "a/*build"]
+        );
     }
 
     #[test]
     fn explicit_exclusions_prune_only_the_selected_paths() {
         let temp = TempDir::new();
         let root = temp.path();
-        for (folder, data) in [("build/cache", "skip"), ("other/build", "keep"), ("builder", "ok")] {
+        for (folder, data) in [
+            ("build/cache", "skip"),
+            ("other/build", "keep"),
+            ("builder", "ok"),
+        ] {
             fs::create_dir_all(root.join(folder)).unwrap();
             fs::write(root.join(folder).join("file"), data).unwrap();
         }
@@ -1978,7 +2295,10 @@ mod tests {
         let snapshot = completed(&spawn_scoped(
             root.to_path_buf(),
             Metric::Logical,
-            ScanScope { excluded_directories: Arc::clone(&excluded), ..Default::default() },
+            ScanScope {
+                excluded_directories: Arc::clone(&excluded),
+                ..Default::default()
+            },
             Arc::new(|| {}),
         ));
         assert_eq!(snapshot.progress.excluded_directories, excluded);
@@ -1986,8 +2306,18 @@ mod tests {
         assert_eq!(snapshot.progress.bytes, 6);
         assert_eq!(snapshot.progress.files, 2);
         assert!(snapshot.measurement_complete());
-        assert!(snapshot.nodes.iter().all(|node| !node.path.starts_with(root.join("build"))));
-        assert!(snapshot.top_level.iter().all(|(entry, _)| entry.path != root.join("build")));
+        assert!(
+            snapshot
+                .nodes
+                .iter()
+                .all(|node| !node.path.starts_with(root.join("build")))
+        );
+        assert!(
+            snapshot
+                .top_level
+                .iter()
+                .all(|(entry, _)| entry.path != root.join("build"))
+        );
     }
 
     #[test]
@@ -2007,7 +2337,15 @@ mod tests {
         }
 
         for (metric, expected) in [(Metric::Logical, 5), (Metric::FileCount, 2)] {
-            let snapshot = completed(&spawn_scoped(root.clone(), metric, ScanScope { skip_hidden_directories: true, ..Default::default() }, Arc::new(|| {})));
+            let snapshot = completed(&spawn_scoped(
+                root.clone(),
+                metric,
+                ScanScope {
+                    skip_hidden_directories: true,
+                    ..Default::default()
+                },
+                Arc::new(|| {}),
+            ));
             assert_eq!(snapshot.root, root);
             assert!(snapshot.progress.skip_hidden_directories);
             assert_eq!(snapshot.progress.skipped_hidden_directories, 2);
@@ -2016,9 +2354,24 @@ mod tests {
             assert_eq!(snapshot.progress.directories, 3);
             assert_eq!(snapshot.progress.files, 2);
             assert!(snapshot.measurement_complete());
-            assert!(snapshot.nodes.iter().all(|node| !node.path.starts_with(root.join(".cache"))));
-            assert!(snapshot.top_level.iter().any(|(entry, _)| entry.path == root.join(".file")));
-            assert!(!snapshot.top_level.iter().any(|(entry, _)| entry.path == root.join(".cache")));
+            assert!(
+                snapshot
+                    .nodes
+                    .iter()
+                    .all(|node| !node.path.starts_with(root.join(".cache")))
+            );
+            assert!(
+                snapshot
+                    .top_level
+                    .iter()
+                    .any(|(entry, _)| entry.path == root.join(".file"))
+            );
+            assert!(
+                !snapshot
+                    .top_level
+                    .iter()
+                    .any(|(entry, _)| entry.path == root.join(".cache"))
+            );
         }
         let full = completed(&spawn(root, Arc::new(|| {})));
         assert_eq!(full.progress.bytes, 25);
@@ -2034,13 +2387,21 @@ mod tests {
         temp.file("visible.txt", "12");
         for (skip_hidden_directories, bytes, skipped_files) in [(false, 5, 2), (true, 2, 1)] {
             let snapshot = completed(&spawn_scoped(
-                temp.path().to_path_buf(), Metric::Logical,
-                ScanScope { skip_hidden_directories, skip_hidden_files: true, ..Default::default() },
+                temp.path().to_path_buf(),
+                Metric::Logical,
+                ScanScope {
+                    skip_hidden_directories,
+                    skip_hidden_files: true,
+                    ..Default::default()
+                },
                 Arc::new(|| {}),
             ));
             assert_eq!(snapshot.progress.bytes, bytes);
             assert_eq!(snapshot.progress.skipped_hidden_files, skipped_files);
-            assert_eq!(snapshot.progress.skipped_hidden_directories, usize::from(skip_hidden_directories));
+            assert_eq!(
+                snapshot.progress.skipped_hidden_directories,
+                usize::from(skip_hidden_directories)
+            );
             assert!(snapshot.progress.skip_hidden_files);
         }
     }
@@ -2089,7 +2450,8 @@ mod tests {
         let run = spawn(temp.path().to_path_buf(), Arc::new(|| {}));
         let snapshot = completed(&run);
         let excluded = completed(&spawn_scoped(
-            temp.path().to_path_buf(), Metric::Logical,
+            temp.path().to_path_buf(),
+            Metric::Logical,
             ScanScope {
                 excluded_directories: Arc::new(BTreeSet::from([locked.clone()])),
                 ..Default::default()
@@ -2258,8 +2620,12 @@ mod tests {
         assert_eq!(snapshot.progress.hard_link_aliases, 1);
         assert_eq!(snapshot.progress.hard_link_alias_bytes, 5);
         let aliases = completed(&spawn_scoped(
-            temp.path().to_path_buf(), Metric::Logical,
-            ScanScope { count_hard_link_aliases: true, ..Default::default() },
+            temp.path().to_path_buf(),
+            Metric::Logical,
+            ScanScope {
+                count_hard_link_aliases: true,
+                ..Default::default()
+            },
             Arc::new(|| {}),
         ));
         assert!(aliases.progress.count_hard_link_aliases);
@@ -2272,8 +2638,12 @@ mod tests {
         let metadata = fs::metadata(temp.path().join("a/data.bin")).unwrap();
         let allocation = Metric::FileAllocation.observe(&metadata).unwrap();
         let aliases = completed(&spawn_scoped(
-            temp.path().to_path_buf(), Metric::FileAllocation,
-            ScanScope { count_hard_link_aliases: true, ..Default::default() },
+            temp.path().to_path_buf(),
+            Metric::FileAllocation,
+            ScanScope {
+                count_hard_link_aliases: true,
+                ..Default::default()
+            },
             Arc::new(|| {}),
         ));
         assert_eq!(aliases.progress.bytes, 2 * allocation);
@@ -2301,9 +2671,17 @@ mod tests {
         assert_eq!(snapshot.map_link_targets.get(&path), Some(&Some(target)));
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("missing", &path).unwrap();
-        assert!(snapshot.map_link_targets[&path].as_ref().unwrap().is_absolute());
+        assert!(
+            snapshot.map_link_targets[&path]
+                .as_ref()
+                .unwrap()
+                .is_absolute()
+        );
         let fresh = completed(&spawn(temp.path().join("scan"), Arc::new(|| {})));
-        assert_eq!(fresh.map_link_targets[&path], Some(PathBuf::from("missing")));
+        assert_eq!(
+            fresh.map_link_targets[&path],
+            Some(PathBuf::from("missing"))
+        );
     }
 
     #[cfg(unix)]
@@ -2313,7 +2691,11 @@ mod tests {
         let metadata = std::fs::metadata(temp.path()).unwrap();
         assert!(!crosses_device(device_of(temp.path()), Some(&metadata)));
         let different_device = device_of(temp.path()).map(|device| device.wrapping_add(1));
-        assert!(skip_mount(ScanScope::default().cross_filesystems, different_device, Some(&metadata)));
+        assert!(skip_mount(
+            ScanScope::default().cross_filesystems,
+            different_device,
+            Some(&metadata)
+        ));
         assert!(!skip_mount(true, different_device, Some(&metadata)));
         assert!(!crosses_device(None, Some(&metadata)));
     }

@@ -667,7 +667,10 @@ impl CommandPredicate {
             Self::HasCursorEntry => (context.cursor_entry, CURSOR_REASON),
             Self::CursorIsDirectory => (context.cursor_is_dir, "Highlight a destination folder"),
             Self::CursorIsSymlink => (context.cursor_is_symlink, "Highlight a symbolic link"),
-            Self::CursorHasExtension => (context.cursor_has_extension, "Highlight a file with an extension"),
+            Self::CursorHasExtension => (
+                context.cursor_has_extension,
+                "Highlight a file with an extension",
+            ),
             Self::CursorIsFile => (
                 context.cursor_is_file,
                 "Highlight a ZIP, TAR or tar.gz file",
@@ -678,7 +681,10 @@ impl CommandPredicate {
             ),
             Self::CanUndo => (context.can_undo, "Nothing to undo"),
             Self::CanRedo => (context.can_redo, "Nothing to redo"),
-            Self::CanDiff => (context.can_diff, "Select two files or place a cursor on a file in each pane"),
+            Self::CanDiff => (
+                context.can_diff,
+                "Select two files or place a cursor on a file in each pane",
+            ),
             Self::PreviewTarget => (
                 context.preview_open || context.cursor_is_file,
                 "Highlight a file to preview",
@@ -902,7 +908,11 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
         CreateDirOther => &[P::MutationsAllowed, P::InactiveWritable],
         BeginSync => SYNC,
         BeginRename => RENAME,
-        BeginRenameKeepExtension => &[P::MutationsAllowed, P::CursorHasExtension, P::ActiveWritable],
+        BeginRenameKeepExtension => &[
+            P::MutationsAllowed,
+            P::CursorHasExtension,
+            P::ActiveWritable,
+        ],
         BeginBatchRename | GatherIntoFolder => MUTATE_SELECTION,
         CreateSymlink | CreateRelativeSymlink | CreateHardlink => COPY,
         BeginRunBar => RUN_SELECTION,
@@ -970,7 +980,9 @@ pub const fn predicates(command: Command) -> &'static [CommandPredicate] {
             &[P::ConfirmationClosed, P::HasCursorEntry, P::CursorIsSymlink]
         }
         GoUp => UP,
-        WorkspaceProfiles | GoHome | GoRoot | SetReturnPoint | GoToReturnPoint => &[P::ConfirmationClosed],
+        WorkspaceProfiles | GoHome | GoRoot | SetReturnPoint | GoToReturnPoint => {
+            &[P::ConfirmationClosed]
+        }
         Activate => ACTIVATE,
         _ => &[],
     }
@@ -1520,7 +1532,8 @@ pub fn rank_with_preset_names(
             let total = combined_score(score, usage.uses.get(item.label), now);
             scored.push((
                 item.label.eq_ignore_ascii_case(query)
-                    || preset_name(item.command).is_some_and(|name| name.eq_ignore_ascii_case(query)),
+                    || preset_name(item.command)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(query)),
                 total,
                 i,
                 to_match(item, label, matched),
@@ -2111,8 +2124,14 @@ mod tests {
     fn navigation_keys_map() {
         assert_eq!(map_key(press(KeyCode::Home)), Some(Command::CursorHome));
         assert_eq!(map_key(press(KeyCode::End)), Some(Command::CursorEnd));
-        assert_eq!(map_key(cmd_press(KeyCode::PageUp)), Some(Command::CursorHalfPageUp));
-        assert_eq!(map_key(cmd_press(KeyCode::PageDown)), Some(Command::CursorHalfPageDown));
+        assert_eq!(
+            map_key(cmd_press(KeyCode::PageUp)),
+            Some(Command::CursorHalfPageUp)
+        );
+        assert_eq!(
+            map_key(cmd_press(KeyCode::PageDown)),
+            Some(Command::CursorHalfPageDown)
+        );
         assert_eq!(map_key(press(KeyCode::PageUp)), Some(Command::CursorPageUp));
         assert_eq!(
             map_key(press(KeyCode::PageDown)),
@@ -2175,11 +2194,17 @@ mod tests {
     #[test]
     fn palette_finds_named_column_presets_without_changing_the_usage_key() {
         let names = [None, Some("Photo Review"), None];
-        let rows = rank_with_preset_names("photo review", &UsageStats::default(), 0, &names, |_, _| Vec::new());
+        let rows =
+            rank_with_preset_names("photo review", &UsageStats::default(), 0, &names, |_, _| {
+                Vec::new()
+            });
         let row = &rows[0];
         assert_eq!(row.command, Command::ApplyListingColumns(1));
         assert_eq!(row.label, "Apply file list columns preset 2");
-        assert_eq!(row.display_label(), "Photo Review · Apply file list columns preset 2");
+        assert_eq!(
+            row.display_label(),
+            "Photo Review · Apply file list columns preset 2"
+        );
         assert!(!row.matched.is_empty());
     }
 
@@ -2377,7 +2402,10 @@ mod tests {
     fn rename_binds_to_f2_and_cmd_r() {
         assert_eq!(map_key(press(KeyCode::F2)), Some(Command::BeginRename));
         assert_eq!(
-            map_key(KeyPress { shift: true, ..press(KeyCode::F2) }),
+            map_key(KeyPress {
+                shift: true,
+                ..press(KeyCode::F2)
+            }),
             Some(Command::BeginRenameKeepExtension)
         );
         assert_eq!(map_key(cmd_press(KeyCode::R)), Some(Command::BeginRename));

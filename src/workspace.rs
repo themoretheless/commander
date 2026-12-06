@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 mod commands;
 mod delete;
 mod fileops;
-pub(crate) use fileops::{document_templates, document_templates_dir};
 pub(crate) use fileops::LinkKind;
+pub(crate) use fileops::{document_templates, document_templates_dir};
 mod space_probe;
 pub mod tabs;
 mod transfer_queue;
@@ -532,16 +532,17 @@ fn count_noun(count: usize, singular: &str, plural: &str) -> String {
 
 /// Toast for a link command: the count, plus the first failure's own text
 /// (path and OS error) so the user can see why, not just how many failed.
-fn validate_link_sources(entries: &[FileEntry], target: &Path, kind: LinkKind) -> Result<(), String> {
+fn validate_link_sources(
+    entries: &[FileEntry],
+    target: &Path,
+    kind: LinkKind,
+) -> Result<(), String> {
     let target_volume = (kind == LinkKind::Hard)
         .then(|| std::fs::metadata(target).ok())
         .flatten()
         .and_then(|metadata| {
-            crate::path_identity::PathIdentity::from_metadata(
-                target.to_path_buf(),
-                &metadata,
-            )
-            .volume
+            crate::path_identity::PathIdentity::from_metadata(target.to_path_buf(), &metadata)
+                .volume
         });
     for entry in entries {
         let current = crate::path_identity::PathIdentity::observe(&entry.path).ok();
@@ -550,10 +551,7 @@ fn validate_link_sources(entries: &[FileEntry], target: &Path, kind: LinkKind) -
             (crate::panel::ListingIdentity::Captured(expected), Some(current))
                 if current.exists && expected.same_shallow_binding(&current)
         ) {
-            return Err(format!(
-                "The source item changed: {}",
-                entry.path.display()
-            ));
+            return Err(format!("The source item changed: {}", entry.path.display()));
         }
         if kind == LinkKind::Hard
             && let crate::panel::ListingIdentity::Captured(identity) = &entry.identity
@@ -565,8 +563,7 @@ fn validate_link_sources(entries: &[FileEntry], target: &Path, kind: LinkKind) -
                 && source != target
             {
                 return Err(
-                    "Hard links require the source and destination to be on the same volume"
-                        .into(),
+                    "Hard links require the source and destination to be on the same volume".into(),
                 );
             }
         }
@@ -1134,9 +1131,10 @@ impl Workspace {
             },
             selected_entries,
             has_staged_files: self.staged_files.is_some(),
-            has_staged_copy: self.staged_files.as_ref().is_some_and(|files| {
-                files.kind == TransferKind::Copy
-            }),
+            has_staged_copy: self
+                .staged_files
+                .as_ref()
+                .is_some_and(|files| files.kind == TransferKind::Copy),
             local_selected_entries: active.selected_count(),
             can_save_selection: active.can_save_selection(),
             can_restore_selection: active.can_restore_selection(),
@@ -1523,7 +1521,8 @@ impl Workspace {
                 if let Some(entry) = self.active_panel_ref().cursor_entry() {
                     let request = if cmd == Command::BeginRename {
                         UiRequest::Rename(entry.path.clone())
-                    } else if !entry.is_dir && crate::pathname::rename_suffix(&entry.path).is_some() {
+                    } else if !entry.is_dir && crate::pathname::rename_suffix(&entry.path).is_some()
+                    {
                         UiRequest::RenameKeepExtension(entry.path.clone())
                     } else {
                         return;
@@ -1685,7 +1684,10 @@ impl Workspace {
                         } else {
                             ""
                         };
-                        self.notice(format!("Applied file list columns preset {}{scope}", slot + 1));
+                        self.notice(format!(
+                            "Applied file list columns preset {}{scope}",
+                            slot + 1
+                        ));
                     } else {
                         self.notice(format!("File list columns preset {} is empty", slot + 1));
                     }
@@ -1700,13 +1702,27 @@ impl Workspace {
                 let panel = self.active_panel();
                 panel.toggle_exact_sizes();
                 let exact = panel.view_config().exact_sizes();
-                self.notice(if exact { "File list sizes: exact bytes" } else { "File list sizes: automatic units" }.into());
+                self.notice(
+                    if exact {
+                        "File list sizes: exact bytes"
+                    } else {
+                        "File list sizes: automatic units"
+                    }
+                    .into(),
+                );
             }
             Command::ToggleAbsoluteDates => {
                 let panel = self.active_panel();
                 panel.toggle_absolute_dates();
                 let absolute = panel.view_config().absolute_dates();
-                self.notice(if absolute { "File list dates: absolute" } else { "File list dates: relative" }.into());
+                self.notice(
+                    if absolute {
+                        "File list dates: absolute"
+                    } else {
+                        "File list dates: relative"
+                    }
+                    .into(),
+                );
             }
             Command::ShowIconsView => self
                 .active_panel()
@@ -2247,7 +2263,8 @@ impl Workspace {
             || !crate::command::availability(
                 Command::DuplicateSelection,
                 &self.action_bar_command_context(),
-            ).enabled
+            )
+            .enabled
         {
             return;
         }
@@ -4518,7 +4535,8 @@ impl Workspace {
             .ok()
             .filter(|metadata| path.is_absolute() && metadata.is_file())
             .ok_or("The file is no longer available")?;
-        let entry = FileEntry::from_meta(path, &metadata).ok_or("The file has no previewable name")?;
+        let entry =
+            FileEntry::from_meta(path, &metadata).ok_or("The file has no previewable name")?;
         let preview = panel::make_preview(&entry)
             .ok_or_else(|| panel::image_preview_unavailable_message(&entry))?;
         self.pin_typed_preview(source, preview);

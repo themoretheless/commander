@@ -11,7 +11,11 @@ pub enum SizeUnits {
 
 impl SizeUnits {
     pub const ALL: [Self; 5] = [
-        Self::Binary, Self::Decimal, Self::Bytes, Self::Kibibytes, Self::Kilobytes,
+        Self::Binary,
+        Self::Decimal,
+        Self::Bytes,
+        Self::Kibibytes,
+        Self::Kilobytes,
     ];
 
     pub fn label(self) -> &'static str {
@@ -91,7 +95,11 @@ impl Metric {
                 if status.complete() { "" } else { "≥" }
             )
         } else {
-            format!("{}{}", if status.complete() { "" } else { "≥" }, units.format(value))
+            format!(
+                "{}{}",
+                if status.complete() { "" } else { "≥" },
+                units.format(value)
+            )
         }
     }
     /// Directories are aggregate containers, never measured here. Allocation
@@ -134,7 +142,6 @@ impl Measurement {
     pub fn value(self, bytes: u64) -> Option<u64> {
         self.complete().then_some(bytes)
     }
-
 }
 #[cfg(test)]
 mod tests {
@@ -142,22 +149,55 @@ mod tests {
     #[test]
     fn byte_units_use_distinct_bases_and_preserve_incomplete_measurements() {
         let complete = Measurement::default();
-        assert_eq!(Metric::Logical.text(1000, complete, SizeUnits::Binary), "1000 B");
-        assert_eq!(Metric::Logical.text(1000, complete, SizeUnits::Decimal), "1.0 kB");
-        assert_eq!(Metric::Logical.text(999_999, complete, SizeUnits::Decimal), "1.0 MB");
-        assert_eq!(Metric::FileAllocation.text(1024, Measurement::unknown(), SizeUnits::Binary), "≥1.0 KiB");
-        assert_eq!(Metric::FileCount.text(1024, complete, SizeUnits::Decimal), "1024 entries");
-        assert_eq!(Metric::Logical.text(u64::MAX, complete, SizeUnits::Binary), "16.00 EiB");
+        assert_eq!(
+            Metric::Logical.text(1000, complete, SizeUnits::Binary),
+            "1000 B"
+        );
+        assert_eq!(
+            Metric::Logical.text(1000, complete, SizeUnits::Decimal),
+            "1.0 kB"
+        );
+        assert_eq!(
+            Metric::Logical.text(999_999, complete, SizeUnits::Decimal),
+            "1.0 MB"
+        );
+        assert_eq!(
+            Metric::FileAllocation.text(1024, Measurement::unknown(), SizeUnits::Binary),
+            "≥1.0 KiB"
+        );
+        assert_eq!(
+            Metric::FileCount.text(1024, complete, SizeUnits::Decimal),
+            "1024 entries"
+        );
+        assert_eq!(
+            Metric::Logical.text(u64::MAX, complete, SizeUnits::Binary),
+            "16.00 EiB"
+        );
     }
 
     #[test]
     fn exact_and_fixed_units_never_promote_large_values() {
         let complete = Measurement::default();
-        assert_eq!(Metric::Logical.text(u64::MAX, complete, SizeUnits::Bytes), "18446744073709551615 B");
-        assert_eq!(Metric::Logical.text(1_048_576, complete, SizeUnits::Kibibytes), "1024.0 KiB");
-        assert_eq!(Metric::Logical.text(1_000_000, complete, SizeUnits::Kilobytes), "1000.0 kB");
-        assert_eq!(Metric::FileAllocation.text(1024, Measurement::unknown(), SizeUnits::Bytes), "≥1024 B");
-        assert_eq!(Metric::FileCount.text(1024, complete, SizeUnits::Kilobytes), "1024 entries");
+        assert_eq!(
+            Metric::Logical.text(u64::MAX, complete, SizeUnits::Bytes),
+            "18446744073709551615 B"
+        );
+        assert_eq!(
+            Metric::Logical.text(1_048_576, complete, SizeUnits::Kibibytes),
+            "1024.0 KiB"
+        );
+        assert_eq!(
+            Metric::Logical.text(1_000_000, complete, SizeUnits::Kilobytes),
+            "1000.0 kB"
+        );
+        assert_eq!(
+            Metric::FileAllocation.text(1024, Measurement::unknown(), SizeUnits::Bytes),
+            "≥1024 B"
+        );
+        assert_eq!(
+            Metric::FileCount.text(1024, complete, SizeUnits::Kilobytes),
+            "1024 entries"
+        );
     }
 
     #[test]
