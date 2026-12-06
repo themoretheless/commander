@@ -22,15 +22,23 @@ pub struct TempDir(PathBuf);
 
 impl TempDir {
     pub fn new() -> Self {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    pub fn new_in(parent: &Path) -> Self {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("commander-test-{}-{}", std::process::id(), n));
-        // Clear any stale leftover from a crashed run with a recycled pid,
-        // then fail loudly if the directory still unexpectedly exists.
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        loop {
+            let sequence = N.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!("commander-test-{}-{sequence}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!(
+                    "could not create test directory {}: {error}",
+                    path.display()
+                ),
+            }
+        }
     }
 
     pub fn path(&self) -> &Path {

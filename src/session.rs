@@ -591,12 +591,9 @@ fn session_for_persistence(session: &Session) -> Session {
     persisted
 }
 
-pub(crate) const RECENT_ARCHIVE_OUTPUT_LIMIT: usize = 12;
+pub const RECENT_ARCHIVE_OUTPUT_LIMIT: usize = 12;
 
-pub(crate) fn remember_recent_directory(
-    recent: &mut std::collections::VecDeque<PathBuf>,
-    path: &Path,
-) {
+pub fn remember_recent_directory(recent: &mut std::collections::VecDeque<PathBuf>, path: &Path) {
     if valid_default_archive_output(path) {
         recent.retain(|previous| previous != path);
         recent.push_front(path.to_path_buf());
@@ -604,11 +601,11 @@ pub(crate) fn remember_recent_directory(
     }
 }
 
-pub(crate) fn valid_default_archive_output(path: &Path) -> bool {
+pub fn valid_default_archive_output(path: &Path) -> bool {
     path.is_absolute() && path.to_str().is_some_and(|value| !value.contains('\0'))
 }
 
-pub(crate) const RECENT_FOLDER_NAME_LIMIT: usize = 12;
+pub const RECENT_FOLDER_NAME_LIMIT: usize = 12;
 
 fn sanitize_recent_folder_names(names: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
@@ -1736,7 +1733,10 @@ mod tests {
         assert_eq!(persisted.left_path, PathBuf::from("/serializable-parent"));
         assert_eq!(persisted.right_path, kept);
         assert_eq!(persisted.recent_paths, vec![PathBuf::from("/kept")]);
-        assert_eq!(persisted.recent_archive_outputs, [kept.clone()]);
+        assert_eq!(
+            persisted.recent_archive_outputs,
+            std::slice::from_ref(&kept)
+        );
         assert_eq!(persisted.recent_stats.uses.len(), 1);
         assert!(persisted.search_history.entries.is_empty());
         assert_eq!(persisted.tree_expanded, vec![PathBuf::from("/kept")]);

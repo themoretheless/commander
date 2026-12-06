@@ -920,7 +920,7 @@ impl App {
                 state.content_group_view.invalidate();
                 state.content_group_page = 0;
                 state.content_member_pages.clear();
-                state.check_recorded_at = Some(chrono::Utc::now());
+                state.check_recorded_at = Some(jiff::Timestamp::now());
             }
         }
 
@@ -1996,7 +1996,7 @@ impl App {
         if stop_check && let Some(state) = self.ui.tools.archive.as_mut() {
             state.check = None;
             state.check_result = Some(Err("Stopped; no complete result.".into()));
-            state.check_recorded_at = Some(chrono::Utc::now());
+            state.check_recorded_at = Some(jiff::Timestamp::now());
         } else if start_check && let Some(state) = self.ui.tools.archive.as_mut() {
             let repaint = ctx.clone();
             state.check_result = None;

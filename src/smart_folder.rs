@@ -34,7 +34,7 @@ struct SearchTemplate {
     result_limit: Option<usize>,
 }
 
-pub(crate) fn export_template(definition: &Definition) -> Result<String, String> {
+pub fn export_template(definition: &Definition) -> Result<String, String> {
     let template = SearchTemplate {
         format: TEMPLATE_FORMAT.into(),
         version: 1,
@@ -50,7 +50,7 @@ pub(crate) fn export_template(definition: &Definition) -> Result<String, String>
     Ok(text)
 }
 
-pub(crate) fn import_template(text: &str, root: PathBuf) -> Result<Definition, String> {
+pub fn import_template(text: &str, root: PathBuf) -> Result<Definition, String> {
     if text.len() > MAX_TEMPLATE_BYTES {
         return Err("Search templates must fit in 64 KiB.".into());
     }

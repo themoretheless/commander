@@ -2557,8 +2557,8 @@ fn ownership_exclusion_filter_preserves_unknowns_as_nonmatches() {
 #[test]
 fn modified_date_panel_filter_roundtrips_calendar_bounds() {
     let facets = crate::panel::FacetSet {
-        modified_after: chrono::NaiveDate::from_ymd_opt(2025, 1, 1),
-        modified_before: chrono::NaiveDate::from_ymd_opt(2025, 1, 3),
+        modified_after: jiff::civil::Date::new(2025, 1, 1).ok(),
+        modified_before: jiff::civil::Date::new(2025, 1, 3).ok(),
         ..Default::default()
     };
     let query = from_panel_filter("", &facets);
@@ -2586,8 +2586,8 @@ fn modified_date_panel_filter_roundtrips_calendar_bounds() {
 #[test]
 fn created_and_changed_panel_filters_compose_and_roundtrip() {
     let facets = crate::panel::FacetSet {
-        created_after: chrono::NaiveDate::from_ymd_opt(2025, 1, 1),
-        changed_before: chrono::NaiveDate::from_ymd_opt(2025, 2, 1),
+        created_after: jiff::civil::Date::new(2025, 1, 1).ok(),
+        changed_before: jiff::civil::Date::new(2025, 2, 1).ok(),
         ..Default::default()
     };
     let query = from_panel_filter("", &facets);
@@ -2611,8 +2611,8 @@ fn created_and_changed_panel_filters_compose_and_roundtrip() {
 #[test]
 fn accessed_date_panel_filter_roundtrips_exclusive_utc_boundaries() {
     let facets = crate::panel::FacetSet {
-        accessed_after: chrono::NaiveDate::from_ymd_opt(2025, 1, 1),
-        accessed_before: chrono::NaiveDate::from_ymd_opt(2025, 1, 3),
+        accessed_after: jiff::civil::Date::new(2025, 1, 1).ok(),
+        accessed_before: jiff::civil::Date::new(2025, 1, 3).ok(),
         ..Default::default()
     };
     let query = from_panel_filter("", &facets);
@@ -2937,5 +2937,62 @@ fn owner_query_resolves_native_account_names() {
             MatchMode::Exact
         )
         .is_err()
+    );
+}
+
+#[test]
+fn pane_filter_payloads_are_validated_before_a_search_is_saved() {
+    for expression in ["filter:regex:[", "filter:xglob:["] {
+        // Parsing validates, so an uncompilable pane filter never reaches a
+        // search or a saved-search definition.
+        assert!(
+            Query::parse(expression, MatchMode::Exact).is_err(),
+            "an uncompilable pane filter must not parse: {expression}"
+        );
+    }
+    for expression in [
+        "filter:regex:^a+$",
+        "filter:glob:*.txt",
+        "filter:xglob:**/*.txt",
+        "filter:plain",
+    ] {
+        let query = Query::parse(expression, MatchMode::Exact).unwrap();
+        assert!(
+            query.validate().is_ok(),
+            "a valid pane filter must validate: {expression}"
+        );
+    }
+}
+
+#[test]
+fn apostrophes_inside_names_are_literal_and_quotes_still_delimit_values() {
+    let query = Query::parse("don't", MatchMode::Exact).unwrap();
+    assert!(query.validate().is_ok());
+    let round = Query::parse(&query.to_expression(), MatchMode::Exact).unwrap();
+    assert_eq!(round, query);
+
+    let quoted = Query::parse("name:\"bye now\"", MatchMode::Exact).unwrap();
+    assert_eq!(
+        quoted.predicates,
+        [crate::query::Predicate::NameContains("bye now".to_string())]
+    );
+}
+
+#[test]
+fn pane_filter_syntax_does_not_flip_smart_case() {
+    let class = Query::parse(r"case:smart filter:regex:\D name:readme", MatchMode::Exact).unwrap();
+    assert!(
+        !class.case_sensitive(),
+        "regex class syntax must not count as an uppercase literal"
+    );
+
+    let literal = Query::parse(
+        "case:smart filter:regex:README name:readme",
+        MatchMode::Exact,
+    )
+    .unwrap();
+    assert!(
+        literal.case_sensitive(),
+        "an uppercase literal in a pane filter still drives smart case"
     );
 }

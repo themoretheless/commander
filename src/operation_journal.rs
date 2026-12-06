@@ -1383,11 +1383,7 @@ pub fn mark_rolled_back(operation_id: &OperationId, key: &IdempotencyKey) -> Res
             OperationStatus::Completed,
         ],
         |step| {
-            let required_phase = if step
-                .destination_before
-                .as_ref()
-                .is_some_and(|identity| identity.exists)
-            {
+            let required_phase = if replaced_existing(step) {
                 RollbackPhase::DestinationRestored
             } else {
                 RollbackPhase::PrimaryReversed
@@ -1596,6 +1592,17 @@ fn prove_completed_effect(step: &OperationStep) -> Result<bool, String> {
 
 fn effect_path(step: &OperationStep) -> &Path {
     step.landing.as_deref().unwrap_or(&step.destination)
+}
+
+/// A step replaced an existing destination only when its effect actually
+/// landed on that destination. `Keep Both` lands on a new sibling, so its
+/// recorded `destination_before` describes a file that was never touched.
+fn replaced_existing(step: &OperationStep) -> bool {
+    effect_path(step) == step.destination
+        && step
+            .destination_before
+            .as_ref()
+            .is_some_and(|identity| identity.exists)
 }
 
 #[cfg(test)]

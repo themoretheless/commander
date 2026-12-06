@@ -1052,12 +1052,12 @@ pub fn stats() -> SchedulerStats {
     global_handle().stats()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "visual-qa"))]
 struct DeterministicBackend {
     state: Mutex<RuntimeState>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "visual-qa"))]
 impl WorkloadBackend for DeterministicBackend {
     fn submit_boxed(
         self: Arc<Self>,
@@ -1086,13 +1086,13 @@ impl WorkloadBackend for DeterministicBackend {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "visual-qa"))]
 #[derive(Clone)]
 pub(crate) struct DeterministicWorkload {
     backend: Arc<DeterministicBackend>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "visual-qa"))]
 impl DeterministicWorkload {
     pub(crate) fn new(limits: SchedulerLimits) -> Self {
         Self {

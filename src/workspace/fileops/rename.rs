@@ -152,8 +152,14 @@ pub fn commit_rename(workspace: &mut Workspace, old: &Path, new_name: &str) -> R
         .unwrap_or_default();
     // Compare the untrimmed text too: committing " notes.txt" unchanged must
     // not strip the spaces the name really has.
-    if new_name == old_name || new_name.trim() == old_name {
+    if new_name == old_name {
         return Ok(()); // nothing to do
+    }
+    // The app trims names on every surface, so an edit that only adds or
+    // removes surrounding spaces cannot rename anything. Say so instead of
+    // reporting success and leaving the file untouched.
+    if new_name.trim() == old_name {
+        return Err("The name is unchanged: leading and trailing spaces are ignored".to_string());
     }
     let new_name = new_name.trim();
     let case_insensitive = old

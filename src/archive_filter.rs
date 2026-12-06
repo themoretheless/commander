@@ -59,7 +59,7 @@ impl ModifiedFilter {
                 before: None,
             });
         }
-        let date = |text: &str| -> Result<Option<chrono::NaiveDate>, String> {
+        let date = |text: &str| -> Result<Option<jiff::civil::Date>, String> {
             let text = text.trim();
             if text.is_empty() {
                 return Ok(None);
@@ -75,19 +75,12 @@ impl ModifiedFilter {
             {
                 return Err(error.into());
             }
-            chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            jiff::civil::Date::strptime("%Y-%m-%d", text)
                 .map(Some)
                 .map_err(|_| error.into())
         };
-        let instant = |date: chrono::NaiveDate| -> Result<std::time::SystemTime, String> {
-            let seconds = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-            let duration = std::time::Duration::from_secs(seconds.unsigned_abs());
-            (if seconds >= 0 {
-                std::time::UNIX_EPOCH.checked_add(duration)
-            } else {
-                std::time::UNIX_EPOCH.checked_sub(duration)
-            })
-            .ok_or_else(|| error.into())
+        let instant = |date: jiff::civil::Date| -> Result<std::time::SystemTime, String> {
+            crate::clock::utc_midnight(date).ok_or_else(|| error.into())
         };
         let (since, before) = if let Some((a, b)) = input.split_once("..") {
             (
@@ -96,10 +89,11 @@ impl ModifiedFilter {
             )
         } else {
             let day = date(input)?.ok_or_else(|| error.to_string())?;
-            (
-                Some(instant(day)?),
-                Some(instant(day.succ_opt().ok_or_else(|| error.to_string())?)?),
-            )
+            let since = instant(day)?;
+            let before = since
+                .checked_add(std::time::Duration::from_secs(86400))
+                .ok_or(error)?;
+            (Some(since), Some(before))
         };
         if (since.is_none() && before.is_none()) || since.zip(before).is_some_and(|(a, b)| a >= b) {
             return Err(error.into());
@@ -111,12 +105,24 @@ impl ModifiedFilter {
     }
 
     pub fn utc_bounds(&self) -> (Option<String>, Option<String>) {
-        let date = |time| {
-            chrono::DateTime::<chrono::Utc>::from(time)
-                .date_naive()
-                .to_string()
+        let date = |time: std::time::SystemTime| {
+            // The exclusive end of the last input year can be year 10000.
+            if crate::clock::utc_midnight(jiff::civil::Date::MAX)
+                .and_then(|day| day.checked_add(std::time::Duration::from_secs(86400)))
+                == Some(time)
+            {
+                return Some("+10000-01-01".to_owned());
+            }
+            let elapsed = match time.duration_since(std::time::UNIX_EPOCH) {
+                Ok(duration) => jiff::SignedDuration::try_from(duration).ok()?,
+                Err(error) => -jiff::SignedDuration::try_from(error.duration()).ok()?,
+            };
+            jiff::civil::Date::constant(1970, 1, 1)
+                .checked_add(elapsed)
+                .ok()
+                .map(|date| date.to_string())
         };
-        (self.since.map(date), self.before.map(date))
+        (self.since.and_then(date), self.before.and_then(date))
     }
 
     pub fn matches(&self, modified: Option<std::time::SystemTime>) -> bool {
@@ -481,7 +487,10 @@ mod tests {
                 .matches(Some(UNIX_EPOCH - Duration::from_secs(1)))
         );
         assert!(ModifiedFilter::compile("2024-02-29").is_ok());
-        assert!(ModifiedFilter::compile("9999-12-31").is_ok());
+        assert_eq!(
+            ModifiedFilter::compile("9999-12-31").unwrap().utc_bounds(),
+            (Some("9999-12-31".into()), Some("+10000-01-01".into()))
+        );
         for text in [
             "2023-02-29",
             "2026-13-01",

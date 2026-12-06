@@ -14,16 +14,16 @@ use std::time::SystemTime;
 mod patterns;
 pub use patterns::*;
 mod literals;
-pub(crate) use literals::parse_age_seconds;
+pub use literals::parse_age_seconds;
 #[cfg(any(unix, test))]
-pub(crate) use literals::parse_owner;
+pub use literals::parse_owner;
 use literals::*;
 pub use literals::{format_bytes, parse_allocated, parse_bytes, parse_depth, parse_size};
 
 const SECONDS_PER_DAY: u64 = 86_400;
-pub(crate) const MAX_MATCH_CONTEXT_LINES: usize = 5;
-pub(crate) const MAX_ALTERNATIVE_TERMS: usize = 64;
-pub(crate) const MAX_ALTERNATIVE_BYTES: usize = 64 * 1024;
+pub const MAX_MATCH_CONTEXT_LINES: usize = 5;
+pub const MAX_ALTERNATIVE_TERMS: usize = 64;
+pub const MAX_ALTERNATIVE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum MatchMode {
@@ -236,17 +236,20 @@ impl TypeCondition {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LocalIgnoreSource {
-    DotIgnore,
-    FdIgnore,
-    RgIgnore,
+    #[serde(rename = "DotIgnore")]
+    Dot,
+    #[serde(rename = "FdIgnore")]
+    Fd,
+    #[serde(rename = "RgIgnore")]
+    Rg,
 }
 
 impl LocalIgnoreSource {
     fn query_field(self) -> &'static str {
         match self {
-            Self::DotIgnore => "dotignore",
-            Self::FdIgnore => "fdignore",
-            Self::RgIgnore => "rgignore",
+            Self::Dot => "dotignore",
+            Self::Fd => "fdignore",
+            Self::Rg => "rgignore",
         }
     }
 }
@@ -416,7 +419,7 @@ pub enum Predicate {
     MinAgeDays(u64),
 }
 
-pub(crate) fn path_glob_field(exclude: bool, ignore_case: bool, full: bool) -> &'static str {
+pub fn path_glob_field(exclude: bool, ignore_case: bool, full: bool) -> &'static str {
     match (exclude, ignore_case, full) {
         (false, false, false) => "pathglob",
         (true, false, false) => "notpathglob",
@@ -992,7 +995,7 @@ impl Predicate {
     }
 }
 
-pub(crate) fn parse_search_time(value: &str) -> Result<SystemTime, QueryError> {
+pub fn parse_search_time(value: &str) -> Result<SystemTime, QueryError> {
     let Some(seconds) = value.strip_prefix('@') else {
         return parse_absolute_time(value);
     };
@@ -1021,31 +1024,16 @@ pub fn parse_absolute_time(value: &str) -> Result<SystemTime, QueryError> {
             "expected YYYY-MM-DD (UTC) or RFC 3339 time with offset",
         )
     };
-    let timestamp =
-        if value.len() == 10 && value.as_bytes()[4] == b'-' && value.as_bytes()[7] == b'-' {
-            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                .map_err(|_| invalid())?
-                .and_hms_opt(0, 0, 0)
-                .ok_or_else(invalid)?
-                .and_utc()
-        } else {
-            chrono::DateTime::parse_from_rfc3339(value)
-                .map_err(|_| invalid())?
-                .to_utc()
-        };
-    let seconds = timestamp.timestamp();
-    let nanos = timestamp.timestamp_subsec_nanos();
-    if nanos >= 1_000_000_000 {
-        return Err(invalid());
-    }
-    let whole = if seconds >= 0 {
-        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds.unsigned_abs()))
+    if value.len() == 10 {
+        jiff::civil::Date::strptime("%Y-%m-%d", value)
+            .ok()
+            .and_then(crate::clock::utc_midnight)
+            .ok_or_else(invalid)
     } else {
-        std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(seconds.unsigned_abs()))
-    };
-    whole
-        .and_then(|time| time.checked_add(std::time::Duration::from_nanos(u64::from(nanos))))
-        .ok_or_else(invalid)
+        crate::clock::OffsetTimestamp::parse(value)
+            .and_then(|t| t.instant.try_into().ok())
+            .ok_or_else(invalid)
+    }
 }
 
 /// Whether lexical metadata describes a regular Unix file with any execute bit.
@@ -1364,11 +1352,9 @@ impl Query {
                         "git-global" => Predicate::GitGlobalIgnore(enabled),
                         "git-exclude" => Predicate::GitRepositoryExclude(enabled),
                         "git-required" => Predicate::GitRequiredForIgnore(enabled),
-                        "dotignore" => {
-                            Predicate::LocalIgnore(LocalIgnoreSource::DotIgnore, enabled)
-                        }
-                        "fdignore" => Predicate::LocalIgnore(LocalIgnoreSource::FdIgnore, enabled),
-                        "rgignore" => Predicate::LocalIgnore(LocalIgnoreSource::RgIgnore, enabled),
+                        "dotignore" => Predicate::LocalIgnore(LocalIgnoreSource::Dot, enabled),
+                        "fdignore" => Predicate::LocalIgnore(LocalIgnoreSource::Fd, enabled),
+                        "rgignore" => Predicate::LocalIgnore(LocalIgnoreSource::Rg, enabled),
                         "ignore-case" => Predicate::IgnoreRulesCaseInsensitive(enabled),
                         "ignore-bypass" => Predicate::BypassIgnoreFiles(enabled),
                         "ignore-auto" => {
@@ -1599,13 +1585,36 @@ impl Query {
                 | Predicate::ContentWordRegexExcludes(value) => {
                     evidence.merge(regex_case_evidence(value));
                 }
+                Predicate::NameFilter(value) => {
+                    // Pane-filter syntax (glob/regex/xglob prefixes) carries
+                    // its own case rules; only its literal payload may drive
+                    // smart case, never class syntax such as `\D` or `[A-Z]`.
+                    let payload = value
+                        .strip_prefix(crate::name_filter::CASE_PREFIX)
+                        .map_or(value.as_str(), crate::name_filter::normalized_query);
+                    if let Some(pattern) = payload.strip_prefix(crate::name_filter::REGEX_PREFIX) {
+                        evidence.merge(regex_case_evidence(pattern));
+                    } else if let Some(pattern) = payload
+                        .strip_prefix(crate::name_filter::EXTENDED_GLOB_PREFIX)
+                        .or_else(|| {
+                            payload.strip_prefix(crate::name_filter::EXCLUDE_EXTENDED_GLOB_PREFIX)
+                        })
+                        .or_else(|| payload.strip_prefix(crate::name_filter::EXCLUDE_GLOB_PREFIX))
+                        .or_else(|| payload.strip_prefix(crate::name_filter::GLOB_PREFIX))
+                    {
+                        for character in pattern.chars().filter(|ch| !matches!(ch, '*' | '?')) {
+                            evidence.character(character);
+                        }
+                    } else {
+                        evidence.literal(payload);
+                    }
+                }
                 Predicate::NameExact(value)
                 | Predicate::NameNotExact(value)
                 | Predicate::ContentWord(value)
                 | Predicate::ContentWordExcludes(value)
                 | Predicate::ContentLine(value)
                 | Predicate::ContentLineExcludes(value)
-                | Predicate::NameFilter(value)
                 | Predicate::PathExact { path: value, .. }
                 | Predicate::Extension(value) => evidence.literal(value),
                 Predicate::ExtensionsAny(values) => {
@@ -1776,6 +1785,10 @@ impl Query {
             | Predicate::ExcludeFileGlob(value) = predicate
             {
                 compile_name_glob(value, case_sensitive)?;
+            }
+            if let Predicate::NameFilter(value) = predicate {
+                crate::name_filter::validate(value, case_sensitive)
+                    .map_err(|message| QueryError::new(value.clone(), message))?;
             }
             if let Predicate::PathExactAny(paths) = predicate {
                 for path in paths {

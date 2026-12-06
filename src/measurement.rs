@@ -288,7 +288,7 @@ pub struct RegressionExplanation {
 impl RegressionExplanation {
     /// Why this explanation cannot waive a regression on `today`, or `None`
     /// when it is complete and unexpired.
-    fn problem(&self, today: chrono::NaiveDate) -> Option<String> {
+    fn problem(&self, today: jiff::civil::Date) -> Option<String> {
         let missing: Vec<&str> = [
             ("owner", self.owner.as_str()),
             ("reason", self.reason.as_str()),
@@ -302,7 +302,7 @@ impl RegressionExplanation {
         if !missing.is_empty() {
             return Some(format!("is missing {}", missing.join(", ")));
         }
-        match chrono::NaiveDate::parse_from_str(&self.expires_on, "%Y-%m-%d") {
+        match jiff::civil::Date::strptime("%Y-%m-%d", &self.expires_on) {
             Err(_) => Some(format!(
                 "has an invalid expires_on {:?} (expected YYYY-MM-DD)",
                 self.expires_on
@@ -466,7 +466,7 @@ pub fn evaluate_performance_gate(
         }
         let regression_limit =
             budget.baseline_p95_ms * (1.0 + budget.allowed_regression_percent / 100.0);
-        let today = chrono::Local::now().date_naive();
+        let today = jiff::ZonedDateTime::now().date();
         let verdicts: Vec<Option<String>> = budgets
             .regression_explanations
             .iter()
@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn regression_explanation_problem_names_missing_invalid_and_expired() {
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 10, 14).unwrap();
+        let today = jiff::civil::Date::new(2026, 10, 14).unwrap();
         let explanation = |owner: &str, expires_on: &str| RegressionExplanation {
             metric: MetricName::StartupTotal,
             owner: owner.to_string(),

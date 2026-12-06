@@ -384,7 +384,7 @@ pub fn compile_search_path_mask(
     compile_path_mask(value, case_sensitive, false, false)
 }
 
-pub(crate) fn compile_query_path_mask(
+pub fn compile_query_path_mask(
     value: &str,
     case_sensitive: bool,
     full: bool,

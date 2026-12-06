@@ -281,58 +281,131 @@ impl TrashPort for NativeTrash {
         if !target.expected.same_binding(&current) {
             return TrashItemOutcome::StaleBinding;
         }
-        match trash::delete(&target.path) {
+        match trash_item(&target.path) {
             Ok(()) => TrashItemOutcome::Trashed,
-            Err(error) => TrashItemOutcome::Failed(classify_trash_failure(error)),
+            Err(error) => TrashItemOutcome::Failed(error),
         }
     }
 }
 
-fn classify_trash_failure(error: trash::Error) -> NativeFailure {
-    match error {
-        trash::Error::Os { code, description } => {
-            let mut failure = NativeFailure::from_io(&std::io::Error::from_raw_os_error(code));
-            if !description.is_empty() {
-                failure.message = description;
-            }
-            failure
+/// Resolve only the parent. Recycling a symlink must move the link itself.
+fn trash_item(path: &Path) -> Result<(), NativeFailure> {
+    let name = path.file_name().ok_or_else(|| NativeFailure {
+        kind: NativeFailureKind::InvalidInput,
+        message: "filesystem roots and parent references cannot be moved to Trash".into(),
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = parent.canonicalize().map_err(|err| {
+        let mut failure = NativeFailure::from_io(&err);
+        if failure.kind == NativeFailureKind::NotFound {
+            failure.kind = NativeFailureKind::Stale;
         }
-        #[cfg(all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        ))]
-        trash::Error::FileSystem { source, .. } => NativeFailure::from_io(&source),
-        trash::Error::TargetedRoot => NativeFailure {
-            kind: NativeFailureKind::InvalidInput,
-            message: "filesystem roots cannot be moved to Trash".to_string(),
-        },
-        trash::Error::CouldNotAccess { target } => NativeFailure {
-            kind: NativeFailureKind::Unknown,
-            message: format!("Trash could not access {target}"),
-        },
-        trash::Error::CanonicalizePath { original } => NativeFailure {
-            kind: NativeFailureKind::Stale,
-            message: format!(
-                "Trash could not resolve the parent of {}",
-                original.display()
-            ),
-        },
-        trash::Error::ConvertOsString { original } => NativeFailure {
-            kind: NativeFailureKind::InvalidInput,
-            message: format!("Trash could not represent path {original:?}"),
-        },
-        trash::Error::Unknown { description } => NativeFailure {
-            kind: NativeFailureKind::Unknown,
-            message: description,
-        },
-        other @ (trash::Error::RestoreCollision { .. } | trash::Error::RestoreTwins { .. }) => {
+        failure.message = format!("cannot resolve {}: {err}", path.display());
+        failure
+    })?;
+    recycle(&parent.join(name))
+}
+
+#[cfg(target_os = "macos")]
+fn recycle(path: &Path) -> Result<(), NativeFailure> {
+    use objc2_foundation::{NSFileManager, NSURL};
+    let url = NSURL::from_file_path(path).ok_or_else(|| NativeFailure {
+        kind: NativeFailureKind::InvalidInput,
+        message: format!("invalid Trash path: {}", path.display()),
+    })?;
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, None)
+        .map_err(|error| {
+            let kind = match (error.domain().to_string().as_str(), error.code()) {
+                ("NSPOSIXErrorDomain", code) => {
+                    NativeFailure::from_io(&std::io::Error::from_raw_os_error(code as i32)).kind
+                }
+                ("NSCocoaErrorDomain", 4 | 260) => NativeFailureKind::NotFound,
+                ("NSCocoaErrorDomain", 257 | 513) => NativeFailureKind::Denied,
+                ("NSCocoaErrorDomain", 642) => NativeFailureKind::ReadOnly,
+                ("NSCocoaErrorDomain", 3072) => NativeFailureKind::Cancelled,
+                _ => NativeFailureKind::Unknown,
+            };
             NativeFailure {
-                kind: NativeFailureKind::Unknown,
-                message: other.to_string(),
+                kind,
+                message: error.localizedDescription().to_string(),
             }
+        })
+}
+
+#[cfg(windows)]
+fn recycle(path: &Path) -> Result<(), NativeFailure> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::{System::Com::*, UI::Shell::*},
+        core::PCWSTR,
+    };
+    let name: Vec<u16> = dunce::simplified(path)
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // Pair every successful COM initialization, including S_FALSE, with one release.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(shell_error)?;
+        let result = (|| -> windows::core::Result<bool> {
+            let operation: IFileOperation =
+                CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            operation.SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_NO_UI | FOFX_EARLYFAILURE)?;
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None)?;
+            operation.DeleteItem(&item, None)?;
+            operation.PerformOperations()?;
+            Ok(operation.GetAnyOperationsAborted()?.as_bool())
+        })();
+        CoUninitialize();
+        if result.map_err(shell_error)? {
+            return Err(NativeFailure {
+                kind: NativeFailureKind::Cancelled,
+                message: "Recycle Bin operation was aborted".into(),
+            });
         }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn shell_error(error: windows::core::Error) -> NativeFailure {
+    let code = error.code().0 as u32;
+    let kind = if code >> 16 == 0x8007 {
+        NativeFailure::from_io(&std::io::Error::from_raw_os_error((code & 0xffff) as i32)).kind
+    } else {
+        NativeFailureKind::Unknown
+    };
+    NativeFailure {
+        kind,
+        message: error.to_string(),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn recycle(path: &Path) -> Result<(), NativeFailure> {
+    let result = std::process::Command::new("gio")
+        .args(["trash", "--"])
+        .arg(path)
+        .output()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                NativeFailure::unsupported("gio is required to move files to the desktop Trash")
+            } else {
+                NativeFailure::from_io(&err)
+            }
+        })?;
+    match helper_failure_message("gio trash", result.status, &result.stderr) {
+        Some(message) => Err(NativeFailure {
+            kind: NativeFailureKind::Unknown,
+            message,
+        }),
+        None => Ok(()),
     }
 }
 
@@ -496,7 +569,7 @@ pub struct VolumeSpace {
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Default)]
-pub(crate) struct MountedFilesystem {
+pub struct MountedFilesystem {
     pub name: String,
     pub read_only: bool,
     pub source: String,
@@ -520,7 +593,7 @@ fn mount_source_label(source: &[u8]) -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn mounted_roots() -> std::collections::BTreeMap<std::path::PathBuf, MountedFilesystem> {
+pub fn mounted_roots() -> std::collections::BTreeMap<std::path::PathBuf, MountedFilesystem> {
     use std::os::unix::ffi::OsStrExt;
 
     let mut entries = Vec::<std::mem::MaybeUninit<libc::statfs>>::with_capacity(512);
@@ -669,7 +742,7 @@ fn volume_space_from_blocks(
 }
 
 #[cfg(unix)]
-pub(crate) fn probe_volume_space(path: &Path) -> Option<VolumeSpace> {
+pub fn probe_volume_space(path: &Path) -> Option<VolumeSpace> {
     let path = path.to_path_buf();
     run_bounded(
         ProbeKey::VolumeSpace(path.clone()),
@@ -689,7 +762,7 @@ pub(crate) fn probe_volume_space(path: &Path) -> Option<VolumeSpace> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn probe_volume_space(_path: &Path) -> Option<VolumeSpace> {
+pub fn probe_volume_space(_path: &Path) -> Option<VolumeSpace> {
     None
 }
 
@@ -925,42 +998,16 @@ mod tests {
     }
 
     #[test]
-    fn trash_errors_map_to_failure_kinds() {
-        // The OS code picks the kind; a non-empty description replaces the
-        // generic OS text, an empty one keeps it.
-        #[cfg(unix)]
-        let denied = libc::EACCES;
-        #[cfg(windows)]
-        let denied = 5; // ERROR_ACCESS_DENIED
-        let described = classify_trash_failure(trash::Error::Os {
-            code: denied,
-            description: "Trash refused the item".to_string(),
-        });
-        assert_eq!(described.kind, NativeFailureKind::Denied);
-        assert_eq!(described.message, "Trash refused the item");
-        let bare = classify_trash_failure(trash::Error::Os {
-            code: denied,
-            description: String::new(),
-        });
-        assert_eq!(bare.kind, NativeFailureKind::Denied);
+    fn trash_rejects_roots_and_missing_parents_before_using_the_desktop() {
+        let temp = crate::testutil::TempDir::new();
+        let root = temp.path().ancestors().last().unwrap();
         assert_eq!(
-            bare.message,
-            std::io::Error::from_raw_os_error(denied).to_string()
+            trash_item(root).unwrap_err().kind,
+            NativeFailureKind::InvalidInput
         );
-
-        let root = classify_trash_failure(trash::Error::TargetedRoot);
-        assert_eq!(root.kind, NativeFailureKind::InvalidInput);
-        assert!(root.message.contains("roots"), "{}", root.message);
-        let stale = classify_trash_failure(trash::Error::CanonicalizePath {
-            original: std::path::PathBuf::from("gone").join("item.txt"),
-        });
-        assert_eq!(stale.kind, NativeFailureKind::Stale);
-        assert!(stale.message.contains("item.txt"), "{}", stale.message);
-        let unknown = classify_trash_failure(trash::Error::Unknown {
-            description: "dbus said no".to_string(),
-        });
-        assert_eq!(unknown.kind, NativeFailureKind::Unknown);
-        assert_eq!(unknown.message, "dbus said no");
+        let failure = trash_item(&temp.path().join("missing/item.txt")).unwrap_err();
+        assert_eq!(failure.kind, NativeFailureKind::Stale);
+        assert!(failure.message.contains("item.txt"));
     }
 
     #[test]

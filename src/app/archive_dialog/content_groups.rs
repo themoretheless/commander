@@ -634,31 +634,9 @@ impl ContentKeep {
         if text.is_empty() {
             return Ok(None);
         }
-        let time = if text.len() == 10 {
-            chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
-                .map_err(|_| error.to_string())?
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_utc()
-        } else {
-            chrono::DateTime::parse_from_rfc3339(text)
-                .map_err(|_| error.to_string())?
-                .to_utc()
-        };
-        let seconds = time.timestamp();
-        let nanos = time.timestamp_subsec_nanos();
-        if nanos >= 1_000_000_000 {
-            return Err(error.into());
-        }
-        let duration = std::time::Duration::from_secs(seconds.unsigned_abs());
-        let base = if seconds >= 0 {
-            std::time::UNIX_EPOCH.checked_add(duration)
-        } else {
-            std::time::UNIX_EPOCH.checked_sub(duration)
-        };
-        base.and_then(|time| time.checked_add(std::time::Duration::from_nanos(nanos.into())))
+        crate::query::parse_absolute_time(text)
             .map(Some)
-            .ok_or_else(|| error.into())
+            .map_err(|_| error.to_string())
     }
     pub(super) fn ui(&mut self, ui: &mut egui::Ui) -> bool {
         ui.label(

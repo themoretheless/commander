@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 mod commands;
 mod delete;
 mod fileops;
-pub(crate) use fileops::LinkKind;
-pub(crate) use fileops::{document_templates, document_templates_dir};
+pub use fileops::LinkKind;
+pub use fileops::{document_templates, document_templates_dir};
 mod space_probe;
 pub mod tabs;
 mod transfer_queue;
@@ -384,7 +384,7 @@ struct TransferPolicies {
     symlink_override: Option<crate::filesystem_policy::SymlinkPolicy>,
 }
 
-pub(crate) struct StagedFiles {
+pub struct StagedFiles {
     kind: TransferKind,
     entries: Vec<FileEntry>,
     by_path: std::collections::HashMap<PathBuf, usize>,

@@ -136,7 +136,7 @@ impl Page {
     }
 }
 
-pub(crate) fn byte_text(bytes: &[u8], format: ByteFormat) -> String {
+pub fn byte_text(bytes: &[u8], format: ByteFormat) -> String {
     use std::fmt::Write;
     let mut text = String::with_capacity(bytes.len() * 4);
     for (index, byte) in bytes.iter().enumerate() {

@@ -1294,8 +1294,8 @@ impl App {
             }
 
             ui.add_space(10.0);
-            if let Some((sync, index)) = sync.zip(sync_row) {
-                if let Some(row) = super::sync_dialog::compared_row(sync, index, &state.paths) {
+            if let Some((sync, index)) = sync.zip(sync_row)
+                && let Some(row) = super::sync_dialog::compared_row(sync, index, &state.paths) {
                     ui.horizontal_wrapped(|ui| {
                         use crate::sync::SyncDirection;
                         for (direction, label) in [
@@ -1313,7 +1313,6 @@ impl App {
                         }
                     });
                 }
-            }
             ui.horizontal(|ui| {
                 if ui
                     .add(super::dialog_button(

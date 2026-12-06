@@ -12,7 +12,7 @@ pub(super) mod name_import;
 mod result_template;
 mod results;
 mod state;
-pub(crate) use state::{RESULT_MASK_PRESET_LIMIT, RESULT_MASK_PRESET_NAME_LIMIT, ResultMaskPreset};
+pub use state::{RESULT_MASK_PRESET_LIMIT, RESULT_MASK_PRESET_NAME_LIMIT, ResultMaskPreset};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ContentBoundary {
@@ -658,12 +658,18 @@ impl App {
                         generation,
                         summary,
                     } if generation == state.generation => {
+                        // Completion reorders the streamed rows; keep the
+                        // highlighted file, not the row number, so Enter after
+                        // completion still acts on what the user selected.
+                        let clock = SystemTime::now();
+                        let highlighted = state.capture_highlight(clock);
                         crate::search::stabilize_hits(&state.stable_order, &mut state.results);
                         state.stable_order = state
                             .results
                             .iter()
                             .map(|hit| hit.identity.clone())
                             .collect();
+                        state.restore_highlight(highlighted, clock);
                         state.scanned = summary.scanned;
                         state.matched = summary.matched;
                         state.elapsed = summary.elapsed;
@@ -1811,9 +1817,9 @@ impl App {
                                     }
                                 }
                                 for (source, filename) in [
-                                    (crate::query::LocalIgnoreSource::DotIgnore, ".ignore"),
-                                    (crate::query::LocalIgnoreSource::FdIgnore, ".fdignore"),
-                                    (crate::query::LocalIgnoreSource::RgIgnore, ".rgignore"),
+                                    (crate::query::LocalIgnoreSource::Dot, ".ignore"),
+                                    (crate::query::LocalIgnoreSource::Fd, ".fdignore"),
+                                    (crate::query::LocalIgnoreSource::Rg, ".rgignore"),
                                 ] {
                                     let current = query.predicates.iter().rev().find_map(|predicate| match predicate {
                                         Predicate::LocalIgnore(found, enabled) if *found == source => Some(*enabled),
@@ -2258,7 +2264,7 @@ impl App {
                             (crate::search_order::Group::MatchedText, "Matched text"),
                             (crate::search_order::Group::MatchLine, "First match line"),
                             (crate::search_order::Group::OwnerId, "Owner ID (UID)"),
-                            (crate::search_order::Group::GroupId, "Group ID (GID)"),
+                            (crate::search_order::Group::UnixGid, "Group ID (GID)"),
                             (crate::search_order::Group::Kind, "File kind"),
                             (crate::search_order::Group::Archive, "Archive"),
                             (crate::search_order::Group::ArchiveFolder, "Folder inside archive"),
@@ -3581,15 +3587,24 @@ impl App {
                                 .hint_text("Saved search name")
                                 .margin(egui::vec2(6.0, 4.0)),
                         );
-                        let can_save =
-                            !state.save_name.trim().is_empty() && state.build_query().is_ok();
+                        // A saved search must be runnable: the same validation
+                        // the search start uses runs here, so a bad pane-filter
+                        // pattern cannot be persisted.
+                        let save_query = state
+                            .build_query()
+                            .and_then(|query| query.validate().map(|()| query));
+                        let can_save = !state.save_name.trim().is_empty() && save_query.is_ok();
                         let enter = name.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                        if ui
-                            .add_enabled(can_save, egui::Button::new("Save"))
-                            .clicked()
-                            || (enter && can_save)
-                        {
+                        let save_button = ui.add_enabled(can_save, egui::Button::new("Save"));
+                        let save_button = match &save_query {
+                            Err(error) => save_button.on_disabled_hover_text(format!(
+                                "{}: {}",
+                                error.token, error.message
+                            )),
+                            Ok(_) => save_button,
+                        };
+                        if save_button.clicked() || (enter && can_save) {
                             save = true;
                         }
                     });
@@ -4058,16 +4073,15 @@ impl App {
         }
         if save {
             let definition = self.ui.modals.find.as_ref().and_then(|state| {
-                state
-                    .build_query()
-                    .ok()
-                    .map(|query| crate::smart_folder::Definition {
-                        pinned: false,
-                        result_limit: Some(state.result_limit),
-                        name: state.save_name.trim().to_string(),
-                        root: state.root.clone(),
-                        query,
-                    })
+                let query = state.build_query().ok()?;
+                query.validate().ok()?;
+                Some(crate::smart_folder::Definition {
+                    pinned: false,
+                    result_limit: Some(state.result_limit),
+                    name: state.save_name.trim().to_string(),
+                    root: state.root.clone(),
+                    query,
+                })
             });
             if let Some(definition) = definition {
                 let name = definition.name.clone();

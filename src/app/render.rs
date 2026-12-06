@@ -1975,10 +1975,10 @@ impl App {
                                 |value| {
                                     crate::query::parse_absolute_time(value)
                                         .map_err(|_| "Enter a date as YYYY-MM-DD")?;
-                                    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                                    jiff::civil::Date::strptime("%Y-%m-%d", value)
                                         .map_err(|_| "Enter a date as YYYY-MM-DD")
                                 },
-                                (false, |date: chrono::NaiveDate| date.to_string()),
+                                (false, |date: jiff::civil::Date| date.to_string()),
                             ) {
                                 (*after, *before) = bounds;
                             }

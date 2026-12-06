@@ -475,6 +475,23 @@ pub(super) fn extract_tar_members(
             }
             continue;
         }
+        if member.is_symlink {
+            // The external tar creates a link target verbatim; an absolute
+            // target or one that climbs out of the destination would plant an
+            // escaping link. ZIP validates the target instead; TAR extraction
+            // does not carry it yet, so refuse the member rather than write an
+            // unchecked link.
+            report.skipped_links += 1;
+            continue;
+        }
+        if member.file_type_bits != 0 {
+            // Character/block devices and FIFOs must not be minted in the
+            // extraction folder; hard links (no type bits) still extract.
+            report
+                .errors
+                .push(format!("Skipped special member {}", member.path.display()));
+            continue;
+        }
         let out = dest_dir.join(&member.path);
         if out.exists() {
             report.skipped_existing += 1;
@@ -561,12 +578,22 @@ pub(super) fn extract_tar_members(
         report.errors.push("Extraction cancelled".to_string());
         return Ok(report);
     };
+    // Duplicate member names collapse onto one output path (tar's last copy
+    // wins), so count files that exist, not requested operands.
+    let unique_outputs: std::collections::HashSet<&Path> =
+        wanted_outputs.iter().map(PathBuf::as_path).collect();
+    if unique_outputs.len() != wanted_outputs.len() {
+        report.errors.push(format!(
+            "Archive repeats {} member path(s); the last copy wins",
+            wanted_outputs.len() - unique_outputs.len()
+        ));
+    }
     if output.status.success() {
-        report.extracted += wanted.len();
+        report.extracted += unique_outputs.len();
     } else {
         // tar keeps going past a failed member, so some files may have
         // landed; none existed before this run, so whatever exists now did.
-        report.extracted += wanted_outputs
+        report.extracted += unique_outputs
             .iter()
             .filter(|out| fs::symlink_metadata(out).is_ok())
             .count();

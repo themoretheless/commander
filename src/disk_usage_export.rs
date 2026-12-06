@@ -50,6 +50,11 @@ fn relative<'a>(root: &Path, path: &'a Path) -> Result<&'a str, String> {
         .to_str()
         .ok_or_else(|| "Report paths must be lossless UTF-8".into())
 }
+
+/// Apply the shared spreadsheet-injection policy to a CSV text cell.
+fn csv_cell(value: &str) -> String {
+    crate::listing_export::spreadsheet_cell(value).into_owned()
+}
 fn validate(snapshot: &OverviewSnapshot) -> Result<&str, String> {
     let root = text(&snapshot.root)?;
     if snapshot.nodes.len() > crate::tree_overview::NODE_CAP
@@ -84,8 +89,8 @@ fn excluded_files(snapshot: &OverviewSnapshot) -> Result<Vec<&str>, String> {
 }
 
 fn utc_timestamp(time: Option<std::time::SystemTime>) -> Option<String> {
-    time.and_then(crate::search::utc_datetime)
-        .map(|utc| utc.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+    time.and_then(|time| jiff::Timestamp::try_from(time).ok())
+        .map(crate::clock::precise_utc)
 }
 
 #[derive(Serialize)]
@@ -810,9 +815,9 @@ impl SavedSummary {
         for (row_type, change) in std::iter::once(("total", total)).chain(items) {
             writer
                 .write_record([
-                    root.to_owned(),
+                    csv_cell(root),
                     row_type.to_owned(),
-                    text(change.path)?.to_owned(),
+                    csv_cell(text(change.path)?),
                     self.metric.key().to_owned(),
                     self.metric.unit().to_owned(),
                     change
@@ -1034,23 +1039,13 @@ pub fn mounted_volumes_csv(
         };
         let filesystem = filesystems.get(root);
         let read_only = filesystem.map_or("", |fs| if fs.read_only { "true" } else { "false" });
-        let source = filesystem.map_or("", |fs| fs.source.as_str());
-        let source = if source.trim_start().starts_with(['=', '+', '-', '@']) {
-            std::borrow::Cow::Owned(format!("'{source}"))
-        } else {
-            std::borrow::Cow::Borrowed(source)
-        };
+        let mut cells = vec![csv_cell(text(root)?), status.to_string()];
+        cells.extend(values.iter().cloned());
+        cells.push(csv_cell(filesystem.map_or("", |fs| fs.name.as_str())));
+        cells.push(read_only.to_string());
+        cells.push(csv_cell(filesystem.map_or("", |fs| fs.source.as_str())));
         writer
-            .write_record(
-                [text(root)?, status]
-                    .into_iter()
-                    .chain(values.iter().map(String::as_str))
-                    .chain([
-                        filesystem.map_or("", |fs| fs.name.as_str()),
-                        read_only,
-                        source.as_ref(),
-                    ]),
-            )
+            .write_record(&cells)
             .map_err(|error| error.to_string())?;
     }
     let output = writer.into_inner().map_err(|error| error.to_string())?;
@@ -1108,7 +1103,7 @@ pub fn extensions_csv(
         writer
             .write_record(
                 [
-                    root.to_owned(),
+                    csv_cell(root),
                     group.into(),
                     extension,
                     total.files.to_string(),
@@ -1193,10 +1188,10 @@ pub fn ranked_files_csv(
         writer
             .write_record(
                 [
-                    root.to_owned(),
+                    csv_cell(root),
                     (index + 1).to_string(),
-                    text(&file.path)?.to_owned(),
-                    relative(&snapshot.root, &file.path)?.to_owned(),
+                    csv_cell(text(&file.path)?),
+                    csv_cell(relative(&snapshot.root, &file.path)?),
                     snapshot.metric.key().into(),
                     file.bytes().to_string(),
                     snapshot.cancelled.to_string(),
@@ -1380,9 +1375,9 @@ pub fn visible_csv(
         writer
             .write_record(
                 [
-                    root.to_owned(),
-                    text(&node.path)?.to_owned(),
-                    relative(&snapshot.root, &node.path)?.to_owned(),
+                    csv_cell(root),
+                    csv_cell(text(&node.path)?),
+                    csv_cell(relative(&snapshot.root, &node.path)?),
                     node.depth.to_string(),
                     if snapshot.metric == Metric::Logical {
                         node.bytes.to_string()
@@ -1392,7 +1387,7 @@ pub fn visible_csv(
                     node.files.to_string(),
                     node.unreadable.to_string(),
                     (!view.direct[index]).to_string(),
-                    view.options.query.clone(),
+                    csv_cell(&view.options.query),
                     view.options.fuzzy.to_string(),
                     view.options.match_case.to_string(),
                     snapshot.cancelled.to_string(),
@@ -1438,15 +1433,16 @@ pub fn visible_csv(
                         .max_levels
                         .map_or_else(String::new, |levels| levels.to_string()),
                     view.options.sort.key().into(),
-                    view.options
-                        .branch
-                        .as_deref()
-                        .map(text)
-                        .transpose()?
-                        .unwrap_or_default()
-                        .to_owned(),
+                    csv_cell(
+                        view.options
+                            .branch
+                            .as_deref()
+                            .map(text)
+                            .transpose()?
+                            .unwrap_or_default(),
+                    ),
                     share.key().into(),
-                    text(measurement.path)?.to_owned(),
+                    csv_cell(text(measurement.path)?),
                     measurement.value.to_string(),
                     measurement.tenths.map_or_else(String::new, format_share),
                     snapshot.progress.skip_hidden_directories.to_string(),
@@ -1885,6 +1881,32 @@ mod tests {
     }
 
     #[test]
+    fn csv_cells_neutralize_spreadsheet_formulas_in_file_names() {
+        let mut snapshot = snapshot();
+        snapshot.nodes.push(OverviewNode {
+            latest_modified: None,
+            measurement: Default::default(),
+            path: "/fixture/=1+1.txt".into(),
+            label: "=1+1.txt".into(),
+            depth: 0,
+            bytes: 1,
+            files: 1,
+            unreadable: false,
+        });
+        let mut view = View::default();
+        view.refresh(&snapshot.root, &snapshot.nodes);
+        let text = visible_csv(&snapshot, &view, Share::Root, None).unwrap();
+        let mut reader = csv::Reader::from_reader(text.as_bytes());
+        let headers = reader.headers().unwrap().clone();
+        let column = headers
+            .iter()
+            .position(|key| key == "relative_path")
+            .unwrap();
+        let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
+        assert!(rows.iter().any(|row| &row[column] == "'=1+1.txt"), "{text}");
+    }
+
+    #[test]
     fn csv_exports_the_rank_limit_and_only_the_shown_folders() {
         let snapshot = snapshot();
         let mut view = View::default();
@@ -2078,7 +2100,7 @@ mod tests {
         let text = ranked_files_csv(&snapshot, 1, true, "").unwrap();
         let mut reader = csv::Reader::from_reader(text.as_bytes());
         assert_eq!(
-            reader.headers().unwrap().iter().last(),
+            reader.headers().unwrap().iter().next_back(),
             Some("modified_utc")
         );
         let row = reader.records().next().unwrap().unwrap();
@@ -2369,14 +2391,12 @@ mod tests {
         let csv = visible_csv(&snapshot, &view, Share::Root, None).unwrap();
         let mut reader = csv::Reader::from_reader(csv.as_bytes());
         assert_eq!(
-            reader.headers().unwrap().iter().last(),
+            reader.headers().unwrap().iter().next_back(),
             Some("measurement_scope")
         );
         assert!(
-            reader
-                .records()
-                .all(|row| row.unwrap().iter().last()
-                    == Some("non_directory_entry_lengths_per_path"))
+            reader.records().all(|row| row.unwrap().iter().next_back()
+                == Some("non_directory_entry_lengths_per_path"))
         );
     }
 

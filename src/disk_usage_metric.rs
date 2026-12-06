@@ -34,8 +34,22 @@ impl SizeUnits {
             Self::Binary => (1024u128, ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]),
             Self::Decimal => (1000u128, ["kB", "MB", "GB", "TB", "PB", "EB"]),
             Self::Bytes => return format!("{bytes} B"),
-            Self::Kibibytes => return format_scaled((bytes * 10 + 512) / 1024, 10, 1, "KiB"),
-            Self::Kilobytes => return format_scaled((bytes * 10 + 500) / 1000, 10, 1, "kB"),
+            Self::Kibibytes => {
+                let rounded = (bytes * 10 + 512) / 1024;
+                return if rounded == 0 && bytes > 0 {
+                    "<0.1 KiB".to_string()
+                } else {
+                    format_scaled(rounded, 10, 1, "KiB")
+                };
+            }
+            Self::Kilobytes => {
+                let rounded = (bytes * 10 + 500) / 1000;
+                return if rounded == 0 && bytes > 0 {
+                    "<0.1 kB".to_string()
+                } else {
+                    format_scaled(rounded, 10, 1, "kB")
+                };
+            }
         };
         if bytes < base {
             return format!("{bytes} B");
@@ -185,6 +199,19 @@ mod tests {
         assert_eq!(
             Metric::Logical.text(1_048_576, complete, SizeUnits::Kibibytes),
             "1024.0 KiB"
+        );
+        // A non-zero size must not round down to "0.0" in fixed units.
+        assert_eq!(
+            Metric::Logical.text(51, complete, SizeUnits::Kibibytes),
+            "<0.1 KiB"
+        );
+        assert_eq!(
+            Metric::Logical.text(52, complete, SizeUnits::Kibibytes),
+            "0.1 KiB"
+        );
+        assert_eq!(
+            Metric::Logical.text(1, complete, SizeUnits::Kilobytes),
+            "<0.1 kB"
         );
         assert_eq!(
             Metric::Logical.text(1_000_000, complete, SizeUnits::Kilobytes),

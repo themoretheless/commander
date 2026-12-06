@@ -380,12 +380,12 @@ fn load(identity: &Identity, cancelled: impl Fn() -> bool) -> Result<Report, Str
     })
 }
 
-pub(crate) struct PhotoMetadata {
+pub struct PhotoMetadata {
     pub(crate) date: Option<SystemTime>,
     pub(crate) camera_model: Option<String>,
 }
 
-pub(crate) fn photo_metadata(
+pub fn photo_metadata(
     identity: &Identity,
     cancelled: impl Fn() -> bool,
 ) -> Result<PhotoMetadata, String> {
@@ -441,16 +441,11 @@ fn parse_photo_date(
 ) -> Option<SystemTime> {
     let date = date.trim();
     let utc = if let Some(offset) = offset {
-        chrono::DateTime::parse_from_str(
-            &format!("{date} {}", offset.trim()),
-            "%Y:%m:%d %H:%M:%S %:z",
-        )
-        .ok()?
-        .to_utc()
-    } else {
-        chrono::NaiveDateTime::parse_from_str(date, "%Y:%m:%d %H:%M:%S")
+        jiff::Timestamp::strptime("%Y:%m:%d %H:%M:%S %:z", format!("{date} {}", offset.trim()))
             .ok()?
-            .and_utc()
+    } else {
+        let civil = jiff::civil::DateTime::strptime("%Y:%m:%d %H:%M:%S", date).ok()?;
+        jiff::tz::Offset::UTC.to_timestamp(civil).ok()?
     };
     let nanos = subsecond
         .and_then(|digits| {
@@ -459,7 +454,9 @@ fn parse_photo_date(
             exif_date.nanosecond
         })
         .unwrap_or(0);
-    SystemTime::from(utc).checked_add(Duration::from_nanos(u64::from(nanos)))
+    SystemTime::try_from(utc)
+        .ok()?
+        .checked_add(Duration::from_nanos(u64::from(nanos)))
 }
 
 fn load_with<T>(

@@ -263,7 +263,7 @@ pub fn spawn_roots_selected(
     )
 }
 
-pub(crate) fn spawn_roots_with_exclusions(
+pub fn spawn_roots_with_exclusions(
     roots: RootScan,
     sizes: SizeRange,
     names: crate::duplicate_name_filter::Filter,
@@ -282,7 +282,7 @@ pub(crate) fn spawn_roots_with_exclusions(
     )
 }
 
-pub(crate) struct RootScan {
+pub struct RootScan {
     fresh: bool,
     paths: Vec<PathBuf>,
     excluded: Vec<PathBuf>,

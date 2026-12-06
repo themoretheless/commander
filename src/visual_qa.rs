@@ -260,6 +260,8 @@ enum Scenario {
     DuplicateRoots,
     DuplicateCross,
     HexPreview,
+    HexCloseRead,
+    HexCloseSearch,
     HexSearch,
     HexAlignment,
     HexMatchCopy,
@@ -420,7 +422,7 @@ impl Scenario {
             _ => None,
         }
     }
-    const ALL: [Self; 145] = [
+    const ALL: [Self; 147] = [
         Self::DesktopBase,
         Self::CopyDetails,
         Self::IconsGrid,
@@ -475,6 +477,8 @@ impl Scenario {
         Self::DuplicateRoots,
         Self::DuplicateCross,
         Self::HexPreview,
+        Self::HexCloseRead,
+        Self::HexCloseSearch,
         Self::HexSearch,
         Self::HexAlignment,
         Self::HexMatchCopy,
@@ -630,6 +634,8 @@ impl Scenario {
             Self::DuplicateReport => "duplicate_report",
             Self::DuplicateRoots => "duplicate_roots",
             Self::DuplicateCross => "duplicate_cross",
+            Self::HexCloseRead => "hex_close_read",
+            Self::HexCloseSearch => "hex_close_search",
             Self::HexPreview => "hex_preview",
             Self::HexSearch => "hex_search",
             Self::HexAlignment => "hex_alignment",
@@ -782,6 +788,8 @@ impl Scenario {
             | Self::DuplicateRoots
             | Self::DuplicateCross
             | Self::HexPreview
+            | Self::HexCloseRead
+            | Self::HexCloseSearch
             | Self::HexSearch
             | Self::HexAlignment
             | Self::HexMatchCopy
@@ -943,6 +951,8 @@ impl Scenario {
             | Self::DuplicateRoots
             | Self::DuplicateCross
             | Self::HexPreview
+            | Self::HexCloseRead
+            | Self::HexCloseSearch
             | Self::HexSearch
             | Self::HexAlignment
             | Self::HexMatchCopy
@@ -1679,7 +1689,7 @@ impl Fixture {
                 let m = std::fs::symlink_metadata(left.join(name)).map_err(|e| e.to_string())?;
                 facts.push(serde_json::json!({"name":name,"size":m.len(),"blocks":m.blocks(),"links":m.nlink(),"regular":m.is_file(),"symlink":m.file_type().is_symlink(),"modified_seconds":m.mtime(),"modified_nanos":m.mtime_nsec()}));
             }
-            std::fs::write(root.join("sort-facts.json"),serde_json::to_vec_pretty(&serde_json::json!({"facts":facts,"utc_offset_seconds":chrono::Local::now().offset().local_minus_utc()})).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            std::fs::write(root.join("sort-facts.json"),serde_json::to_vec_pretty(&serde_json::json!({"facts":facts,"utc_offset_seconds":jiff::ZonedDateTime::now().offset().seconds()})).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
         }
         #[cfg(target_os = "macos")]
         if scenario == Scenario::TimeGroups {
@@ -1718,7 +1728,7 @@ impl Fixture {
             zip.finish().map_err(|e| e.to_string())?;
             let archive =
                 std::fs::symlink_metadata(left.join("other.zip")).map_err(|e| e.to_string())?;
-            std::fs::write(root.join("group-facts.json"),serde_json::to_vec_pretty(&serde_json::json!({"facts":facts,"utc_offset_seconds":chrono::Local::now().offset().local_minus_utc(),"archive_modified_seconds":archive.st_mtime(),"archive_modified_nanos":archive.st_mtime_nsec()})).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            std::fs::write(root.join("group-facts.json"),serde_json::to_vec_pretty(&serde_json::json!({"facts":facts,"utc_offset_seconds":jiff::ZonedDateTime::now().offset().seconds(),"archive_modified_seconds":archive.st_mtime(),"archive_modified_nanos":archive.st_mtime_nsec()})).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
         }
         #[cfg(unix)]
         if scenario == Scenario::ChangedSearch {
@@ -1755,9 +1765,9 @@ impl Fixture {
             if !(dates[0] < dates[1] && dates[1] < dates[2]) {
                 return Err("Status-time fixture needs distinct timestamps".into());
             }
-            let a = chrono::DateTime::<chrono::Utc>::from(dates[0]).to_rfc3339();
-            let b = chrono::DateTime::<chrono::Utc>::from(dates[1]).to_rfc3339();
-            let c = chrono::DateTime::<chrono::Utc>::from(dates[2]).to_rfc3339();
+            let a = jiff::Timestamp::try_from(dates[0]).unwrap().to_string();
+            let b = jiff::Timestamp::try_from(dates[1]).unwrap().to_string();
+            let c = jiff::Timestamp::try_from(dates[2]).unwrap().to_string();
             let expressions = [
                 format!("name:status- changed-after:{a} changed-before:{c}"),
                 format!("name:status- changed-before:{a}"),
@@ -1808,9 +1818,9 @@ impl Fixture {
             if !(dates[0] < dates[1] && dates[1] < dates[2]) {
                 return Err("Birth-time fixture needs three distinct timestamps".into());
             }
-            let a = chrono::DateTime::<chrono::Utc>::from(dates[0]).to_rfc3339();
-            let b = chrono::DateTime::<chrono::Utc>::from(dates[1]).to_rfc3339();
-            let c = chrono::DateTime::<chrono::Utc>::from(dates[2]).to_rfc3339();
+            let a = jiff::Timestamp::try_from(dates[0]).unwrap().to_string();
+            let b = jiff::Timestamp::try_from(dates[1]).unwrap().to_string();
+            let c = jiff::Timestamp::try_from(dates[2]).unwrap().to_string();
             let expressions = [
                 format!("name:born- created-after:{a} created-before:{c}"),
                 format!("name:born- created-before:{a}"),
@@ -2181,7 +2191,10 @@ impl Fixture {
             )
             .map_err(|error| error.to_string())?;
         }
-        if scenario == Scenario::HexPreview {
+        if matches!(
+            scenario,
+            Scenario::HexPreview | Scenario::HexCloseRead | Scenario::HexCloseSearch
+        ) {
             std::fs::write(
                 left.join("bytes.bin"),
                 (0..8197).map(|index| index as u8).collect::<Vec<_>>(),
@@ -3095,6 +3108,17 @@ pub fn record_response(ctx: &egui::Context, id: ProbeId, response: &egui::Respon
     });
 }
 
+/// Remember delivery across egui layout passes until the search script reads it.
+pub fn record_hex_control(probe: egui::Id, response: &egui::Response) {
+    let clicked = response.clicked();
+    response.ctx.data_mut(|data| {
+        data.insert_temp(probe, response.rect);
+        if clicked {
+            data.insert_temp(probe.with("clicked"), true);
+        }
+    });
+}
+
 pub fn record_painted_glyph(
     ctx: &egui::Context,
     glyph: crate::app::glyphs::PaintedGlyph,
@@ -3299,7 +3323,9 @@ struct VisualQaApp {
     duplicate_cross_phase: u8,
     hex_click_phase: u8,
     hex_search_phase: u8,
+    hex_pending_click: Option<(egui::Id, u8)>,
     hex_verified_before_close: bool,
+    hex_close_runtime: Option<crate::workload::DeterministicWorkload>,
     hex_clear_verified: bool,
     hex_pointer_target: Option<(egui::Id, egui::Rect, Instant)>,
     regex_click_phase: u8,
@@ -3390,6 +3416,9 @@ impl VisualQaApp {
             Arc::new(FakeTrash(Arc::clone(&counters))),
             Arc::new(FakeFreeSpace(Arc::clone(&counters))),
         );
+        let hex_close_runtime =
+            matches!(scenario, Scenario::HexCloseSearch | Scenario::HexCloseRead)
+                .then(|| crate::workload::DeterministicWorkload::new(Default::default()));
         if matches!(
             scenario,
             Scenario::TemplateBrowser | Scenario::PerItemCommand
@@ -3620,7 +3649,9 @@ impl VisualQaApp {
             duplicate_cross_phase: 0,
             hex_click_phase: 0,
             hex_search_phase: 0,
+            hex_pending_click: None,
             hex_verified_before_close: false,
+            hex_close_runtime,
             hex_clear_verified: false,
             hex_pointer_target: None,
             regex_click_phase: 0,
@@ -4864,7 +4895,7 @@ impl VisualQaApp {
             let Some(date) = row.strip_prefix(&prefix) else {
                 return false;
             };
-            if !date.ends_with('Z') || chrono::DateTime::parse_from_rfc3339(date).is_err() {
+            if !date.ends_with('Z') || crate::clock::OffsetTimestamp::parse(date).is_none() {
                 return false;
             }
         }
@@ -4981,7 +5012,8 @@ impl eframe::App for VisualQaApp {
         }
         // Native pointer/keyboard automation must not race background-window
         // activation. The owned window is raised through native UI before play.
-        if self.scenario == Scenario::MillerBrowser && !input.focused {
+        if matches!(self.scenario, Scenario::MillerBrowser | Scenario::HexSearch) && !input.focused
+        {
             return;
         }
         self.preset_input_pending = false;
@@ -5128,6 +5160,8 @@ impl eframe::App for VisualQaApp {
             && !(self.scenario == Scenario::DuplicateCross && self.duplicate_cross_phase < 51)
             && !(self.scenario == Scenario::DuplicateRecursive
                 && self.duplicate_recursive_phase < 21)
+            && (self.hex_close_runtime.is_none()
+                || (self.hex_verified_before_close && self.inner.hex_viewer.is_none()))
             && !(self.scenario == Scenario::HexPreview && self.hex_click_phase < 68)
             && !(self.scenario == Scenario::HexSearch && self.hex_search_phase < 159)
             && !(self.scenario == Scenario::HexAlignment && self.hex_search_phase < 27)
@@ -18838,6 +18872,17 @@ impl eframe::App for VisualQaApp {
                 self.hex_search_phase += 1;
             }
         }
+        if let Some((target, start)) = self.hex_pending_click.take()
+            && !ctx.data_mut(|data| {
+                data.remove_temp::<bool>(target.with("clicked"))
+                    .unwrap_or(false)
+            })
+        {
+            // A native focus change can cancel a press between the down and up frames.
+            // Replay only when the widget itself did not receive the click.
+            self.hex_search_phase = start;
+            self.hex_pointer_target = None;
+        }
         let hex_phase_at_start = self.hex_search_phase;
         if self.scenario == Scenario::HexSearch && hex_phase_at_start < 13 {
             let viewer = self.inner.hex_viewer.as_ref();
@@ -19005,6 +19050,18 @@ impl eframe::App for VisualQaApp {
                     self.hex_search_phase += 1;
                 }
             }
+        }
+        if self.scenario == Scenario::HexSearch
+            && hex_phase_at_start < 63
+            && self.hex_search_phase > hex_phase_at_start
+            && matches!(
+                input.events.last(),
+                Some(egui::Event::PointerButton { pressed: false, .. })
+            )
+            && let Some((id, _, _)) = self.hex_pointer_target
+        {
+            ctx.data_mut(|data| data.remove::<bool>(id.with("clicked")));
+            self.hex_pending_click = Some((id, hex_phase_at_start - 2));
         }
         if self.scenario == Scenario::HexSearch && (63..84).contains(&hex_phase_at_start) {
             let phase = self.hex_search_phase;
@@ -25177,7 +25234,9 @@ impl eframe::App for VisualQaApp {
         }
 
         self.frames = self.frames.saturating_add(1);
-        let timeout = if self.scenario == Scenario::SearchResults {
+        let timeout = if self.hex_close_runtime.is_some() {
+            Duration::from_secs(120)
+        } else if self.scenario == Scenario::SearchResults {
             Duration::from_secs(30)
         } else if self.scenario == Scenario::FolderTabs {
             // The 100-step pointer script can take over 20 seconds on CI
@@ -25202,26 +25261,29 @@ impl eframe::App for VisualQaApp {
         } else {
             TIMEOUT
         };
-        // The Miller regression now contains 255 tab/navigation steps plus the empty-file sequence.
-        // Bound a stalled step rather than the total duration of healthy
-        // progress, retaining a separate hard cap for the complete scenario.
-        let stalled_for = if self.scenario == Scenario::MillerBrowser {
+        // These multi-step scripts wait for controls to settle between clicks.
+        // Apply the regular timeout per phase, with an overall bound below.
+        let progress_phase = match self.scenario {
+            Scenario::MillerBrowser => Some(self.disk_export_phase),
+            Scenario::HexSearch => Some(self.hex_search_phase),
+            _ => None,
+        };
+        let stalled_for = if let Some(current) = progress_phase {
             let focused = ctx.input(|input| input.focused);
             ctx.data_mut(|data| {
-                let id = egui::Id::new("miller-phase-progress");
+                let id = egui::Id::new(("script-phase-progress", self.scenario.name()));
                 let previous = data.get_temp::<(u8, Instant)>(id);
                 let since = previous
-                    .filter(|(phase, _)| *phase == self.disk_export_phase && focused)
+                    .filter(|(phase, _)| *phase == current && focused)
                     .map_or_else(Instant::now, |(_, since)| since);
-                data.insert_temp(id, (self.disk_export_phase, since));
+                data.insert_temp(id, (current, since));
                 since.elapsed()
             })
         } else {
             self.started.elapsed()
         };
         if stalled_for > timeout
-            || (self.scenario == Scenario::MillerBrowser
-                && self.started.elapsed() > Duration::from_secs(45))
+            || (progress_phase.is_some() && self.started.elapsed() > Duration::from_secs(45))
         {
             let message = format!(
                 "screenshot event timed out after {} frames and {:.1}s ({} attempts): {}; info_phase={}; metadata_button={:?}; metadata_clip={:?}",
@@ -25957,6 +26019,8 @@ impl eframe::App for VisualQaApp {
         if matches!(
             self.scenario,
             Scenario::HexPreview
+                | Scenario::HexCloseRead
+                | Scenario::HexCloseSearch
                 | Scenario::HexSearch
                 | Scenario::HexAlignment
                 | Scenario::HexMatchCopy
@@ -25977,6 +26041,9 @@ impl eframe::App for VisualQaApp {
                 .is_some_and(|entry| entry.name == "bytes.bin")
             {
                 self.inner.ws.active = crate::workspace::ActivePanel::Left;
+                if let Some(runtime) = &self.hex_close_runtime {
+                    self.inner.workload = runtime.handle();
+                }
                 self.inner.ws.execute(crate::command::Command::ViewHex);
                 self.pane_tool_opened = true;
             }
@@ -27186,6 +27253,30 @@ impl eframe::App for VisualQaApp {
                         .left
                         .cursor_entry()
                         .is_some_and(|entry| entry.name == "bytes.bin")
+            }
+            Scenario::HexCloseRead | Scenario::HexCloseSearch => {
+                let runtime = self.hex_close_runtime.as_ref().expect("hex close fixture");
+                if let Some(viewer) = self.inner.hex_viewer.as_mut() {
+                    if self.scenario == Scenario::HexCloseSearch && self.hex_search_phase == 0 {
+                        if viewer.shown_offset().is_some() {
+                            viewer.begin_fixture_search(&ctx, &runtime.handle());
+                            self.hex_search_phase = 1;
+                        } else if viewer.pending_read_or_search() {
+                            runtime.run_next();
+                        }
+                    }
+                    if viewer.pending_read_or_search() && !self.hex_verified_before_close
+                        && (self.scenario == Scenario::HexCloseRead || self.hex_search_phase == 1) {
+                        self.hex_verified_before_close = true;
+                        log::info!("Hex close fixture ready for native key");
+                    }
+                }
+                let row = ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::new(("file_list_focus", "left"))));
+                self.hex_verified_before_close && self.inner.hex_viewer.is_none()
+                    && runtime.stats().cancelled > 0
+                    && row.is_some() && ctx.memory(|m| m.focused()) == row
+                    && self.inner.ws.left.cursor_entry().is_some_and(|entry| entry.name == "bytes.bin")
+                    && self.inner.ws.pending_op.is_none() && !self.inner.ui.modals.any_open()
             }
             Scenario::HexPreview => {
                 self.hex_click_phase == 68
@@ -28839,6 +28930,8 @@ mod tests {
                 "duplicate_roots",
                 "duplicate_cross",
                 "hex_preview",
+                "hex_close_read",
+                "hex_close_search",
                 "hex_search",
                 "hex_alignment",
                 "hex_match_copy",

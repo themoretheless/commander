@@ -4,7 +4,7 @@ use crate::ui_request::UiRequest;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn document_templates_dir() -> Option<PathBuf> {
+pub fn document_templates_dir() -> Option<PathBuf> {
     let home = dirs::home_dir();
     dirs::template_dir()
         .filter(|path| Some(path) != home.as_ref())
@@ -12,13 +12,13 @@ pub(crate) fn document_templates_dir() -> Option<PathBuf> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct DocumentTemplateEntry {
+pub struct DocumentTemplateEntry {
     pub path: PathBuf,
     pub is_folder: bool,
 }
 
 /// Read one level so unopened categories don't trigger filesystem scans.
-pub(crate) fn document_templates(root: &Path) -> io::Result<Vec<DocumentTemplateEntry>> {
+pub fn document_templates(root: &Path) -> io::Result<Vec<DocumentTemplateEntry>> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
@@ -37,7 +37,7 @@ pub(crate) fn document_templates(root: &Path) -> io::Result<Vec<DocumentTemplate
     Ok(entries)
 }
 
-pub(crate) fn create_file_from_template(workspace: &mut Workspace, template: &Path) {
+pub fn create_file_from_template(workspace: &mut Workspace, template: &Path) {
     create_file(workspace, |base| {
         let name = template
             .file_name()

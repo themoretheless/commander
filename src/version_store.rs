@@ -204,8 +204,16 @@ fn preserve_at(
     key: IdempotencyKey,
     retention: VersionRetentionPolicy,
 ) -> Result<Option<VersionRecord>, String> {
-    preserve_at_inner(root, path, None, operation_id, key, retention)
-        .map_err(|failure| failure.message)
+    preserve_at_inner(
+        root,
+        path,
+        None,
+        operation_id,
+        key,
+        retention,
+        crate::persistence::default_fs_persist(),
+    )
+    .map_err(|failure| failure.message)
 }
 
 pub fn preserve_expected_at(
@@ -216,7 +224,28 @@ pub fn preserve_expected_at(
     key: IdempotencyKey,
     retention: VersionRetentionPolicy,
 ) -> Result<Option<VersionRecord>, crate::ports::NativeFailure> {
-    preserve_at_inner(root, path, Some(expected), operation_id, key, retention)
+    preserve_at_inner(
+        root,
+        path,
+        Some(expected),
+        operation_id,
+        key,
+        retention,
+        crate::persistence::default_fs_persist(),
+    )
+}
+
+#[cfg(test)]
+fn preserve_at_with_persist(
+    root: &Path,
+    path: &Path,
+    operation_id: &OperationId,
+    key: IdempotencyKey,
+    retention: VersionRetentionPolicy,
+    persist: &dyn crate::persistence::Persist,
+) -> Result<Option<VersionRecord>, String> {
+    preserve_at_inner(root, path, None, operation_id, key, retention, persist)
+        .map_err(|failure| failure.message)
 }
 
 fn preserve_at_inner(
@@ -226,6 +255,7 @@ fn preserve_at_inner(
     operation_id: &OperationId,
     key: IdempotencyKey,
     retention: VersionRetentionPolicy,
+    persist: &dyn crate::persistence::Persist,
 ) -> Result<Option<VersionRecord>, crate::ports::NativeFailure> {
     let before_shallow = PathIdentity::observe(path).map_err(|error| {
         let mut failure = crate::ports::NativeFailure::from_io(&error);
@@ -257,7 +287,6 @@ fn preserve_at_inner(
         );
         failure
     })?;
-    let persist = crate::persistence::default_fs_persist();
     // Fast preflight under the manifest lock avoids copying for a replay or a
     // blocked store. The authoritative state is loaded and checked again at
     // commit because another preservation can finish while this one copies.
@@ -417,6 +446,17 @@ fn preserve_at_inner(
         remove_empty_version_dirs(stored.parent(), root);
         cleanup
     };
+    // The payload's bytes are synced, but its dirent is not durable until the
+    // containing directory is synced. Without this a crash can leave the
+    // manifest pointing at a payload that no longer exists, which blocks the
+    // whole store and loses the only copy of the replaced original.
+    if let Err(error) = crate::fs_util::sync_parent_namespace(&stored) {
+        let cleanup = abandon_stored(remove_path_if_object_matches(&stored, &created_identity));
+        return Err(version_failure(format!(
+            "Could not make published version {} durable: {error}{cleanup}",
+            stored.display()
+        )));
+    }
     let record = VersionRecord {
         operation_id: operation_id.clone(),
         key,
@@ -472,7 +512,17 @@ fn preserve_at_inner(
                 record.created_at_secs,
             );
         }
-        Some(crate::persistence::Committed::NotDurable) => {}
+        Some(crate::persistence::Committed::NotDurable) => {
+            // The manifest target was replaced but its directory could not be
+            // synced, so the commit is ambiguous across a crash. Fail closed:
+            // the caller must not overwrite the destination on this outcome.
+            // The manifest record and payload stay in place, so a retry can
+            // replay the published version instead of finding missing data.
+            return Err(version_failure(format!(
+                "Version manifest commit is ambiguous across a crash; the version at {} was left in place",
+                stored.display()
+            )));
+        }
         None => {
             crate::version_dedup::release_payload_refs(
                 &mut loaded.manifest.blobs,
@@ -632,11 +682,8 @@ fn retained_records(
     }
     let mut keep = vec![false; records.len()];
     for versions in by_path.values_mut() {
-        versions.sort_by(|(left_index, left), (right_index, right)| {
-            right
-                .created_at_secs
-                .cmp(&left.created_at_secs)
-                .then(right_index.cmp(left_index))
+        versions.sort_by_key(|(index, record)| {
+            std::cmp::Reverse((*index == records.len() - 1, record.created_at_secs, *index))
         });
         for (rank, (index, record)) in versions.iter().enumerate() {
             let newest = rank == 0;
@@ -678,12 +725,7 @@ fn prune_manifest(
             .map(|(key, identity)| (key.clone(), identity.clone()))
             .collect(),
         blobs: manifest.blobs.clone(),
-        payload_files: manifest
-            .payload_files
-            .iter()
-            .filter(|(key, _)| retained_keys.contains(*key))
-            .map(|(key, files)| (key.clone(), files.clone()))
-            .collect(),
+        payload_files: manifest.payload_files.clone(),
     };
     for record in &expired {
         crate::version_dedup::release_payload_refs(
@@ -692,11 +734,15 @@ fn prune_manifest(
             &record.key.0,
         );
     }
-    let mut indexed = working.records.clone();
-    indexed.sort_by(|a, b| {
-        a.created_at_secs
-            .cmp(&b.created_at_secs)
-            .then_with(|| a.key.0.cmp(&b.key.0))
+    let mut indexed: Vec<_> = working.records.iter().collect();
+    // quota_overflow_keys retains the final candidate even if it alone exceeds quota.
+    let published = manifest.records.last().map(|record| &record.key);
+    indexed.sort_by_key(|record| {
+        (
+            Some(&record.key) == published,
+            record.created_at_secs,
+            &record.key.0,
+        )
     });
     let ordered: Vec<String> = indexed.iter().map(|r| r.key.0.clone()).collect();
     for key in crate::version_dedup::quota_overflow_keys(
@@ -1012,6 +1058,15 @@ fn ensure_version_parent(root: &Path, parent: &Path) -> Result<(), String> {
             fs::create_dir(root).map_err(|error| {
                 format!("Could not create versions root {}: {error}", root.display())
             })?;
+            // A created directory is only durable once its parent's entries are
+            // synced; otherwise a crash can lose the whole `<op>/<key>` chain
+            // the manifest is about to reference.
+            crate::fs_util::sync_parent_namespace(root).map_err(|error| {
+                format!(
+                    "Could not make versions root {} durable: {error}",
+                    root.display()
+                )
+            })?;
         }
         Err(error) => {
             return Err(format!(
@@ -1046,6 +1101,13 @@ fn ensure_version_parent(root: &Path, parent: &Path) -> Result<(), String> {
                 fs::create_dir(&current).map_err(|error| {
                     format!(
                         "Could not create version directory {}: {error}",
+                        current.display()
+                    )
+                })?;
+                // The new dirent is only durable once its parent is synced.
+                crate::fs_util::sync_parent_namespace(&current).map_err(|error| {
+                    format!(
+                        "Could not make version directory {} durable: {error}",
                         current.display()
                     )
                 })?;
@@ -1093,6 +1155,55 @@ fn validate_record(
     Ok(())
 }
 
+/// Older retention passes removed the payload index for expired records
+/// before decrementing the blobs. The surviving indexes describe every
+/// tracked physical copy, including copy 0 from before copy IDs were stored.
+fn reconcile_blob_refs(manifest: &mut VersionManifest) -> bool {
+    // The retention bug could only increase the total. On a healthy listing
+    // compare vector lengths without walking or allocating per-file indexes.
+    let indexed: usize = manifest.payload_files.values().map(Vec::len).sum();
+    let references = manifest
+        .blobs
+        .values()
+        .map(|blob| u64::from(blob.refs))
+        .fold(0_u64, u64::saturating_add);
+    if references <= indexed as u64 {
+        return false;
+    }
+    let mut live = std::collections::HashMap::<&str, std::collections::BTreeMap<u32, u32>>::new();
+    for record in &manifest.records {
+        if let Some(files) = manifest.payload_files.get(&record.key.0) {
+            for file in files {
+                let count = live
+                    .entry(&file.digest)
+                    .or_default()
+                    .entry(file.copy)
+                    .or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    let mut changed = false;
+    manifest.blobs.retain(|digest, blob| {
+        let Some(copies) = live.remove(digest.as_str()) else {
+            changed = true;
+            return false;
+        };
+        let refs = copies.values().copied().fold(0_u32, u32::saturating_add);
+        // A missing copy table in the original format means one shared copy.
+        let implicit_copy =
+            blob.copies.is_empty() && copies.len() == 1 && copies.contains_key(&blob.exemplar_copy);
+        if blob.refs != refs || (!implicit_copy && blob.copies != copies) {
+            blob.refs = refs;
+            blob.copies = copies;
+            changed = true;
+        }
+        true
+    });
+    changed
+}
+
 fn validate_manifest(root: &Path, manifest: &mut VersionManifest) -> Result<bool, ()> {
     let mut paths = std::collections::HashSet::new();
     let mut keys = std::collections::HashSet::new();
@@ -1116,7 +1227,8 @@ fn validate_manifest(root: &Path, manifest: &mut VersionManifest) -> Result<bool
     if manifest.identities.len() != manifest.records.len() {
         return Err(());
     }
-    Ok(recovered)
+    let repaired_refs = reconcile_blob_refs(manifest);
+    Ok(recovered || repaired_refs)
 }
 
 fn validate_manifest_payloads(root: &Path, manifest: &VersionManifest) -> Result<(), ()> {
@@ -2000,6 +2112,60 @@ mod tests {
     }
 
     #[test]
+    fn old_retention_debt_is_repaired_from_the_manifest_before_applying_quota() {
+        let temp = TempDir::new();
+        let versions = temp.path().join("versions");
+        for name in ["a", "b"] {
+            let path = temp.file(name, name);
+            let operation = OperationId(name.into());
+            preserve_at(
+                &versions,
+                &path,
+                &operation,
+                operation.step_key(0, &path),
+                VersionRetentionPolicy::Forever,
+            )
+            .unwrap();
+        }
+        let persist = crate::persistence::default_fs_persist();
+        let mut loaded = load_manifest_with(persist, &versions);
+        let shared = blake3::hash(b"a").to_hex().to_string();
+        let blob = loaded.manifest.blobs.get_mut(&shared).unwrap();
+        blob.refs = 3;
+        blob.copies = std::collections::BTreeMap::from([(0, 2), (1, 1)]);
+        let orphan = blob.clone();
+        loaded
+            .manifest
+            .blobs
+            .insert(blake3::hash(b"gone").to_hex().to_string(), orphan);
+        save_manifest_with(persist, &versions, &loaded.manifest, &mut loaded.gate).unwrap();
+        let before = std::fs::read(manifest_path(&versions)).unwrap();
+
+        let mut reopened = load_manifest_with(persist, &versions);
+        assert_eq!(
+            reopened.gate.status(),
+            crate::persistence::LoadStatus::Recovered
+        );
+        assert_eq!(reopened.manifest.blobs.len(), 2);
+        assert_eq!(reopened.manifest.blobs[&shared].refs, 1);
+        assert_eq!(
+            reopened.manifest.blobs[&shared].copies,
+            std::collections::BTreeMap::from([(0, 1)])
+        );
+        assert_eq!(std::fs::read(manifest_path(&versions)).unwrap(), before);
+        prune_manifest(
+            persist,
+            &versions,
+            &reopened.manifest,
+            &mut reopened.gate,
+            VersionRetentionPolicy::Forever,
+            VersionStoreQuota { max_bytes: 2 },
+            0,
+        );
+        assert_eq!(load_manifest(&versions).records.len(), 2);
+    }
+
+    #[test]
     fn stale_forged_record_cannot_restore_or_discard_authoritative_data() {
         let temp = TempDir::new();
         let versions = temp.path().join("versions");
@@ -2115,6 +2281,9 @@ mod tests {
 
         let manifest = load_manifest(&versions);
         assert_eq!(manifest.records.len(), 3);
+        assert_eq!(manifest.blobs.len(), 3);
+        assert_eq!(manifest.payload_files.len(), 3);
+        assert!(manifest.blobs.values().all(|blob| blob.refs == 1));
         assert!(!created[0].stored.exists());
         assert!(created[1..].iter().all(|record| record.stored.exists()));
     }
@@ -2135,19 +2304,21 @@ mod tests {
                     &versions,
                     &original,
                     &operation,
-                    operation.step_key(0, &original),
+                    IdempotencyKey(format!("quota-{}", 3 - index)),
                     VersionRetentionPolicy::Forever,
                 )
                 .unwrap()
                 .unwrap(),
             );
         }
-        // prune_manifest evicts in (created_at_secs, key) order.
+        // Publish order and lexical key order intentionally disagree.
+        let published = created.pop().unwrap();
         created.sort_by(|a, b| {
             a.created_at_secs
                 .cmp(&b.created_at_secs)
                 .then_with(|| a.key.0.cmp(&b.key.0))
         });
+        created.push(published);
         let mut loaded = load_manifest_with(crate::persistence::default_fs_persist(), &versions);
         assert_eq!(loaded.manifest.records.len(), 3);
 
@@ -2172,6 +2343,22 @@ mod tests {
         assert_eq!(manifest.blobs.len(), 2);
         assert!(!created[0].stored.exists());
         assert!(created[1..].iter().all(|record| record.stored.exists()));
+        let mut loaded = load_manifest_with(crate::persistence::default_fs_persist(), &versions);
+        prune_manifest(
+            crate::persistence::default_fs_persist(),
+            &versions,
+            &loaded.manifest,
+            &mut loaded.gate,
+            VersionRetentionPolicy::Forever,
+            VersionStoreQuota { max_bytes: 1 },
+            created[2].created_at_secs,
+        );
+        std::fs::remove_file(&created[2].original).unwrap();
+        restore_at(&versions, &created[2]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&created[2].original).unwrap(),
+            "2".repeat(100)
+        );
     }
 
     #[test]
@@ -2381,5 +2568,78 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(std::fs::read_dir(&external).unwrap().count(), 0);
         assert!(!manifest_path(&versions).exists());
+    }
+
+    /// A manifest commit that reports "replaced but not durable" must fail the
+    /// preservation instead of letting the caller overwrite the destination.
+    /// The published record and payload stay so a retry can replay them.
+    struct AmbiguousManifestCommit;
+
+    impl crate::persistence::Persist for AmbiguousManifestCommit {
+        fn read(
+            &self,
+            path: &Path,
+            max_bytes: usize,
+        ) -> Result<crate::persistence::ReadOutcome, crate::persistence::ReadFailure> {
+            crate::persistence::default_fs_persist().read(path, max_bytes)
+        }
+
+        fn commit(
+            &self,
+            path: &Path,
+            bytes: &[u8],
+            expected: crate::persistence::ExpectedRevision,
+        ) -> Result<crate::persistence::AtomicWriteOutcome, crate::persistence::PreCommitError>
+        {
+            let outcome = crate::persistence::default_fs_persist().commit(path, bytes, expected)?;
+            Ok(match outcome {
+                crate::persistence::AtomicWriteOutcome::Durable => {
+                    crate::persistence::AtomicWriteOutcome::CommittedButNotDurable(
+                        std::io::Error::other("injected ambiguous commit"),
+                    )
+                }
+                other => other,
+            })
+        }
+    }
+
+    #[test]
+    fn ambiguous_manifest_commit_fails_closed_and_keeps_the_version() {
+        let temp = TempDir::new();
+        let versions = temp.path().join("versions");
+        let source = temp.file("keep.txt", "original contents");
+        let operation = OperationId("ambiguous-operation".to_string());
+        let key = operation.step_key(0, &source);
+
+        let error = preserve_at_with_persist(
+            &versions,
+            &source,
+            &operation,
+            key.clone(),
+            VersionRetentionPolicy::Forever,
+            &AmbiguousManifestCommit,
+        )
+        .expect_err("an ambiguous manifest commit must not report success");
+        assert!(error.contains("ambiguous"), "{error}");
+
+        let manifest = load_manifest(&versions);
+        assert_eq!(manifest.records.len(), 1);
+        assert!(manifest.records[0].stored.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&manifest.records[0].stored).unwrap(),
+            "original contents"
+        );
+
+        // A retry with the real store replays the already-published version.
+        let replay = preserve_at(
+            &versions,
+            &source,
+            &operation,
+            key,
+            VersionRetentionPolicy::Forever,
+        )
+        .unwrap()
+        .expect("the published version is replayed");
+        assert_eq!(replay.stored, manifest.records[0].stored);
     }
 }

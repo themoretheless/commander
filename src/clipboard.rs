@@ -194,7 +194,7 @@ fn path_bytes(p: &Path) -> std::borrow::Cow<'_, [u8]> {
 }
 
 #[cfg(windows)]
-pub(crate) fn windows_drive_file_url(path: &Path) -> Option<String> {
+pub fn windows_drive_file_url(path: &Path) -> Option<String> {
     use std::path::{Component, Prefix};
 
     if !path.is_absolute() {
@@ -220,7 +220,7 @@ pub(crate) fn windows_drive_file_url(path: &Path) -> Option<String> {
 }
 
 /// Percent-encode a path, keeping `/` and the RFC 3986 unreserved set.
-pub(crate) fn file_url(path: &Path) -> String {
+pub fn file_url(path: &Path) -> String {
     #[cfg(windows)]
     if let Some(url) = windows_drive_file_url(path) {
         return url;

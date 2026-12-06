@@ -4992,6 +4992,21 @@ fn commit_rename_uses_the_same_trimmed_basename_as_live_validation() {
 }
 
 #[test]
+fn commit_rename_reports_a_whitespace_only_edit_instead_of_succeeding_silently() {
+    let (left, right) = (TempDir::new(), TempDir::new());
+    let original = left.file("notes.txt", "content");
+    let mut workspace = workspace(&left, &right);
+
+    let error = workspace
+        .commit_rename(&original, " notes.txt")
+        .unwrap_err();
+
+    assert!(error.contains("unchanged"), "{error}");
+    assert!(original.is_file());
+    assert!(!workspace.can_undo());
+}
+
+#[test]
 fn apply_rename_order_refuses_to_clobber_unrelated_target() {
     let tmp = TempDir::new();
     tmp.file("a.txt", "1");

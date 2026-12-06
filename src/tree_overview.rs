@@ -617,14 +617,17 @@ impl OverviewSnapshot {
     }
 }
 #[derive(Clone, Debug)]
+pub struct OverviewProgress {
+    pub progress: ScanProgress,
+    pub largest: Option<RankedFilesPreview>,
+    pub smallest: Option<RankedFilesPreview>,
+    pub extensions: Option<ExtensionUsage>,
+}
+
+#[derive(Clone, Debug)]
 pub enum OverviewEvent {
-    Progress {
-        progress: ScanProgress,
-        largest: Option<RankedFilesPreview>,
-        smallest: Option<RankedFilesPreview>,
-        extensions: Option<ExtensionUsage>,
-    },
-    Complete(OverviewSnapshot),
+    Progress(Box<OverviewProgress>),
+    Complete(Box<OverviewSnapshot>),
 }
 
 pub struct OverviewRun {
@@ -1060,12 +1063,12 @@ impl ScanState {
         }
         self.progress.elapsed = now.duration_since(self.started);
         if sender
-            .send(OverviewEvent::Progress {
+            .send(OverviewEvent::Progress(Box::new(OverviewProgress {
                 progress: self.progress.clone(),
                 largest: self.largest_files.take_preview(),
                 smallest: self.smallest_files.take_preview(),
                 extensions: self.extensions.take_preview(now),
-            })
+            })))
             .is_err()
         {
             return false;
@@ -1666,7 +1669,7 @@ fn finish(
         cancelled,
         elapsed,
     };
-    let _ = sender.send(OverviewEvent::Complete(snapshot));
+    let _ = sender.send(OverviewEvent::Complete(Box::new(snapshot)));
     notify();
 }
 
@@ -1735,8 +1738,8 @@ mod tests {
     fn completed(run: &OverviewRun) -> OverviewSnapshot {
         loop {
             match run.receiver.recv_timeout(Duration::from_secs(5)) {
-                Ok(OverviewEvent::Progress { .. }) => {}
-                Ok(OverviewEvent::Complete(snapshot)) => return snapshot,
+                Ok(OverviewEvent::Progress(_)) => {}
+                Ok(OverviewEvent::Complete(snapshot)) => return *snapshot,
                 Err(error) => panic!("overview scan did not complete: {error}"),
             }
         }
@@ -1785,15 +1788,15 @@ mod tests {
         let next = |state: &mut ScanState| {
             state.last_progress = Instant::now() - PROGRESS_INTERVAL;
             assert!(state.send_progress(&sender, &notify));
-            let OverviewEvent::Progress {
+            let OverviewEvent::Progress(update) = receiver.try_recv().unwrap() else {
+                panic!("expected progress");
+            };
+            let OverviewProgress {
                 progress,
                 largest,
                 smallest,
                 ..
-            } = receiver.try_recv().unwrap()
-            else {
-                panic!("expected progress");
-            };
+            } = *update;
             assert!(progress.elapsed >= PROGRESS_INTERVAL);
             (largest, smallest)
         };

@@ -25,7 +25,7 @@ impl Drop for RegexJob {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum MatchBoundary {
+pub enum MatchBoundary {
     #[default]
     Anywhere,
     Word,
@@ -97,7 +97,7 @@ pub fn compile_search_pattern(
     )
 }
 
-pub(crate) fn compile_search_pattern_with_lines(
+pub fn compile_search_pattern_with_lines(
     query: &str,
     case_sensitive: bool,
     regex: bool,
@@ -134,7 +134,7 @@ pub(crate) fn compile_search_pattern_with_lines(
     })
 }
 
-pub(crate) fn compile_literal_alternatives(
+pub fn compile_literal_alternatives(
     query: &str,
     case_sensitive: bool,
     boundary: MatchBoundary,
@@ -295,7 +295,7 @@ impl MatchRow {
     }
 }
 
-pub(crate) fn match_excerpt(text: &str, line_start: usize, match_start: usize) -> String {
+pub fn match_excerpt(text: &str, line_start: usize, match_start: usize) -> String {
     let prefix = &text[line_start..match_start];
     let start = prefix
         .char_indices()
@@ -390,7 +390,7 @@ pub struct PreviewFind {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct MatchFilter {
+pub struct MatchFilter {
     pub(crate) query: String,
     pub(crate) case: crate::fuzzy::ExcerptCase,
     pub(crate) literal: bool,
@@ -536,18 +536,14 @@ impl MatchFilter {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct MatchFilterHistory {
+pub struct MatchFilterHistory {
     entries: Vec<MatchFilter>,
     recall: Option<(usize, MatchFilter)>,
     menu_query: String,
     menu_cursor: usize,
 }
 
-pub(crate) fn excerpt_case_control(
-    ui: &mut Ui,
-    id: Id,
-    case: &mut crate::fuzzy::ExcerptCase,
-) -> bool {
+pub fn excerpt_case_control(ui: &mut Ui, id: Id, case: &mut crate::fuzzy::ExcerptCase) -> bool {
     use crate::fuzzy::ExcerptCase::{Ignore, Match, Smart};
 
     let previous = *case;
@@ -565,7 +561,7 @@ pub(crate) fn excerpt_case_control(
     previous != *case
 }
 
-pub(crate) fn adjacent_match_group(
+pub fn adjacent_match_group(
     cursor: usize,
     count: usize,
     backward: bool,
@@ -580,12 +576,7 @@ pub(crate) fn adjacent_match_group(
     }
 }
 
-pub(crate) fn match_list_status(
-    listed: usize,
-    total: usize,
-    hidden: usize,
-    partial: bool,
-) -> String {
+pub fn match_list_status(listed: usize, total: usize, hidden: usize, partial: bool) -> String {
     let mut status = format!("{listed} of {total} matches listed");
     if partial {
         status.push_str(" (partial search results)");
@@ -3603,7 +3594,7 @@ mod tests {
     #[test]
     fn unmatched_line_locations_skip_every_line_of_multiline_matches() {
         let source = "α\r\nstart\nend\n\nω";
-        let ranges = [3..12];
+        let ranges = [std::ops::Range { start: 3, end: 12 }];
         let rows = unmatched_lines(source, &ranges);
         let locations = rows
             .iter()
@@ -4280,11 +4271,11 @@ mod tests {
         let source = " α\r\nα\r\nβ\nxβ\nα.β";
         assert_eq!(
             literal_matches(source, "α", true, MatchBoundary::Line).0,
-            [4..5]
+            std::slice::from_ref(&(4..5))
         );
         assert_eq!(
             literal_matches(source, "α.β", true, MatchBoundary::Line).0,
-            [12..15]
+            std::slice::from_ref(&(12..15))
         );
         let query = "(α|β)";
         let (ranges, _) = regex_matches_options(

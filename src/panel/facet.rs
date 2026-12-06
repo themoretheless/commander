@@ -74,21 +74,21 @@ pub struct FacetSet {
     pub min_links: Option<u64>,
     pub max_links: Option<u64>,
     #[serde(serialize_with = "serialize_date")]
-    pub accessed_after: Option<chrono::NaiveDate>,
+    pub accessed_after: Option<jiff::civil::Date>,
     #[serde(serialize_with = "serialize_date")]
-    pub accessed_before: Option<chrono::NaiveDate>,
+    pub accessed_before: Option<jiff::civil::Date>,
     #[serde(serialize_with = "serialize_date")]
-    pub created_after: Option<chrono::NaiveDate>,
+    pub created_after: Option<jiff::civil::Date>,
     #[serde(serialize_with = "serialize_date")]
-    pub created_before: Option<chrono::NaiveDate>,
+    pub created_before: Option<jiff::civil::Date>,
     #[serde(serialize_with = "serialize_date")]
-    pub changed_after: Option<chrono::NaiveDate>,
+    pub changed_after: Option<jiff::civil::Date>,
     #[serde(serialize_with = "serialize_date")]
-    pub changed_before: Option<chrono::NaiveDate>,
+    pub changed_before: Option<jiff::civil::Date>,
     #[serde(serialize_with = "serialize_date")]
-    pub modified_after: Option<chrono::NaiveDate>,
+    pub modified_after: Option<jiff::civil::Date>,
     #[serde(serialize_with = "serialize_date")]
-    pub modified_before: Option<chrono::NaiveDate>,
+    pub modified_before: Option<jiff::civil::Date>,
     /// Maximum age in days by mtime (entries with unknown mtime fail this).
     pub max_age_days: Option<u64>,
     /// Minimum age in days by mtime: the entry must be at least this old
@@ -97,7 +97,7 @@ pub struct FacetSet {
 }
 
 fn serialize_date<S: serde::Serializer>(
-    date: &Option<chrono::NaiveDate>,
+    date: &Option<jiff::civil::Date>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match date {
@@ -368,11 +368,11 @@ pub fn facet_matches(entry: &FileEntry, facets: &FacetSet, now: SystemTime) -> b
     ] {
         if (after.is_some() || before.is_some())
             && !time.is_some_and(|time| {
-                let midnight = |date: chrono::NaiveDate| {
-                    SystemTime::from(date.and_time(chrono::NaiveTime::MIN).and_utc())
-                };
-                after.is_none_or(|date| time > midnight(date))
-                    && before.is_none_or(|date| time < midnight(date))
+                after.is_none_or(|date| {
+                    crate::clock::utc_midnight(date).is_some_and(|bound| time > bound)
+                }) && before.is_none_or(|date| {
+                    crate::clock::utc_midnight(date).is_some_and(|bound| time < bound)
+                })
             })
         {
             return false;

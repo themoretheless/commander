@@ -303,10 +303,7 @@ pub(super) fn validate_step(
                 operation.id.0, step.key.0
             ));
         }
-        let replaces_existing = step
-            .destination_before
-            .as_ref()
-            .is_some_and(|identity| identity.exists);
+        let replaces_existing = replaced_existing(step);
         if replaces_existing
             && receipt.phase >= RollbackPhase::EffectDetached
             && (receipt.version.is_none() || receipt.version_identity.is_none())

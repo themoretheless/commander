@@ -775,7 +775,10 @@ module is a thin egui layer over it.
   source/destination revalidation, an idempotent operation journal, safe-state
   lockout, and a Recovery Center with Resume, Roll back, Inspect, and repair
   plans. Versioned operations expose Compact/Recent/Archive/Forever retention;
-  pruning publishes the retained manifest before deleting expired copies.
+  pruning publishes the retained manifest before deleting expired copies. The most
+  recently published version remains restorable even when it alone exceeds the quota.
+  A Move that requires copying synchronizes the staged data before removing its source,
+  including in Fast mode.
 - **Adaptive transfers**: resumable buffered and delta checkpoints, fixed or
   measured-threshold FastCDC delta copy, sparse-file preservation, explicit
   clone/rename/delta/buffered telemetry, per-volume concurrency, bandwidth and
@@ -808,6 +811,8 @@ module is a thin egui layer over it.
   extension** (remove the final dot suffix lexically, including directory names)
   and **Parent folders** (distinct internal folders in displayed order; `.` is
   the archive root). Hidden selected members are included by Copy selected.
+  ZIP extraction rejects symbolic links along member directories. On Unix it holds
+  directory descriptors for member creation and opens each child without following links.
   Scroll the archive pane to reach its selection and extraction actions in
   shorter windows; the member list also has its own bounded scroll area.
   Switch between All members and Folders, navigate with breadcrumbs/Up, and
@@ -1935,6 +1940,8 @@ The ordered SOLID/DRY pass completed these ownership boundaries:
 - `operation_journal` validates stable path identity, legal state transitions,
   restart/migration proofs, and rollback/recovery behavior under injected
   side-effect failures.
+- Desktop Trash uses Foundation on macOS, the Shell Recycle Bin on Windows, and
+  `gio trash` on other desktops (requires the GLib `gio` executable).
 - Clipboard, opener, Trash, free-space, and native context-menu behavior use
   typed ports. AppKit selectors return invocation-bound intents and perform no
   filesystem or process effects while the menu is tracking.
@@ -1972,9 +1979,9 @@ a weekly refresh report zero known vulnerabilities and explicitly accept four
 unmaintained advisories in Linux-only upstream UI paths: `RUSTSEC-2026-0192`
 for `ttf-parser` in Wayland/winit, plus `RUSTSEC-2026-0370`,
 `RUSTSEC-2026-0371`, and `RUSTSEC-2026-0372` for the pre-zbus-6 accessibility
-stack. The owner is `@themoretheless`. All four were reviewed on 2026-10-21,
+stack. The owner is `@themoretheless`. All four were reviewed on 2026-12-05,
 have no safe upgrade in the current eframe/accesskit graph, must be reviewed
-again by 2026-11-18, and hard-expire at 00:00 UTC on 2026-12-02. The same review
+again by 2027-01-02, and hard-expire at 00:00 UTC on 2027-01-16. An earlier review
 upgraded `zip` to the patched 9.x line after `RUSTSEC-2026-0367`,
 `RUSTSEC-2026-0368`, and `RUSTSEC-2026-0369` were published. CI verifies the
 SHA-256 of pinned `cargo-deny` version `0.20.2` before executing it. Duplicate

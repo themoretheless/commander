@@ -186,10 +186,7 @@ pub fn search_markdown(entries: &[&FileEntry]) -> String {
         } else {
             entry.size.to_string()
         };
-        let modified = entry
-            .modified
-            .map(|time| iso_8601_utc_precision(time, chrono::SecondsFormat::AutoSi))
-            .unwrap_or_default();
+        let modified = entry.modified.map(iso_8601_utc_precise).unwrap_or_default();
         let _ = writeln!(
             out,
             "| {} | {} | {kind} | {size} | {modified} |",
@@ -220,10 +217,7 @@ fn search_delimited(
         }
         out.push(delimiter);
         if let Some(modified) = entry.modified {
-            out.push_str(&escape(&iso_8601_utc_precision(
-                modified,
-                chrono::SecondsFormat::AutoSi,
-            )));
+            out.push_str(&escape(&iso_8601_utc_precise(modified)));
         }
         out.push('\n');
     }
@@ -236,24 +230,15 @@ fn human_size_cell(entry: &FileEntry) -> &str {
 
 /// `time` as an ISO 8601 / RFC 3339 UTC timestamp to the second.
 pub fn iso_8601_utc(time: std::time::SystemTime) -> String {
-    iso_8601_utc_precision(time, chrono::SecondsFormat::Secs)
+    jiff::Timestamp::try_from(time)
+        .map(|time| format!("{time:.0}"))
+        .unwrap_or_default()
 }
 
-pub fn iso_8601_utc_precision(
-    time: std::time::SystemTime,
-    precision: chrono::SecondsFormat,
-) -> String {
-    let converted = || {
-        let nanos = match time.duration_since(std::time::UNIX_EPOCH) {
-            Ok(duration) => i128::try_from(duration.as_nanos()).ok()?,
-            Err(error) => -i128::try_from(error.duration().as_nanos()).ok()?,
-        };
-        let seconds = i64::try_from(nanos.div_euclid(1_000_000_000)).ok()?;
-        let subsec = u32::try_from(nanos.rem_euclid(1_000_000_000)).ok()?;
-        chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, subsec)
-            .map(|date| date.to_rfc3339_opts(precision, true))
-    };
-    converted().unwrap_or_default()
+pub fn iso_8601_utc_precise(time: std::time::SystemTime) -> String {
+    jiff::Timestamp::try_from(time)
+        .map(crate::clock::precise_utc)
+        .unwrap_or_default()
 }
 
 /// Quote a CSV field when it contains a comma, quote, or newline, doubling any
@@ -285,7 +270,7 @@ pub fn spreadsheet_cell(s: &str) -> Cow<'_, str> {
 /// Escape Markdown syntax and controls so a file name is always literal cell
 /// text, never emphasis, a link, code, HTML, or another table cell. Borrows
 /// unchanged when possible so plain listings allocate nothing here.
-pub(crate) fn md_escape(s: &str) -> Cow<'_, str> {
+pub fn md_escape(s: &str) -> Cow<'_, str> {
     if !s.contains([
         '\\', '\n', '\r', '\t', '|', '`', '*', '_', '[', ']', '<', '>',
     ]) {

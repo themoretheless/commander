@@ -394,7 +394,7 @@ fn unescape_excerpt_term(term: &str) -> String {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum ExcerptCase {
+pub enum ExcerptCase {
     Ignore,
     #[default]
     Smart,
@@ -471,7 +471,7 @@ fn excerpt_alternatives(query: &str) -> Option<Vec<Vec<&str>>> {
 }
 
 /// Compile a literal or extended filter for search-result excerpts.
-pub(crate) fn compile_excerpt_filter(
+pub fn compile_excerpt_filter(
     query: &str,
     case: ExcerptCase,
     literal: bool,

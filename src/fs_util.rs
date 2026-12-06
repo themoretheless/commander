@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Write a complete staged file beside its destination and publish it without replacing entries.
-pub(crate) fn write_new_file(
+pub fn write_new_file(
     path: &Path,
     number_on_collision: bool,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
@@ -567,7 +567,7 @@ fn copy_leaf_name(stem: &OsStr, ext: Option<&OsStr>, index: usize) -> OsString {
     suffixed_leaf_name(stem, ext, &suffix)
 }
 
-pub(crate) fn suffixed_leaf_name(stem: &OsStr, ext: Option<&OsStr>, suffix: &str) -> OsString {
+pub fn suffixed_leaf_name(stem: &OsStr, ext: Option<&OsStr>, suffix: &str) -> OsString {
     let extension_budget =
         MAX_COPY_LEAF_UNITS.saturating_sub(component_units(OsStr::new(suffix)) + 1);
     let extension = ext.map(|ext| truncate_component(ext, extension_budget));

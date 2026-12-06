@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 mod page;
-pub(crate) use page::byte_text;
+pub use page::byte_text;
 use page::*;
 mod encoding;
 use encoding::*;
@@ -63,7 +63,7 @@ fn recent_entry_ui(
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ByteFormat {
+pub enum ByteFormat {
     #[default]
     Hex,
     Decimal,
@@ -131,7 +131,7 @@ pub fn close_shortcut(input: &egui::InputState) -> bool {
         && (input.key_pressed(egui::Key::Escape) || input.key_pressed(egui::Key::F10))
 }
 
-pub(crate) fn parse_offset(input: &str, file_size: Option<u64>) -> Result<u64, &'static str> {
+pub fn parse_offset(input: &str, file_size: Option<u64>) -> Result<u64, &'static str> {
     let input = input.trim();
     if let Some(percent) = input.strip_suffix('%') {
         let percent = percent
@@ -1036,7 +1036,7 @@ impl HexViewer {
                                 let response = ui.add_enabled(!busy, egui::Button::selectable(self.search_mode == mode, label));
                                 if response.clicked() { self.set_search_mode(mode); }
                                 #[cfg(feature = "visual-qa")]
-                                ctx.data_mut(|data| data.insert_temp(egui::Id::new(("hex-search-mode", label)), response.rect));
+                                crate::visual_qa::record_hex_control(egui::Id::new(("hex-search-mode", label)), &response);
                             }
                             let legacy_label = match self.search_mode {
                                 crate::hex_search::InputMode::Koi8R => "KOI8-R",
@@ -1111,7 +1111,7 @@ impl HexViewer {
                                 .on_hover_text("Continue from the other end after reaching a file boundary.");
                             if wrap.changed() { self.search_message = None; }
                             #[cfg(feature = "visual-qa")]
-                            ctx.data_mut(|data| data.insert_temp(egui::Id::new("hex-wrap-search"), wrap.rect));
+                            crate::visual_qa::record_hex_control(egui::Id::new("hex-wrap-search"), &wrap);
                             let next = ui.add_enabled(
                                 !busy && self.page.is_some(),
                                 egui::Button::new("Find next"),
@@ -1203,11 +1203,9 @@ impl HexViewer {
                                 query.request_focus();
                             }
                             #[cfg(feature = "visual-qa")]
-                            ctx.data_mut(|data| {
-                                data.insert_temp(egui::Id::new("hex-query"), query.rect);
-                                data.insert_temp(egui::Id::new("hex-find-next"), next.rect);
-                                data.insert_temp(egui::Id::new("hex-find-previous"), previous.rect);
-                            });
+                            for (name, response) in [("hex-query",&query),("hex-find-next",&next),("hex-find-previous",&previous)] {
+                                crate::visual_qa::record_hex_control(egui::Id::new(name), response);
+                            }
                         });
                         if let Some(message) = &self.search_message {
                             ui.label(message);
@@ -1311,6 +1309,17 @@ impl HexViewer {
         }
         (open, copy)
     }
+    #[cfg(feature = "visual-qa")]
+    pub fn pending_read_or_search(&self) -> bool {
+        self.task.is_some()
+    }
+
+    #[cfg(feature = "visual-qa")]
+    pub fn begin_fixture_search(&mut self, ctx: &egui::Context, workload: &WorkloadHandle) {
+        self.search_input = "ff".into();
+        self.search(crate::hex_search::Direction::Forward, ctx, workload);
+    }
+
     #[cfg(feature = "visual-qa")]
     pub fn row_width_bytes(&self) -> usize {
         self.row_width.bytes()

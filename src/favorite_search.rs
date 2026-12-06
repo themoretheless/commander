@@ -63,7 +63,7 @@ impl CaseMode {
         self == Self::Match || (self == Self::Smart && query.chars().any(char::is_uppercase))
     }
 }
-pub(crate) enum Matcher<'a> {
+pub enum Matcher<'a> {
     Fuzzy { query: &'a str, sensitive: bool },
     Pattern(crate::archive_filter::Pattern),
 }

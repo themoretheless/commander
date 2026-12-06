@@ -1255,7 +1255,7 @@ impl App {
             self.toast(
                 ctx,
                 crate::toasts::ToastKind::Info,
-                &format!("File size range skipped {skipped} planned copies"),
+                format!("File size range skipped {skipped} planned copies"),
                 false,
             );
         }

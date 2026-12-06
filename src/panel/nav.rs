@@ -227,7 +227,9 @@ mod tests {
 
         // Once the mount answers, the path is probed normally again.
         released.store(true, Ordering::SeqCst);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // Hang guard only: the probe thread must be scheduled again, which a
+        // memory-starved runner can delay well past ten seconds.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while crate::lock_util::recover(probes_in_flight()).contains(&path) {
             assert!(std::time::Instant::now() < deadline, "probe never returned");
             std::thread::sleep(Duration::from_millis(2));

@@ -577,13 +577,13 @@ impl CompiledQuery {
                 Predicate::IgnoreFileScope(crate::query::IgnoreFileScope::Custom, enabled) => {
                     custom_ignore = enabled
                 }
-                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::DotIgnore, enabled) => {
+                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::Dot, enabled) => {
                     dot_ignore = Some(enabled)
                 }
-                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::FdIgnore, enabled) => {
+                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::Fd, enabled) => {
                     fd_ignore = Some(enabled)
                 }
-                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::RgIgnore, enabled) => {
+                Predicate::LocalIgnore(crate::query::LocalIgnoreSource::Rg, enabled) => {
                     rg_ignore = Some(enabled)
                 }
                 Predicate::IgnoreFiles(enabled) => {

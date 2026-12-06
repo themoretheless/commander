@@ -358,13 +358,13 @@ fn dragging_a_selected_row_uses_the_visible_selection() {
 }
 
 #[test]
-fn modified_dates_outside_chronos_range_show_as_unknown() {
+fn modified_dates_outside_the_calendar_range_show_as_unknown() {
     use std::time::Duration;
     let epoch = SystemTime::UNIX_EPOCH;
     assert!(format_modified(epoch + Duration::from_secs(86_400 * 365)).is_some());
     // Before the epoch, including a fractional second.
     assert!(format_modified(epoch - Duration::from_millis(1_500)).is_some());
-    // A million years out: storable on Unix filesystems, beyond chrono.
+    // A million years out: storable on Unix filesystems, outside the calendar range.
     // (Windows' `SystemTime` cannot hold it, so there is nothing to test.)
     for far in [
         epoch.checked_add(Duration::from_secs(1 << 45)),

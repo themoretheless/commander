@@ -86,7 +86,7 @@ mod encoding_label {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct ReadOptions {
+pub struct ReadOptions {
     pub encoding: SearchEncoding,
     pub include_binary: bool,
 }

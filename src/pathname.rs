@@ -78,7 +78,7 @@ pub fn path_input_text(input: &str) -> Result<&str, DirInputError> {
     Ok(text)
 }
 
-pub(crate) fn is_file_url(input: &str) -> bool {
+pub fn is_file_url(input: &str) -> bool {
     input
         .get(..7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
@@ -86,7 +86,7 @@ pub(crate) fn is_file_url(input: &str) -> bool {
 
 /// A drive path in a file URL must survive ordinary Win32 path parsing.
 #[cfg(any(windows, test))]
-pub(crate) fn windows_file_url_tail_is_valid(tail: &str) -> bool {
+pub fn windows_file_url_tail_is_valid(tail: &str) -> bool {
     tail.split(['/', '\\'])
         .filter(|part| !part.is_empty())
         .all(|part| {
@@ -115,7 +115,7 @@ pub(crate) fn windows_file_url_tail_is_valid(tail: &str) -> bool {
         })
 }
 
-pub(crate) fn parse_local_file_url(input: &str) -> Result<PathBuf, DirInputError> {
+pub fn parse_local_file_url(input: &str) -> Result<PathBuf, DirInputError> {
     let error = DirInputError::InvalidFileUrl;
     let bytes = crate::bookmark_exchange::decode_local_file_uri_bytes(input).map_err(|_| error)?;
     if bytes.contains(&0) {
@@ -211,7 +211,7 @@ impl DirectoryProbePort for FsDirectoryProbe {
     }
 }
 
-pub(crate) fn rename_suffix(path: &Path) -> Option<&str> {
+pub fn rename_suffix(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
     let extension = path.extension()?.to_str()?;
     if extension.is_empty() {

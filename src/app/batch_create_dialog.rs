@@ -1,7 +1,7 @@
 use super::*;
 use std::{collections::HashSet, ffi::OsStr, sync::mpsc};
 
-pub(crate) struct State {
+pub struct State {
     directory: PathBuf,
     side: ActivePanel,
     input: String,

@@ -98,6 +98,28 @@ pub fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<regex::Regex
         .build()
 }
 
+/// Compile-check a pane-filter payload without keeping the matcher, so a
+/// saved query cannot carry a pattern that only fails when the search starts.
+pub fn validate(value: &str, case_sensitive: bool) -> Result<(), String> {
+    let (value, case_sensitive) = match value.strip_prefix(CASE_PREFIX) {
+        Some(pattern) => (normalized_query(pattern), true),
+        None => (value, case_sensitive),
+    };
+    if let Some(pattern) = value.strip_prefix(EXCLUDE_GLOB_PREFIX) {
+        crate::query::compile_name_glob(pattern, case_sensitive).map_err(|error| error.message)?;
+    } else if let Some(pattern) = value
+        .strip_prefix(EXTENDED_GLOB_PREFIX)
+        .or_else(|| value.strip_prefix(EXCLUDE_EXTENDED_GLOB_PREFIX))
+    {
+        compile_extended_glob(pattern, case_sensitive).map_err(|error| error.to_string())?;
+    } else if let Some(pattern) = value.strip_prefix(GLOB_PREFIX) {
+        crate::query::compile_name_glob(pattern, case_sensitive).map_err(|error| error.message)?;
+    } else if let Some(pattern) = value.strip_prefix(REGEX_PREFIX) {
+        compile_regex(pattern, case_sensitive).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn regex_highlight(regex: &regex::Regex, name: &str) -> Vec<(usize, usize)> {
     let Some(found) = regex.find_iter(name).find(|found| !found.is_empty()) else {
         return Vec::new();

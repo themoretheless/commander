@@ -2416,12 +2416,11 @@ fn zip_members_carry_their_own_modified_time() {
             .modified
     };
     let expected: std::time::SystemTime = {
-        use chrono::TimeZone;
-        chrono::Local
-            .with_ymd_and_hms(2001, 2, 3, 4, 5, 6)
-            .earliest()
+        jiff::tz::TimeZone::system()
+            .to_timestamp(jiff::civil::DateTime::new(2001, 2, 3, 4, 5, 6, 0).unwrap())
             .unwrap()
-            .into()
+            .try_into()
+            .unwrap()
     };
     assert_eq!(modified("dated.txt"), Some(expected));
     assert_eq!(modified("undated.txt"), None);
@@ -3083,6 +3082,236 @@ fn zip_extract_creates_only_symlinks_that_stay_inside_the_destination() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn zip_rename_existing_numbers_duplicate_members_without_reprobing() {
+    let temp = TempDir::new();
+    let archive = temp.path().join("duplicates.zip");
+    let file = fs::File::create(&archive).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    let count = 200usize;
+    for index in 0..count {
+        // Flattening maps every member onto the same output name; ZIP itself
+        // cannot store two entries with the same path.
+        writer
+            .start_file(format!("d{index}/dup.txt"), options)
+            .unwrap();
+        std::io::Write::write_all(&mut writer, index.to_string().as_bytes()).unwrap();
+    }
+    writer.finish().unwrap();
+    let cancelled = AtomicBool::new(false);
+    let listing = list_archive(archive.clone(), &cancelled).unwrap();
+    let indexes: Vec<_> = listing.members.iter().map(|member| member.index).collect();
+    let dest = temp.path().join("out");
+    let options = ExtractOptions {
+        rename_existing: true,
+        flatten: true,
+    };
+
+    let report =
+        extract_with_options(&archive, &dest, &indexes, &cancelled, None, options, None).unwrap();
+
+    assert_eq!(report.extracted, count, "{report:?}");
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), count);
+    assert!(dest.join("dup.txt").is_file());
+    assert!(dest.join(format!("dup ({}).txt", count - 1)).is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_extract_skips_special_members_and_counts_duplicate_paths_once() {
+    let temp = TempDir::new();
+    let archive = temp.path().join("dups.tar");
+    let mut builder = tar::Builder::new(fs::File::create(&archive).unwrap());
+    for content in [&b"one"[..], &b"two"[..]] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "same.txt", content)
+            .unwrap();
+    }
+    let mut fifo = tar::Header::new_gnu();
+    fifo.set_entry_type(tar::EntryType::Fifo);
+    fifo.set_mode(0o644);
+    fifo.set_size(0);
+    fifo.set_cksum();
+    builder
+        .append_data(&mut fifo, "pipe", std::io::empty())
+        .unwrap();
+    builder.finish().unwrap();
+    let cancelled = AtomicBool::new(false);
+    let listing = list_archive(archive.clone(), &cancelled).unwrap();
+    let indexes: Vec<_> = listing.members.iter().map(|member| member.index).collect();
+    let dest = temp.path().join("out");
+
+    let report = extract_members(&archive, &dest, &indexes, &cancelled).unwrap();
+
+    assert_eq!(fs::read(dest.join("same.txt")).unwrap(), b"two");
+    assert!(
+        fs::symlink_metadata(dest.join("pipe")).is_err(),
+        "a FIFO must not be created"
+    );
+    assert_eq!(report.extracted, 1, "{report:?}");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.contains("last copy wins")),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.contains("Skipped special member")),
+        "{report:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn zip_extract_removes_symlink_chains_that_escape_through_other_links() {
+    let temp = TempDir::new();
+    let archive = temp.path().join("chain-escape.zip");
+    let file = fs::File::create(&archive).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    writer.add_directory("d/", options).unwrap();
+    // `d/x -> ..` resolves to the destination itself, but `d/y -> x/..`
+    // resolves through `x` to the destination's parent.
+    writer.add_symlink("d/x", "..", options).unwrap();
+    writer.add_symlink("d/y", "x/..", options).unwrap();
+    writer.finish().unwrap();
+    let cancelled = AtomicBool::new(false);
+    let listing = list_archive(archive.clone(), &cancelled).unwrap();
+    let indexes: Vec<_> = listing.members.iter().map(|member| member.index).collect();
+    let dest = temp.path().join("out");
+
+    let report = extract_members(&archive, &dest, &indexes, &cancelled).unwrap();
+
+    assert!(
+        fs::symlink_metadata(dest.join("d/x")).is_ok_and(|meta| meta.file_type().is_symlink()),
+        "the contained link stays: {report:?}"
+    );
+    assert!(
+        fs::symlink_metadata(dest.join("d/y")).is_err(),
+        "the escaping composed link must be removed: {report:?}"
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.contains("resolved target leaves the destination")),
+        "{report:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_extract_skips_symlink_members_instead_of_planting_them() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new();
+    let source = temp.path().join("src");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("payload.txt"), b"payload").unwrap();
+    symlink("/etc/passwd", source.join("absolute")).unwrap();
+    symlink("../escape", source.join("climb")).unwrap();
+    let archive = temp.path().join("links.tgz");
+    write_tar_gz(&source, &archive, &["payload.txt", "absolute", "climb"]);
+    let cancelled = AtomicBool::new(false);
+    let listing = list_archive(archive.clone(), &cancelled).unwrap();
+    let indexes: Vec<_> = listing.members.iter().map(|member| member.index).collect();
+    let dest = temp.path().join("out");
+
+    let report = extract_members(&archive, &dest, &indexes, &cancelled).unwrap();
+
+    assert!(fs::symlink_metadata(dest.join("absolute")).is_err());
+    assert!(fs::symlink_metadata(dest.join("climb")).is_err());
+    assert_eq!(fs::read(dest.join("payload.txt")).unwrap(), b"payload");
+    assert_eq!(report.skipped_links, 2, "{report:?}");
+    assert_eq!(report.extracted, 1, "{report:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn zip_extract_refuses_members_routed_through_its_own_symlinks() {
+    let temp = TempDir::new();
+    let archive = temp.path().join("chain.zip");
+    let file = fs::File::create(&archive).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    // Each link passes the lexical depth check on its own; together they
+    // turn `b` into a path that resolves to the destination's parent.
+    writer.add_symlink("a", ".", options).unwrap();
+    writer.add_symlink("a/b", "..", options).unwrap();
+    writer.add_directory("b/made/", options).unwrap();
+    writer.start_file("b/escaped/planted.txt", options).unwrap();
+    std::io::Write::write_all(&mut writer, b"outside").unwrap();
+    writer.finish().unwrap();
+    let cancelled = AtomicBool::new(false);
+    let listing = list_archive(archive.clone(), &cancelled).unwrap();
+    let indexes: Vec<_> = listing.members.iter().map(|member| member.index).collect();
+    let dest = temp.path().join("out");
+
+    let report = extract_members(&archive, &dest, &indexes, &cancelled).unwrap();
+
+    assert!(!temp.path().join("escaped").exists());
+    assert!(!temp.path().join("made").exists());
+    assert_eq!(fs::read_link(dest.join("a")).unwrap(), PathBuf::from("."));
+    // Without the redirecting link, `b` is an ordinary folder inside `out`.
+    assert!(!dest.join("b").is_symlink());
+    assert!(dest.join("b/made").is_dir());
+    assert_eq!(
+        fs::read(dest.join("b/escaped/planted.txt")).unwrap(),
+        b"outside"
+    );
+    assert_eq!(report.extracted, 2, "{report:?}");
+    assert_eq!(
+        report.errors,
+        ["Skipped a/b: a folder on its path is a symbolic link"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn zip_extract_does_not_write_through_a_symlink_already_in_the_destination() {
+    let temp = TempDir::new();
+    let elsewhere = temp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let dest = temp.path().join("out");
+    fs::create_dir(&dest).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dest.join("docs")).unwrap();
+    let archive = temp.path().join("docs.zip");
+    let file = fs::File::create(&archive).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    writer.start_file("docs/note.txt", options).unwrap();
+    std::io::Write::write_all(&mut writer, b"note").unwrap();
+    writer.start_file("plain.txt", options).unwrap();
+    std::io::Write::write_all(&mut writer, b"plain").unwrap();
+    writer.finish().unwrap();
+    let cancelled = AtomicBool::new(false);
+    let listing = list_archive(archive.clone(), &cancelled).unwrap();
+    let indexes: Vec<_> = listing.members.iter().map(|member| member.index).collect();
+
+    let report = extract_members(&archive, &dest, &indexes, &cancelled).unwrap();
+
+    assert!(!elsewhere.join("note.txt").exists());
+    assert_eq!(fs::read(dest.join("plain.txt")).unwrap(), b"plain");
+    assert_eq!(report.extracted, 1, "{report:?}");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.contains("docs/note.txt") && error.contains("symbolic link")),
+        "{report:?}"
+    );
+}
+
 #[test]
 fn listing_lines_stop_at_limit_and_on_cancel() {
     // An endless listing: without the incremental reader this never ends.
@@ -3122,7 +3351,7 @@ fn tar_listing_rejects_absolute_members() {
     fs::write(&source, b"abs").unwrap();
     fs::write(temp.path().join("rel.txt"), b"rel").unwrap();
     let archive = temp.path().join("abs.tgz");
-    let status = std::process::Command::new("tar")
+    let status = test_tar()
         .arg("-czPf")
         .arg(&archive)
         .arg(&source)
@@ -3235,6 +3464,36 @@ fn zip_extract_keeps_unix_mode_and_mtime() {
 
 #[cfg(unix)]
 #[test]
+fn zip_extract_keeps_directory_mode_and_mtime() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new();
+    let archive = temp.path().join("dirs.zip");
+    let file = fs::File::create(&archive).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let stamp = zip::DateTime::from_date_and_time(2020, 3, 4, 5, 6, 8).unwrap();
+    let options = zip::write::SimpleFileOptions::default()
+        .unix_permissions(0o700)
+        .last_modified_time(stamp);
+    writer.add_directory("private/", options).unwrap();
+    writer.finish().unwrap();
+    let cancelled = AtomicBool::new(false);
+    let listing = list_archive(archive.clone(), &cancelled).unwrap();
+    let indexes: Vec<_> = listing.members.iter().map(|member| member.index).collect();
+    let dest = temp.path().join("out");
+
+    let report = extract_members(&archive, &dest, &indexes, &cancelled).unwrap();
+
+    assert_eq!(report.skipped_dirs, 1, "{report:?}");
+    let metadata = fs::metadata(dest.join("private")).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        metadata.modified().unwrap(),
+        dos_time_to_system(stamp).unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn child_wait_kills_process_on_cancel() {
     let child = std::process::Command::new("sleep")
         .arg("30")
@@ -3261,11 +3520,21 @@ fn child_wait_kills_process_on_cancel() {
     assert_eq!(output.stderr, b"oops\n");
 }
 
+/// System tar with macOS extended-attribute sidecars disabled: bsdtar would
+/// otherwise add `AppleDouble` `._name` members that are not part of the fixture
+/// and make listing/extraction tests depend on the host's xattr state.
+#[cfg(unix)]
+fn test_tar() -> std::process::Command {
+    let mut command = std::process::Command::new("tar");
+    command.env("COPYFILE_DISABLE", "1");
+    command
+}
+
 /// Build `<dir>/<name>.tgz` from `names` under `source` with system tar,
 /// without a `./` prefix so members extract under their listed names.
 #[cfg(unix)]
 fn write_tar_gz(source: &Path, archive: &Path, names: &[&str]) {
-    let status = std::process::Command::new("tar")
+    let status = test_tar()
         .arg("-czf")
         .arg(archive)
         .arg("-C")
@@ -3379,7 +3648,7 @@ fn tar_lists_and_extracts_option_like_member_names() {
     fs::write(source.join("-v"), b"dash").unwrap();
     fs::write(source.join("--null"), b"double").unwrap();
     let archive = temp.path().join("flags.tgz");
-    let status = std::process::Command::new("tar")
+    let status = test_tar()
         .arg("-czf")
         .arg(&archive)
         .arg("-C")

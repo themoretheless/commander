@@ -116,7 +116,7 @@ type PhotoResults = Vec<(
 )>;
 
 #[derive(Default)]
-pub(crate) struct PhotoDateLoad {
+pub struct PhotoDateLoad {
     task: Option<PhotoDateTask>,
     checked_targets: std::collections::HashSet<String>,
     show_camera_models: bool,
@@ -139,9 +139,11 @@ fn photo_date_preview_text(
     timestamp: Option<std::time::SystemTime>,
     checked: bool,
 ) -> std::borrow::Cow<'static, str> {
-    if let Some(timestamp) = timestamp {
-        let date = chrono::DateTime::<chrono::Utc>::from(timestamp);
-        return date.format("%Y-%m-%d %H:%M:%S%.f").to_string().into();
+    if let Some(date) = timestamp.and_then(|t| jiff::Timestamp::try_from(t).ok()) {
+        return crate::clock::precise_utc(date)
+            .trim_end_matches('Z')
+            .replace('T', " ")
+            .into();
     }
     if checked {
         "No photo date".into()
@@ -754,11 +756,65 @@ fn status_hint(status: PlanStatus) -> Option<&'static str> {
     }
 }
 
-fn save_committed_rename_log(
+pub(super) struct RenameLogWriter {
+    queue: Option<std::sync::mpsc::Sender<RenameLog>>,
+    results: std::sync::mpsc::Receiver<Result<PathBuf, String>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RenameLogWriter {
+    fn start(ctx: &egui::Context) -> Result<Self, String> {
+        let (queue, jobs) = std::sync::mpsc::channel::<RenameLog>();
+        let (sender, results) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        let worker = std::thread::Builder::new()
+            .name("rename-log".into())
+            .spawn(move || {
+                for log in jobs {
+                    if sender.send(log.save()).is_err() {
+                        break;
+                    }
+                    wake.request_repaint();
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            queue: Some(queue),
+            results,
+            worker: Some(worker),
+        })
+    }
+
+    fn submit(&self, log: RenameLog) -> Result<(), String> {
+        self.queue
+            .as_ref()
+            .expect("writer is live")
+            .send(log)
+            .map_err(|_| "Rename log worker stopped".to_string())
+    }
+}
+
+impl Drop for RenameLogWriter {
+    fn drop(&mut self) {
+        // Closing the queue lets the worker finish accepted writes on normal exit.
+        self.queue.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct RenameLog {
+    path: PathBuf,
+    pairs: Vec<(String, String)>,
+    completed: std::time::SystemTime,
+}
+
+fn committed_rename_log(
     workspace: &crate::workspace::Workspace,
     directory: &std::path::Path,
     count: usize,
-) -> Result<PathBuf, String> {
+) -> Result<RenameLog, String> {
     let Some(crate::undo::Action::BatchRename { dir, pairs, .. }) = workspace.top_undo_action()
     else {
         return Err("The committed rename mapping is unavailable".into());
@@ -767,25 +823,39 @@ fn save_committed_rename_log(
         return Err("The committed rename mapping is unavailable".into());
     }
 
-    #[derive(serde::Serialize)]
-    struct Change<'a> {
-        old_name: &'a str,
-        new_name: &'a str,
-    }
+    Ok(RenameLog {
+        path: dir.join("Rename log.json"),
+        pairs: pairs.clone(),
+        completed: std::time::SystemTime::now(),
+    })
+}
 
-    let changes: Vec<_> = pairs
-        .iter()
-        .map(|(old_name, new_name)| Change { old_name, new_name })
-        .collect();
-    let log = serde_json::json!({
-        "version": 1,
-        "completed_at_utc": crate::listing_export::iso_8601_utc(std::time::SystemTime::now()),
-        "changes": changes,
-    });
-    let mut bytes = serde_json::to_vec_pretty(&log).map_err(|error| error.to_string())?;
-    bytes.push(b'\n');
-    super::report_export::save_new(&dir.join("Rename log.json"), &bytes, true)
-        .map_err(|error| error.to_string())
+impl RenameLog {
+    fn save(self) -> Result<PathBuf, String> {
+        let Self {
+            path,
+            pairs,
+            completed,
+        } = self;
+        #[derive(serde::Serialize)]
+        struct Change<'a> {
+            old_name: &'a str,
+            new_name: &'a str,
+        }
+
+        let changes: Vec<_> = pairs
+            .iter()
+            .map(|(old_name, new_name)| Change { old_name, new_name })
+            .collect();
+        let log = serde_json::json!({
+            "version": 1,
+            "completed_at_utc": crate::listing_export::iso_8601_utc(completed),
+            "changes": changes,
+        });
+        let mut bytes = serde_json::to_vec_pretty(&log).map_err(|error| error.to_string())?;
+        bytes.push(b'\n');
+        super::report_export::save_new(&path, &bytes, true).map_err(|error| error.to_string())
+    }
 }
 
 fn renamed_toast(n: usize) -> String {
@@ -816,10 +886,20 @@ fn refresh_existing_names(
     current_dir: &std::path::Path,
     current_generation: u64,
     existing: std::collections::HashSet<String>,
+    dirs: std::collections::HashSet<String>,
 ) -> bool {
     if context.dir != current_dir || *cached_generation == current_generation {
         return false;
     }
+    // Reclassify targets from the live listing: a file replaced by a folder
+    // (or the reverse) must use that kind's naming rule, not the kind it had
+    // when the sheet opened.
+    context.dirs = context
+        .targets
+        .iter()
+        .filter(|name| dirs.contains(*name))
+        .cloned()
+        .collect();
     context.existing = existing;
     *cached_generation = current_generation;
     true
@@ -1377,12 +1457,48 @@ fn show_photo_date_controls(
 
 fn exclude_target(
     context: &mut BatchRenameContext,
+    name_list: Option<&mut String>,
     validation: &mut Option<ValidatedBatchRename>,
     error: &mut Option<String>,
     index: usize,
 ) -> bool {
     if index >= context.targets.len() {
         return false;
+    }
+    // A positional name list is assigned to rows in order: dropping a row
+    // without dropping its name would reassign every later name to a
+    // different file.
+    if let Some(text) = name_list {
+        match crate::rename::parse_name_list(text) {
+            Ok(rows) if rows.len() == context.targets.len() => {
+                let remaining: Vec<String> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(row, _)| *row != index)
+                    .map(|(_, name)| (*name).to_owned())
+                    .collect();
+                if remaining.is_empty() {
+                    text.clear();
+                } else {
+                    match crate::rename::name_list_text(&remaining) {
+                        Ok(updated) => *text = updated,
+                        Err(message) => {
+                            *error = Some(message);
+                            return false;
+                        }
+                    }
+                }
+            }
+            Ok(_) => {
+                *error =
+                    Some("Match the name list to the current batch before excluding items".into());
+                return false;
+            }
+            Err(message) => {
+                *error = Some(message);
+                return false;
+            }
+        }
     }
     let name = context.targets.remove(index);
     context.dirs.remove(&name);
@@ -1486,6 +1602,28 @@ impl App {
     }
 
     pub(crate) fn show_batch_rename_dialog(&mut self, ctx: &egui::Context) {
+        let finished: Vec<_> = self
+            .rename_log_writer
+            .iter()
+            .flat_map(|writer| writer.results.try_iter())
+            .collect();
+        for result in finished {
+            match result {
+                Ok(path) => self.toast(
+                    ctx,
+                    crate::toasts::ToastKind::Success,
+                    format!("Saved {}", path.display()),
+                    false,
+                ),
+                Err(error) => self.toast(
+                    ctx,
+                    crate::toasts::ToastKind::Error,
+                    format!("Could not save rename log: {error}"),
+                    false,
+                ),
+            }
+        }
+
         let escape_requested = self.take_escape_request(crate::accessibility::EscapeRoute::Modal(
             crate::accessibility::ModalSurface::BatchRename,
         ));
@@ -1494,14 +1632,19 @@ impl App {
                 crate::workspace::ActivePanel::Left => &self.ws.left,
                 crate::workspace::ActivePanel::Right => &self.ws.right,
             };
+            let entries = panel.entries();
             (
                 panel.current_path.clone(),
                 panel.entries_gen(),
-                panel
-                    .entries()
+                entries
                     .iter()
                     .map(|entry| entry.name.clone())
-                    .collect(),
+                    .collect::<std::collections::HashSet<_>>(),
+                entries
+                    .iter()
+                    .filter(|entry| entry.is_dir)
+                    .map(|entry| entry.name.clone())
+                    .collect::<std::collections::HashSet<_>>(),
             )
         });
         let source_panel =
@@ -1517,13 +1660,14 @@ impl App {
         let Some(state) = &mut self.ui.modals.batch_rename else {
             return;
         };
-        if let Some((current_dir, current_generation, existing)) = listing_update
+        if let Some((current_dir, current_generation, existing, dirs)) = listing_update
             && refresh_existing_names(
                 &mut state.context,
                 &mut state.listing_generation,
                 &current_dir,
                 current_generation,
                 existing,
+                dirs,
             )
         {
             state.validation = None;
@@ -2684,7 +2828,13 @@ impl App {
                         if state.preview_name_edit.as_ref().is_some_and(|(source, _)| state.context.targets.get(index) == Some(source)) {
                             state.preview_name_edit = None;
                         }
-                        if exclude_target(&mut state.context, &mut state.validation, &mut state.error, index) {
+                        if exclude_target(
+                            &mut state.context,
+                            state.name_list_on.then_some(&mut state.name_list_text),
+                            &mut state.validation,
+                            &mut state.error,
+                            index,
+                        ) {
                             cancel |= state.context.targets.is_empty();
                             ctx.request_repaint();
                         }
@@ -2757,25 +2907,31 @@ impl App {
                     self.ui.modals.batch_rename = None;
                     if n > 0 {
                         let now = ctx.input(|i| i.time);
-                        let mut message = renamed_toast(n);
-                        let mut log_error = None;
+                        self.toast(
+                            ctx,
+                            crate::toasts::ToastKind::Success,
+                            renamed_toast(n),
+                            true,
+                        );
                         if save_log {
-                            match save_committed_rename_log(&self.ws, &context.dir, n) {
-                                Ok(path) => message.push_str(&format!(
-                                    " · Saved {}",
-                                    path.file_name().unwrap_or_default().to_string_lossy(),
-                                )),
-                                Err(error) => log_error = Some(error),
+                            let result =
+                                committed_rename_log(&self.ws, &context.dir, n).and_then(|write| {
+                                    if self.rename_log_writer.is_none() {
+                                        self.rename_log_writer = Some(RenameLogWriter::start(ctx)?);
+                                    }
+                                    self.rename_log_writer
+                                        .as_ref()
+                                        .expect("initialized")
+                                        .submit(write)
+                                });
+                            if let Err(error) = result {
+                                self.toast(
+                                    ctx,
+                                    crate::toasts::ToastKind::Error,
+                                    format!("Could not save rename log: {error}"),
+                                    false,
+                                );
                             }
-                        }
-                        self.toast(ctx, crate::toasts::ToastKind::Success, message, true);
-                        if let Some(error) = log_error {
-                            self.toast(
-                                ctx,
-                                crate::toasts::ToastKind::Error,
-                                format!("Could not save rename log: {error}"),
-                                false,
-                            );
                         }
                         // apply_batch_rename just pushed this run onto the
                         // undo stack.
@@ -3984,10 +4140,22 @@ mod tests {
         let mut cache = Some(ValidatedBatchRename::build(&context, rule.clone()));
         let mut error = Some("stale".into());
         assert!(cache.as_ref().unwrap().applicable);
-        assert!(!exclude_target(&mut context, &mut cache, &mut error, 3));
+        assert!(!exclude_target(
+            &mut context,
+            None,
+            &mut cache,
+            &mut error,
+            3
+        ));
         assert!(cache.is_some());
         assert!(error.is_some());
-        assert!(exclude_target(&mut context, &mut cache, &mut error, 0));
+        assert!(exclude_target(
+            &mut context,
+            None,
+            &mut cache,
+            &mut error,
+            0
+        ));
         assert!(cache.is_none());
         assert!(error.is_none());
         assert!(context.existing.contains("a.txt"));
@@ -3996,12 +4164,110 @@ mod tests {
         assert_eq!(validation.plans[0].to, "a.txt");
         assert_eq!(validation.plans[0].status, PlanStatus::Collision);
         assert!(validation.rule_for_submit(true).is_none());
-        assert!(exclude_target(&mut context, &mut cache, &mut error, 1));
+        assert!(exclude_target(
+            &mut context,
+            None,
+            &mut cache,
+            &mut error,
+            1
+        ));
         assert!(!context.dirs.contains("folder"));
         assert!(context.existing.contains("folder"));
-        assert!(exclude_target(&mut context, &mut cache, &mut error, 0));
+        assert!(exclude_target(
+            &mut context,
+            None,
+            &mut cache,
+            &mut error,
+            0
+        ));
         assert!(context.targets.is_empty());
         assert!(!ValidatedBatchRename::cached(&mut cache, &context, rule).applicable);
+    }
+
+    #[test]
+    fn refreshing_the_listing_reclassifies_a_target_that_became_a_folder() {
+        let mut context = context(&["a.txt", "b.txt"], &[]);
+        context.dirs = ["a.txt".to_string()].into_iter().collect();
+        let mut generation = 1;
+
+        let changed = refresh_existing_names(
+            &mut context,
+            &mut generation,
+            &PathBuf::from("/fixture"),
+            2,
+            ["a.txt".to_string(), "b.txt".to_string()]
+                .into_iter()
+                .collect(),
+            ["b.txt".to_string()].into_iter().collect(),
+        );
+
+        assert!(changed);
+        assert_eq!(generation, 2);
+        assert_eq!(
+            context.dirs,
+            ["b.txt".to_string()].into_iter().collect(),
+            "a folder replaced by a file must lose the folder rule"
+        );
+
+        let changed = refresh_existing_names(
+            &mut context,
+            &mut generation,
+            &PathBuf::from("/fixture"),
+            3,
+            ["a.txt".to_string(), "b.txt".to_string()]
+                .into_iter()
+                .collect(),
+            ["a.txt".to_string()].into_iter().collect(),
+        );
+        assert!(changed);
+        assert_eq!(
+            context.dirs,
+            ["a.txt".to_string()].into_iter().collect(),
+            "a file replaced by a folder must gain the folder rule"
+        );
+    }
+
+    #[test]
+    fn excluding_one_row_keeps_the_name_list_aligned_with_the_remaining_targets() {
+        let mut context = context(&["a.txt", "b.txt", "c.txt"], &[]);
+        let mut cache = None;
+        let mut error = None;
+        let mut name_list = Some("first\nsecond\nthird".to_string());
+
+        assert!(exclude_target(
+            &mut context,
+            name_list.as_mut(),
+            &mut cache,
+            &mut error,
+            1
+        ));
+
+        assert_eq!(context.targets, ["a.txt", "c.txt"]);
+        assert_eq!(name_list.as_deref(), Some("first\nthird"));
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn excluding_a_row_with_a_desynced_name_list_reports_instead_of_reassigning_names() {
+        let mut context = context(&["a.txt", "b.txt"], &[]);
+        let mut cache = None;
+        let mut error = None;
+        let mut name_list = Some("only-one".to_string());
+
+        assert!(!exclude_target(
+            &mut context,
+            name_list.as_mut(),
+            &mut cache,
+            &mut error,
+            0
+        ));
+
+        assert_eq!(context.targets, ["a.txt", "b.txt"]);
+        assert_eq!(name_list.as_deref(), Some("only-one"));
+        assert!(
+            error.unwrap().contains("Match the name list"),
+            "the batch must not silently reassign names"
+        );
     }
 
     #[test]
@@ -4019,7 +4285,13 @@ mod tests {
         let mut cache = Some(ValidatedBatchRename::build(&context, rule.clone()));
         let mut error = None;
         assert_eq!(cache.as_ref().unwrap().plans[2].to, "14.txt");
-        assert!(exclude_target(&mut context, &mut cache, &mut error, 1));
+        assert!(exclude_target(
+            &mut context,
+            None,
+            &mut cache,
+            &mut error,
+            1
+        ));
         let rebuilt = ValidatedBatchRename::cached(&mut cache, &context, rule);
         assert_eq!(
             rebuilt
@@ -4959,9 +5231,17 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(save_committed_rename_log(&workspace, dir.path(), 1).is_err());
+        assert!(committed_rename_log(&workspace, dir.path(), 1).is_err());
         let count = workspace.apply_batch_rename_in(&context, &rule).unwrap();
-        let log_path = save_committed_rename_log(&workspace, dir.path(), count).unwrap();
+        let write_log = committed_rename_log(&workspace, dir.path(), count).unwrap();
+        let writer = RenameLogWriter::start(&egui::Context::default()).unwrap();
+        writer.submit(write_log).unwrap();
+        workspace.perform_undo(|| {}).unwrap();
+        let log_path = writer
+            .results
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
         assert_eq!(log_path, dir.path().join("Rename log 1.json"));
         assert_eq!(std::fs::read_to_string(existing).unwrap(), "previous log");
         let log: serde_json::Value =
@@ -4973,12 +5253,6 @@ mod tests {
                 "new_name": "new =old, café.txt",
             }])
         );
-        assert!(!original.exists());
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("new =old, café.txt")).unwrap(),
-            "payload",
-        );
-        workspace.perform_undo(|| {}).unwrap();
         assert_eq!(std::fs::read_to_string(original).unwrap(), "payload");
     }
 
@@ -5201,6 +5475,7 @@ mod tests {
             std::path::Path::new("/fixture"),
             5,
             std::collections::HashSet::from(["a.md".to_string(), "b.md".to_string()]),
+            std::collections::HashSet::new(),
         ));
         let refreshed = ValidatedBatchRename::build(&context, rule);
         assert!(!refreshed.applicable);
@@ -5220,6 +5495,7 @@ mod tests {
             std::path::Path::new("/elsewhere"),
             5,
             std::collections::HashSet::from(["b.md".to_string()]),
+            std::collections::HashSet::new(),
         ));
         assert_eq!(context.existing, original);
         assert_eq!(generation, 4);

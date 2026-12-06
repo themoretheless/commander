@@ -4,32 +4,10 @@
 //! hover timestamp. [`relative_date_in`] takes the timezone explicitly, so
 //! tests pin UTC and stay deterministic on any machine.
 
-use chrono::{DateTime, Datelike, TimeZone, Utc};
-use std::fmt::Display;
-use std::time::{SystemTime, UNIX_EPOCH};
+use jiff::{Timestamp, tz::TimeZone};
+use std::time::SystemTime;
 
-/// Shown when a timestamp lies outside the range chrono can represent (an mtime
-/// hundreds of thousands of years away); matches the panel's unknown-mtime dash.
 const OUT_OF_RANGE: &str = "–";
-
-/// `t` as a UTC datetime, or `None` when it is outside chrono's range. chrono's
-/// `From<SystemTime>` panics there, and a row render must never panic on a
-/// hostile mtime.
-fn to_utc(t: SystemTime) -> Option<DateTime<Utc>> {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => DateTime::from_timestamp(i64::try_from(d.as_secs()).ok()?, d.subsec_nanos()),
-        Err(e) => {
-            let d = e.duration();
-            let secs = i64::try_from(d.as_secs()).ok()?;
-            match d.subsec_nanos() {
-                0 => DateTime::from_timestamp(-secs, 0),
-                n => {
-                    DateTime::from_timestamp(secs.checked_neg()?.checked_sub(1)?, 1_000_000_000 - n)
-                }
-            }
-        }
-    }
-}
 
 /// A human-friendly modified time relative to `now`.
 ///
@@ -46,15 +24,11 @@ fn to_utc(t: SystemTime) -> Option<DateTime<Utc>> {
 ///
 /// Calendar bands use the local timezone.
 pub fn relative_date(modified: SystemTime, now: SystemTime) -> String {
-    relative_date_in(modified, now, &chrono::Local)
+    relative_date_in(modified, now, &TimeZone::system())
 }
 
 /// [`relative_date`] with the calendar bands in timezone `tz`.
-pub fn relative_date_in<Tz>(modified: SystemTime, now: SystemTime, tz: &Tz) -> String
-where
-    Tz: TimeZone,
-    Tz::Offset: Display,
-{
+pub fn relative_date_in(modified: SystemTime, now: SystemTime, tz: &TimeZone) -> String {
     const MINUTE: u64 = 60;
     const HOUR: u64 = 60 * MINUTE;
     const DAY: u64 = 24 * HOUR;
@@ -71,14 +45,17 @@ where
             if e.duration().as_secs() <= FUTURE_SKEW_TOLERANCE {
                 return "just now".to_string();
             }
-            let (Some(modified_utc), Some(now_utc)) = (to_utc(modified), to_utc(now)) else {
+            let (Some(modified_utc), Some(now_utc)) = (
+                Timestamp::try_from(modified).ok(),
+                Timestamp::try_from(now).ok(),
+            ) else {
                 return OUT_OF_RANGE.to_string();
             };
-            let (modified_tz, now_tz) = (modified_utc.with_timezone(tz), now_utc.with_timezone(tz));
+            let (modified_tz, now_tz) = (tz.to_datetime(modified_utc), tz.to_datetime(now_utc));
             return if modified_tz.year() == now_tz.year() {
-                modified_tz.format("%b %-d").to_string()
+                modified_tz.strftime("%b %-d").to_string()
             } else {
-                modified_tz.format("%b %-d %Y").to_string()
+                modified_tz.strftime("%b %-d %Y").to_string()
             };
         }
     };
@@ -97,19 +74,22 @@ where
         return "Yesterday".to_string();
     }
 
-    let (Some(modified_utc), Some(now_utc)) = (to_utc(modified), to_utc(now)) else {
+    let (Some(modified_utc), Some(now_utc)) = (
+        Timestamp::try_from(modified).ok(),
+        Timestamp::try_from(now).ok(),
+    ) else {
         return OUT_OF_RANGE.to_string();
     };
-    let (modified_tz, now_tz) = (modified_utc.with_timezone(tz), now_utc.with_timezone(tz));
-    let calendar_days = (now_tz.date_naive() - modified_tz.date_naive()).num_days();
+    let (modified_tz, now_tz) = (tz.to_datetime(modified_utc), tz.to_datetime(now_utc));
+    let calendar_days = modified_tz.date().duration_until(now_tz.date()).as_hours() / 24;
     if secs < WEEK && calendar_days < 7 {
-        return modified_tz.format("%A").to_string();
+        return modified_tz.strftime("%A").to_string();
     }
 
     if modified_tz.year() == now_tz.year() {
-        modified_tz.format("%b %-d").to_string()
+        modified_tz.strftime("%b %-d").to_string()
     } else {
-        modified_tz.format("%b %-d %Y").to_string()
+        modified_tz.strftime("%b %-d %Y").to_string()
     }
 }
 
@@ -132,7 +112,7 @@ mod tests {
     const DAY: u64 = 24 * HOUR;
 
     fn rel(modified_secs: u64) -> String {
-        relative_date_in(at(modified_secs), at(NOW), &Utc)
+        relative_date_in(at(modified_secs), at(NOW), &TimeZone::UTC)
     }
 
     #[test]
@@ -192,13 +172,19 @@ mod tests {
     fn calendar_bands_follow_the_given_timezone() {
         // Saturday 2021-06-12 23:30 UTC is already Sunday at UTC+2.
         let modified = at(NOW - 3 * DAY + 11 * HOUR + 30 * MINUTE);
-        let plus_two = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
-        assert_eq!(relative_date_in(modified, at(NOW), &Utc), "Saturday");
+        let plus_two = TimeZone::fixed(jiff::tz::offset(2));
+        assert_eq!(
+            relative_date_in(modified, at(NOW), &TimeZone::UTC),
+            "Saturday"
+        );
         assert_eq!(relative_date_in(modified, at(NOW), &plus_two), "Sunday");
         // Near New Year the year suffix follows the zone too:
         // 2020-12-31 23:30 UTC is 2021-01-01 at UTC+2.
         let new_year = at(1_609_457_400);
-        assert_eq!(relative_date_in(new_year, at(NOW), &Utc), "Dec 31 2020");
+        assert_eq!(
+            relative_date_in(new_year, at(NOW), &TimeZone::UTC),
+            "Dec 31 2020"
+        );
         assert_eq!(relative_date_in(new_year, at(NOW), &plus_two), "Jan 1");
     }
 
@@ -218,7 +204,7 @@ mod tests {
 
     #[test]
     fn out_of_range_mtime_shows_placeholder_instead_of_panicking() {
-        // Beyond chrono's year ~262143. Not every platform's SystemTime reaches
+        // Beyond the supported calendar range. Not every platform's SystemTime reaches
         // that far (Windows tops out earlier), in which case there is nothing
         // to guard.
         let Some(far) = UNIX_EPOCH.checked_add(Duration::from_secs(9_000_000_000_000)) else {
@@ -226,18 +212,5 @@ mod tests {
         };
         assert_eq!(relative_date(far, at(NOW)), OUT_OF_RANGE); // far future
         assert_eq!(relative_date(at(NOW), far), OUT_OF_RANGE); // "now" out of range
-    }
-
-    #[test]
-    fn to_utc_matches_chrono_on_both_sides_of_the_epoch() {
-        for t in [
-            at(NOW),
-            UNIX_EPOCH + Duration::from_millis(1_500),
-            UNIX_EPOCH - Duration::from_secs(3),
-            UNIX_EPOCH - Duration::from_millis(1_500),
-        ] {
-            let expected: DateTime<Utc> = t.into();
-            assert_eq!(to_utc(t), Some(expected), "{t:?}");
-        }
     }
 }

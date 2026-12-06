@@ -45,8 +45,7 @@ image = { version = "0.25", default-features = false, features = [
 kamadak-exif = "=0.6.1"
 dirs = "7"
 open = "5"
-trash = "5"
-chrono = "0.4"
+jiff = "1.1"
 log = "0.4"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -90,6 +89,11 @@ ignore = "0.4.34"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSError", "NSString", "NSURL"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+dunce = "1"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 arboard = { version = "3", default-features = false }

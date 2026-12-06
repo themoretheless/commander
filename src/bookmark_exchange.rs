@@ -53,7 +53,7 @@ impl Preview {
         Ok(next)
     }
 }
-pub(crate) fn decode_local_file_uri_bytes(uri: &str) -> Result<Vec<u8>, Status> {
+pub fn decode_local_file_uri_bytes(uri: &str) -> Result<Vec<u8>, Status> {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return Err(Status::Invalid("Expected a file:// URI".into()));
     };

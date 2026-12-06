@@ -11,7 +11,7 @@ pub struct Point {
     pub lat: f64,
     pub lon: f64,
     pub elevation: Option<f64>,
-    pub time: Option<chrono::DateTime<chrono::FixedOffset>>,
+    pub time: Option<crate::clock::OffsetTimestamp>,
     pub invalid_time: bool,
     pub start: bool,
     pub distance: f64,
@@ -100,7 +100,8 @@ impl Route {
                 stats.untimed_legs += 1;
                 continue;
             };
-            let Ok(elapsed) = (b - a).to_std() else {
+            let Ok(elapsed) = std::time::Duration::try_from(a.instant.duration_until(b.instant))
+            else {
                 stats.non_increasing_legs += 1;
                 continue;
             };
@@ -129,7 +130,7 @@ fn distance(a: &Point, b: &Point) -> f64 {
         + a.lat.to_radians().cos() * b.lat.to_radians().cos() * (lon / 2.).sin().powi(2);
     6_371_008.8 * 2. * h.clamp(0., 1.).sqrt().asin()
 }
-fn timestamp(node: roxmltree::Node<'_, '_>) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+fn timestamp(node: roxmltree::Node<'_, '_>) -> Option<crate::clock::OffsetTimestamp> {
     if node.children().any(|n| n.is_element()) {
         return None;
     }
@@ -138,7 +139,7 @@ fn timestamp(node: roxmltree::Node<'_, '_>) -> Option<chrono::DateTime<chrono::F
         .filter(|n| n.is_text())
         .filter_map(|n| n.text())
         .collect();
-    chrono::DateTime::parse_from_rfc3339(text.trim()).ok()
+    crate::clock::OffsetTimestamp::parse(text.trim())
 }
 pub fn parse(text: &str, cancelled: &dyn Fn() -> bool) -> Result<Route, String> {
     if text.len() > LIMIT {
@@ -324,7 +325,7 @@ fn parse_kml(root: roxmltree::Node<'_, '_>, cancelled: &dyn Fn() -> bool) -> Res
         let track = is(geometry, Some(GX), "Track");
         let first = std::cell::Cell::new(true);
         let mut add = |parts: Vec<&str>,
-                       time: Option<chrono::DateTime<chrono::FixedOffset>>,
+                       time: Option<crate::clock::OffsetTimestamp>,
                        invalid_time: bool|
          -> Result<(), String> {
             if cancelled() {

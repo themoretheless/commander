@@ -5028,26 +5028,24 @@ fn occurrence_csv_exports_visible_and_selected_rows_with_archive_identity() {
             .ends_with(",byte_column,end_line,end_byte_column,start_byte_offset,end_byte_offset")
     );
     let rows = records(&csv);
-    assert!(rows.iter().any(|row| row
-        == &vec![
-            "/x/a.txt",
-            "",
-            "",
-            "2",
-            "3",
-            "first, \"quoted\"\r\nстрока",
-            "false",
-            "true",
-            "4",
-            "2",
-            "5",
-            "12",
-            "32",
-        ]));
-    assert!(rows.iter().any(|row| row
-        == &vec![
-            "/x/a.txt", "", "", "2", "7", "second", "true", "true", "7", "2", "8", "12", "32",
-        ]));
+    assert!(rows.iter().any(|row| row.iter().eq([
+        "/x/a.txt",
+        "",
+        "",
+        "2",
+        "3",
+        "first, \"quoted\"\r\nстрока",
+        "false",
+        "true",
+        "4",
+        "2",
+        "5",
+        "12",
+        "32",
+    ])));
+    assert!(rows.iter().any(|row| row.iter().eq([
+        "/x/a.txt", "", "", "2", "7", "second", "true", "true", "7", "2", "8", "12", "32",
+    ])));
     let (csv, count) = state.prepare_result_copy(clock, true).unwrap();
     assert_eq!(count, 1);
     assert_eq!(
@@ -5277,4 +5275,37 @@ fn structured_search_reports_include_retained_match_occurrences() {
     assert_eq!(lines.len(), count + 1);
     assert_eq!(lines[1]["match_occurrences"], expected);
     assert!(lines[2].get("match_occurrences").is_none());
+}
+
+#[test]
+fn completion_keeps_the_highlighted_file_instead_of_the_row_number() {
+    let clock = SystemTime::now();
+    let mut state = FindState {
+        // Stream order: the user highlighted the second row while results
+        // were still arriving.
+        results: vec![hit("b", None), hit("a", None)],
+        ..Default::default()
+    };
+    state.results[0].identity = crate::search::FileIdentity::Native { volume: 1, file: 1 };
+    state.results[1].identity = crate::search::FileIdentity::Native { volume: 1, file: 2 };
+    state.highlighted_result = Some(1);
+    assert_eq!(
+        state.highlighted_result_target(clock),
+        Some(PathBuf::from("/x/a"))
+    );
+
+    // Completion sorts by score, then path: the streamed order is reversed.
+    let highlighted = state.capture_highlight(clock);
+    crate::search::stabilize_hits(&state.stable_order, &mut state.results);
+    state.restore_highlight(highlighted, clock);
+
+    assert_eq!(
+        state.results[0].entry.name, "a",
+        "the completion order changed"
+    );
+    assert_eq!(
+        state.highlighted_result_target(clock),
+        Some(PathBuf::from("/x/a")),
+        "the same file must stay highlighted"
+    );
 }

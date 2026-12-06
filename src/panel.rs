@@ -517,36 +517,12 @@ pub fn diacritic_sort_key(name_lower: &str) -> String {
         .collect()
 }
 
-/// Listing date for a modification time, or `None` when chrono cannot
-/// represent it. `From<SystemTime>` panics past chrono's ~262,000-year range,
-/// which tmpfs/btrfs/NFS can store (e.g. from a crafted archive); such a row
-/// shows an unknown date instead of aborting the listing.
+/// Display the local modification time when it is representable.
 fn format_modified(time: SystemTime) -> Option<String> {
-    let utc = match time.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(after) => chrono::DateTime::<chrono::Utc>::from_timestamp(
-            i64::try_from(after.as_secs()).ok()?,
-            after.subsec_nanos(),
-        )?,
-        Err(before) => {
-            let before = before.duration();
-            let secs = i64::try_from(before.as_secs()).ok()?.checked_neg()?;
-            match before.subsec_nanos() {
-                0 => chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)?,
-                nanos => chrono::DateTime::<chrono::Utc>::from_timestamp(
-                    secs.checked_sub(1)?,
-                    1_000_000_000 - nanos,
-                )?,
-            }
-        }
-    };
-    // Converting to local time adds the zone offset, which panics at the
-    // very edge of the range: keep a day of headroom on both sides.
-    let day = chrono::TimeDelta::days(1);
-    utc.checked_add_signed(day)?;
-    utc.checked_sub_signed(day)?;
     Some(
-        utc.with_timezone(&chrono::Local)
-            .format("%d %b %y  %H:%M")
+        jiff::tz::TimeZone::system()
+            .to_datetime(jiff::Timestamp::try_from(time).ok()?)
+            .strftime("%d %b %y  %H:%M")
             .to_string(),
     )
 }

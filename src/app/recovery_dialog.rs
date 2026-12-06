@@ -288,10 +288,11 @@ fn operation_time(seconds: u64) -> String {
     // negative seconds and show a 1969 date.
     i64::try_from(seconds)
         .ok()
-        .and_then(|seconds| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0))
+        .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
         .map(|time| {
-            time.with_timezone(&chrono::Local)
-                .format("%b %e, %H:%M")
+            jiff::tz::TimeZone::system()
+                .to_datetime(time)
+                .strftime("%b %e, %H:%M")
                 .to_string()
         })
         .unwrap_or_else(|| "Unknown time".to_string())

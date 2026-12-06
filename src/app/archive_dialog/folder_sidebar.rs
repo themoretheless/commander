@@ -102,118 +102,6 @@ pub(super) struct FolderSidebar {
     summary: Option<BranchSummary>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn archive_branch_largest_files_are_bounded_and_sorted() {
-        let mut archive = super::super::tests::listing(&[
-            "a/first", "a/second", "a/third", "a/fourth", "a/fifth", "a/sixth", "ab/other",
-        ]);
-        for (member, size) in archive.members.iter_mut().zip([6, 10, 10, 1, 9, 7, 100]) {
-            member.size = size;
-        }
-        let mut sidebar = FolderSidebar::default();
-        sidebar.inspect_branch(&archive, "a".into());
-        assert_eq!(
-            sidebar.summary.unwrap().largest,
-            [
-                (1, 10, "a/second".into()),
-                (2, 10, "a/third".into()),
-                (4, 9, "a/fifth".into()),
-                (5, 7, "a/sixth".into()),
-                (0, 6, "a/first".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn archive_branch_summary_counts_only_records_in_the_branch() {
-        let mut archive = super::super::tests::listing(&["a/deep/file", "a/link", "ab/other"]);
-        archive.members[0].size = 400;
-        archive.members[0].compressed_size = 40;
-        archive.members[1].is_symlink = true;
-        archive.truncated = true;
-        let mut sidebar = FolderSidebar::default();
-        sidebar.inspect_branch(&archive, "a".into());
-        let BranchSummary {
-            folder: path,
-            stats,
-            truncated: partial,
-            largest,
-        } = sidebar.summary.unwrap();
-        assert_eq!(path, Path::new("a"));
-        assert_eq!(
-            (stats.files, stats.links, stats.unpacked, stats.packed),
-            (1, 1, 400, Some(40))
-        );
-        assert!(partial);
-        assert_eq!(largest, [(0, 400, "a/deep/file".into())]);
-    }
-
-    #[test]
-    fn recursive_disclosure_only_changes_the_target_branch() {
-        let archive = super::super::tests::listing(&["a/deep/nested/file", "b/inside/file"]);
-        let tree = Tree::build(&archive.members, || false).unwrap();
-        let mut sidebar = FolderSidebar::default();
-        let row = |path: &str| {
-            tree.directories
-                .iter()
-                .position(|member| member.path == Path::new(path))
-                .unwrap()
-        };
-        sidebar.set_branch_expanded(&tree, row("b"), true);
-        sidebar.set_branch_expanded(&tree, row("a"), true);
-        assert_eq!(
-            sidebar.current_row(&tree, Path::new("a/deep/nested")),
-            Some(2)
-        );
-        sidebar.set_branch_expanded(&tree, row("a"), false);
-        assert!(!sidebar.expanded.contains(&row("a/deep")));
-        assert_eq!(sidebar.current_row(&tree, Path::new("a/deep/nested")), None);
-        assert_eq!(sidebar.current_row(&tree, Path::new("b/inside")), Some(2));
-    }
-
-    #[test]
-    fn sidebar_reveals_current_branch_and_preserves_other_expansions() {
-        let archive =
-            super::super::tests::listing(&["a/deep/file", "a/other/file", "b/inside/file"]);
-        let tree = Tree::build(&archive.members, || false).unwrap();
-        let mut sidebar = FolderSidebar::default();
-        let paths = |sidebar: &mut FolderSidebar| {
-            sidebar
-                .rows(&tree)
-                .iter()
-                .map(|&(index, depth)| (tree.directories[index].path.clone(), depth))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(paths(&mut sidebar), [("a".into(), 0), ("b".into(), 0)]);
-        sidebar.reveal_ancestors(&tree, Some(Path::new("a/deep")));
-        assert_eq!(
-            paths(&mut sidebar),
-            [
-                ("a".into(), 0),
-                ("a/deep".into(), 1),
-                ("a/other".into(), 1),
-                ("b".into(), 0)
-            ]
-        );
-        assert!(sidebar.reveal_ancestors(&tree, Some(Path::new("b/inside"))));
-        assert_eq!(sidebar.current_row(&tree, Path::new("b/inside")), Some(4));
-        assert!(!sidebar.reveal_ancestors(&tree, Some(Path::new("b/inside"))));
-        assert_eq!(sidebar.current_row(&tree, Path::new("")), None);
-        assert_eq!(paths(&mut sidebar).last(), Some(&("b/inside".into(), 1)));
-        assert_eq!(paths(&mut sidebar).len(), 5);
-        sidebar.set_all_expanded(&tree, false);
-        assert_eq!(paths(&mut sidebar), [("a".into(), 0), ("b".into(), 0)]);
-        assert_eq!(sidebar.current.as_deref(), Some(Path::new("b/inside")));
-        sidebar.set_all_expanded(&tree, true);
-        assert_eq!(paths(&mut sidebar).len(), tree.directories.len());
-        assert_eq!(sidebar.current_row(&tree, Path::new("b/inside")), Some(4));
-    }
-}
-
 impl FolderSidebar {
     pub(super) fn inspect_branch(
         &mut self,
@@ -564,5 +452,117 @@ impl FolderSidebar {
             .binary_search_by(|entry| entry.path.as_path().cmp(folder))
             .ok()?;
         self.rows(tree).iter().position(|&(row, _)| row == index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_branch_largest_files_are_bounded_and_sorted() {
+        let mut archive = super::super::tests::listing(&[
+            "a/first", "a/second", "a/third", "a/fourth", "a/fifth", "a/sixth", "ab/other",
+        ]);
+        for (member, size) in archive.members.iter_mut().zip([6, 10, 10, 1, 9, 7, 100]) {
+            member.size = size;
+        }
+        let mut sidebar = FolderSidebar::default();
+        sidebar.inspect_branch(&archive, "a".into());
+        assert_eq!(
+            sidebar.summary.unwrap().largest,
+            [
+                (1, 10, "a/second".into()),
+                (2, 10, "a/third".into()),
+                (4, 9, "a/fifth".into()),
+                (5, 7, "a/sixth".into()),
+                (0, 6, "a/first".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn archive_branch_summary_counts_only_records_in_the_branch() {
+        let mut archive = super::super::tests::listing(&["a/deep/file", "a/link", "ab/other"]);
+        archive.members[0].size = 400;
+        archive.members[0].compressed_size = 40;
+        archive.members[1].is_symlink = true;
+        archive.truncated = true;
+        let mut sidebar = FolderSidebar::default();
+        sidebar.inspect_branch(&archive, "a".into());
+        let BranchSummary {
+            folder: path,
+            stats,
+            truncated: partial,
+            largest,
+        } = sidebar.summary.unwrap();
+        assert_eq!(path, Path::new("a"));
+        assert_eq!(
+            (stats.files, stats.links, stats.unpacked, stats.packed),
+            (1, 1, 400, Some(40))
+        );
+        assert!(partial);
+        assert_eq!(largest, [(0, 400, "a/deep/file".into())]);
+    }
+
+    #[test]
+    fn recursive_disclosure_only_changes_the_target_branch() {
+        let archive = super::super::tests::listing(&["a/deep/nested/file", "b/inside/file"]);
+        let tree = Tree::build(&archive.members, || false).unwrap();
+        let mut sidebar = FolderSidebar::default();
+        let row = |path: &str| {
+            tree.directories
+                .iter()
+                .position(|member| member.path == Path::new(path))
+                .unwrap()
+        };
+        sidebar.set_branch_expanded(&tree, row("b"), true);
+        sidebar.set_branch_expanded(&tree, row("a"), true);
+        assert_eq!(
+            sidebar.current_row(&tree, Path::new("a/deep/nested")),
+            Some(2)
+        );
+        sidebar.set_branch_expanded(&tree, row("a"), false);
+        assert!(!sidebar.expanded.contains(&row("a/deep")));
+        assert_eq!(sidebar.current_row(&tree, Path::new("a/deep/nested")), None);
+        assert_eq!(sidebar.current_row(&tree, Path::new("b/inside")), Some(2));
+    }
+
+    #[test]
+    fn sidebar_reveals_current_branch_and_preserves_other_expansions() {
+        let archive =
+            super::super::tests::listing(&["a/deep/file", "a/other/file", "b/inside/file"]);
+        let tree = Tree::build(&archive.members, || false).unwrap();
+        let mut sidebar = FolderSidebar::default();
+        let paths = |sidebar: &mut FolderSidebar| {
+            sidebar
+                .rows(&tree)
+                .iter()
+                .map(|&(index, depth)| (tree.directories[index].path.clone(), depth))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&mut sidebar), [("a".into(), 0), ("b".into(), 0)]);
+        sidebar.reveal_ancestors(&tree, Some(Path::new("a/deep")));
+        assert_eq!(
+            paths(&mut sidebar),
+            [
+                ("a".into(), 0),
+                ("a/deep".into(), 1),
+                ("a/other".into(), 1),
+                ("b".into(), 0)
+            ]
+        );
+        assert!(sidebar.reveal_ancestors(&tree, Some(Path::new("b/inside"))));
+        assert_eq!(sidebar.current_row(&tree, Path::new("b/inside")), Some(4));
+        assert!(!sidebar.reveal_ancestors(&tree, Some(Path::new("b/inside"))));
+        assert_eq!(sidebar.current_row(&tree, Path::new("")), None);
+        assert_eq!(paths(&mut sidebar).last(), Some(&("b/inside".into(), 1)));
+        assert_eq!(paths(&mut sidebar).len(), 5);
+        sidebar.set_all_expanded(&tree, false);
+        assert_eq!(paths(&mut sidebar), [("a".into(), 0), ("b".into(), 0)]);
+        assert_eq!(sidebar.current.as_deref(), Some(Path::new("b/inside")));
+        sidebar.set_all_expanded(&tree, true);
+        assert_eq!(paths(&mut sidebar).len(), tree.directories.len());
+        assert_eq!(sidebar.current_row(&tree, Path::new("b/inside")), Some(4));
     }
 }

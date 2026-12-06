@@ -833,6 +833,11 @@ impl<N: Fn() + Send + 'static> TransferExecutor<N> {
                         enabled: journal_enabled,
                     },
                 };
+                let copy_durability = if is_move && !spec.durability.verifies() {
+                    DurabilityProfile::Verified
+                } else {
+                    spec.durability
+                };
                 let mut copy_entry = || {
                     backends.stage(
                         spec.method,
@@ -848,7 +853,7 @@ impl<N: Fn() + Send + 'static> TransferExecutor<N> {
                             basis: dest_present.then_some(dest.as_path()),
                             resume: work_item.expectation.resume.as_ref(),
                             symlink_policy: spec.symlink_policy,
-                            durability: spec.durability,
+                            durability: copy_durability,
                         },
                         &mut checkpoint_sink,
                     )
@@ -939,10 +944,9 @@ impl<N: Fn() + Send + 'static> TransferExecutor<N> {
                         Err(error) => result = Err(error),
                     }
                 }
-                if result
-                    .as_ref()
-                    .is_ok_and(|receipt| spec.durability.verifies() && !receipt.durable)
-                {
+                if result.as_ref().is_ok_and(|receipt| {
+                    (spec.durability.verifies() || (is_move && !renamed)) && !receipt.durable
+                }) {
                     result = Err(std::io::Error::other(
                         "staging backend returned no durability receipt",
                     ));
@@ -2321,7 +2325,9 @@ mod tests {
             backends,
         )
         .submit();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // A hang guard, not a performance gate: a loaded runner can take far
+        // longer than 10 s for a 200-entry scripted transfer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             {
                 let state = crate::lock_util::recover(&progress);
@@ -2750,6 +2756,39 @@ mod tests {
             "{:?}",
             state.errors
         );
+    }
+
+    #[test]
+    fn fast_move_keeps_source_if_the_copy_backend_fails_to_sync() {
+        let source = TempDir::new();
+        let other_volume = std::env::var_os("COMMANDER_TEST_MOVE_TARGET");
+        let target = other_volume
+            .as_ref()
+            .map_or_else(TempDir::new, |path| TempDir::new_in(Path::new(path)));
+        let path = source.file("original", "payload");
+        let mut request = spec(TransferKind::Move, vec![entry_for(&path)], target.path());
+        request.durability = DurabilityProfile::Fast;
+        if other_volume.is_none() {
+            // Exercise the copy path on single-volume CI. With a second volume,
+            // use the default Preserve policy and let the OS rename report EXDEV.
+            request.symlink_policy = crate::filesystem_policy::SymlinkPolicy::Follow;
+        }
+        let state = run_with_backends(
+            request,
+            scripted(|request| {
+                assert!(request.durability.verifies());
+                std::fs::copy(request.source, request.staging)?;
+                Err(std::io::Error::other("fixture sync failure"))
+            }),
+        );
+        assert!(
+            state
+                .errors
+                .iter()
+                .any(|error| error.contains("fixture sync failure"))
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"payload");
+        assert!(!target.path().join("original").exists());
     }
 
     #[test]

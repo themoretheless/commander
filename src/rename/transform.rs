@@ -398,6 +398,7 @@ pub(super) fn is_valid_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains('/')
         && !name.contains('\0')
+        && !name.chars().any(char::is_control)
         && name != "."
         && name != ".."
         && !exceeds_component_limit(name)

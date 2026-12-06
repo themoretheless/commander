@@ -204,8 +204,8 @@ fn copy_file_buffered_inner(
     let mut next_checkpoint = offset.saturating_add(CHECKPOINT_INTERVAL);
 
     loop {
-        // Single mutex acquisition per iteration — O(1) instead of O(2)
-        // Acquire once and use for both cancellation check and progress tracking
+        // Cancel is polled on its own short-lived lock: the throttle sleep
+        // below can run for seconds per chunk, so no guard may span it.
         let cancelled = {
             let s = crate::lock_util::recover(state);
             let was_cancelled = s.cancelled;

@@ -2018,6 +2018,45 @@ fn repair_plan_moves_back_only_while_the_source_is_free() {
 }
 
 #[test]
+fn keep_both_rollback_removes_the_created_sibling_without_a_version() {
+    let temp = TempDir::new();
+    let _journal = use_test_journal(temp.path().join("keep-both-journal.json"));
+    let source = temp.file("keep-both-source.txt", "new bytes");
+    let target = temp.dir("keep-both-target");
+    let destination = temp.file("keep-both-target/item.txt", "old bytes");
+    let landing = target.join("item (1).txt");
+    let mut record = incomplete_record(&source, &destination, StepStatus::Completed);
+    record.id = OperationId("keep-both-operation".to_string());
+    record.status = OperationStatus::NeedsReview;
+    record.steps[0].key = IdempotencyKey("keep-both-step".to_string());
+    std::fs::write(&landing, "new bytes").unwrap();
+    record.steps[0].landing = Some(landing.clone());
+    record.steps[0].landing_before = Some(PathIdentity::missing(&landing));
+    record.steps[0].destination_after = Some(PathIdentity::observe_deep(&landing).unwrap());
+    record.steps[0].fast_path = Some(crate::transfer_tuning::FastPath::Buffered);
+    let id = record.id.clone();
+    save_test_journal(vec![record]);
+
+    // The effect is a new sibling, not the untouched destination: the plan
+    // must remove it instead of restoring a version nobody preserved.
+    let plan = repair_plan(&id).unwrap();
+    assert_eq!(
+        plan.remaining,
+        vec![RepairItem {
+            path: landing.clone(),
+            action: "Remove copy created by operation".to_string(),
+            automatic: true,
+        }]
+    );
+
+    let plan = rollback(&id).unwrap();
+    assert!(plan.remaining.is_empty(), "{:?}", plan.remaining);
+    assert!(!landing.exists());
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "old bytes");
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), "new bytes");
+}
+
+#[test]
 fn repair_plan_restores_a_replaced_copy_destination_from_its_version() {
     let temp = TempDir::new();
     let _journal = use_test_journal(temp.path().join("plan-journal.json"));
@@ -2635,6 +2674,11 @@ fn quarantine_names_of_long_files_stay_within_the_name_limit() {
         quarantine_path(&parent.join("short.txt")),
         parent.join(".short.txt.cmdr-quarantine.0")
     );
+    // Source trees removed after a completed move use the same hide-and-remove
+    // dance; recovery must recognize them if the process stops mid-delete.
+    assert!(is_commander_temporary_name(
+        ".short.txt.cmdr-source-cleanup.3"
+    ));
 }
 
 #[test]

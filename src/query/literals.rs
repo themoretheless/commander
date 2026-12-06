@@ -36,7 +36,10 @@ pub(super) fn tokenize(expression: &str) -> Result<Vec<(String, bool)>, QueryErr
             }
             continue;
         }
-        if matches!(ch, '\'' | '"') {
+        // A quote opens a value only at the start of a token or right after a
+        // field colon. Elsewhere it is a literal character, so an ordinary
+        // name such as `don't` is searchable without escaping.
+        if matches!(ch, '\'' | '"') && (current.is_empty() || current.ends_with(':')) {
             if current.is_empty() {
                 quoted_start = true;
             }
@@ -240,7 +243,7 @@ pub(super) fn parse_age(value: &str) -> Result<Predicate, &'static str> {
     })
 }
 
-pub(crate) fn parse_age_seconds(amount: &str) -> Result<u64, &'static str> {
+pub fn parse_age_seconds(amount: &str) -> Result<u64, &'static str> {
     let amount = amount.trim().to_ascii_lowercase();
     let mut rest = amount.as_str();
     let mut seconds = 0u64;
@@ -335,7 +338,7 @@ pub(super) fn quote_if_needed(value: &str) -> String {
     }
 }
 
-pub(crate) fn parse_owner(value: &str) -> Result<Vec<Predicate>, QueryError> {
+pub fn parse_owner(value: &str) -> Result<Vec<Predicate>, QueryError> {
     let (user, group) = value.split_once(':').unwrap_or((value, ""));
     if user.is_empty() && group.is_empty() {
         return Err(QueryError::new(value, "expected a user or group"));

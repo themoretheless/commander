@@ -423,7 +423,7 @@ fn closing_a_captured_tab_keeps_focus_and_uses_closed_history() {
     assert!(ws.close_tab_captured(&tab));
     assert_eq!(ws.active, ActivePanel::Left);
     assert_eq!(ws.right.current_path, a);
-    assert_eq!(ws.closed_tab_paths(side), [b.clone()]);
+    assert_eq!(ws.closed_tab_paths(side), std::slice::from_ref(&b));
     assert!(!ws.close_tab_captured(&tab));
     let closed_revision = ws.tab_revision();
     assert!(!ws.undo_captured_tab_close(&tab, tab.revision));

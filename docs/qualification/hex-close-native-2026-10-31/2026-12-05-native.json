@@ -1,0 +1,68 @@
+{
+  "macos": "27.3",
+  "binary_sha256": "a68dc0e9fd7616758fd864f7fa525a5e8045d9842dc98541dd4b0e74d36fe6a8",
+  "runs": [
+    {
+      "scenario": "hex_close_read",
+      "mode": "vo",
+      "keycode": 53,
+      "checks": 14,
+      "manifest": "target/g08-qualification/vo-1796428786179800000/hex_close_read/manifest.json",
+      "manifest_sha256": "56e04961a1729503f761e6e2d785ce22255855cdb6e5c566062f2dbd6e0d7ed6",
+      "utc": "2026-12-04T23:59:50.639929+00:00",
+      "key": "Escape",
+      "status": "captured"
+    },
+    {
+      "scenario": "hex_close_search",
+      "mode": "vo",
+      "keycode": 109,
+      "checks": 14,
+      "manifest": "target/g08-qualification/vo-1796428790700863000/hex_close_search/manifest.json",
+      "manifest_sha256": "0149c69613df2fa3a8abf08830c92bd43f612e883b8f12d64fe9b43c73d0449f",
+      "utc": "2026-12-04T23:59:55.211455+00:00",
+      "key": "F10",
+      "status": "captured"
+    },
+    {
+      "scenario": "hex_close_read",
+      "mode": "standard",
+      "keycode": 53,
+      "checks": 14,
+      "manifest": "target/g08-qualification/standard-1796428861470151000/hex_close_read/manifest.json",
+      "manifest_sha256": "d0a4bd042223c7075ee1812fe1b5b2a9b6565c716ab1e6d4a9b222fee7f2d2cb",
+      "utc": "2026-12-05T00:01:05.567287+00:00",
+      "key": "Escape",
+      "status": "captured"
+    },
+    {
+      "scenario": "hex_close_search",
+      "mode": "standard",
+      "keycode": 109,
+      "checks": 14,
+      "manifest": "target/g08-qualification/standard-1796428865816105000/hex_close_search/manifest.json",
+      "manifest_sha256": "0149c69613df2fa3a8abf08830c92bd43f612e883b8f12d64fe9b43c73d0449f",
+      "utc": "2026-12-05T00:01:10.063700+00:00",
+      "key": "F10",
+      "status": "captured"
+    }
+  ],
+  "voiceover_initially_on": false,
+  "voiceover_finally_on": false,
+  "composite": {
+    "scenario": "hex_search",
+    "status": "failed",
+    "manifest": "target/g08-qualification/composite-u85bqpbs/hex_search/manifest.json",
+    "manifest_sha256": "d2900b54870715d5f8cc6d2b99a0d7f73d5795978eed6d87804074ccf3a3dbdb",
+    "phase": 75,
+    "expected_final_phase": 159,
+    "error": "screenshot event timed out after 2547 frames and 35.2s (0 attempts): attempts=0, pending=0, stable=0, listings=6/4, probes=ProbeSnapshot { viewport: [[0.0 0.0] - [1280.0 760.0]], pixels_per_point: 2.0, left_pane: Some(ProbeRecord { rect: [[0.0 37.5] - [637.0 760.0]], layer_id: LayerId { Background Id::new(\"background\") }, enabled: true, hovered: false }), right_pane: Some(ProbeRecord { rect: [[637.0 37.5] - [1280.0 760.0]], layer_id: LayerId { Background Id::new(\"background\") }, enabled: true, hovered: false }), confirmation: None, left_row: Some(ProbeRecord { rect: [[0.0 393.5] - [636.0 421.5]], layer_id: LayerId { Background Id::new(\"background\") }, enabled: true, hovered: false }), background_enabled: Some(true), modal_owner: None, modal_above_background: None, painted_glyphs: {BreadcrumbChevron: [[132.8 86.0] - [139.8 97.0]], SortTriangle: [[76.0 292.0] - [83.0 299.0]], ParentUp: [[15.0 341.5] - [27.0 353.5]], FileDocument: [[21.5 398.0] - [38.5 417.0]], ToolbarCompare: [[1203.1 12.8] - [1219.1 23.8]], NavigationTriangle: [[15.5 86.0] - [24.5 97.0]]} }, ; hex_phase=75, ready=false, offset=Some(110001), bookmark10=None, width=Some(16), mode=Some(Utf16Be), wrap=Some(true), focus=None, pending_op=false, modal=false, copied=false; info_phase=0; metadata_button=None; metadata_clip=None; script_phase=0; request_age=None; pending_probes=0"
+  },
+  "source_sha256": {
+    "src/hex_preview.rs": "20603e804ef4dbe2fd2db28c9e780106e59cc5adcc8eac31f6d8b55ad3aa26e6",
+    "src/visual_qa.rs": "da2841ce4b720122bedfd2dad4c1c79f7e2333c04adc59c1c276eb64b06f22b2",
+    "src/workload.rs": "9e295946211c078b56e8930c2d8d557568fa6fe4005b922d7770aa2acb3b7799"
+  },
+  "input": "CoreGraphics keyboard events delivered to Commander for the busy close runs. The composite uses scripted egui events.",
+  "manual": "Physical key delivery and announcement of the selected row await operator observation."
+}

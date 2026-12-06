@@ -149,7 +149,8 @@ pub enum Group {
     MatchedText,
     MatchLine,
     OwnerId,
-    GroupId,
+    #[serde(rename = "group_id")]
+    UnixGid,
     SameAsSort,
 }
 
@@ -216,7 +217,7 @@ impl Group {
             Field::Changed => (Self::None, TimePivot::Changed),
             Field::MatchPosition => (Self::MatchLine, TimePivot::None),
             Field::OwnerId => (Self::OwnerId, TimePivot::None),
-            Field::GroupId => (Self::GroupId, TimePivot::None),
+            Field::GroupId => (Self::UnixGid, TimePivot::None),
             _ => (Self::None, TimePivot::None),
         }
     }
@@ -253,7 +254,7 @@ impl Group {
                 .entry
                 .owner_uid
                 .map_or(GroupKey::UnknownOwner, GroupKey::OwnerId),
-            Self::GroupId => hit
+            Self::UnixGid => hit
                 .entry
                 .owner_gid
                 .map_or(GroupKey::UnknownGroup, GroupKey::GroupId),
@@ -337,7 +338,7 @@ pub fn containing_folder(hit: &SearchHit) -> Option<(&std::ffi::OsStr, &std::pat
     Some((parent.file_name().unwrap_or(parent.as_os_str()), parent))
 }
 
-pub(crate) fn allocated_bytes(hit: &SearchHit) -> Option<u64> {
+pub fn allocated_bytes(hit: &SearchHit) -> Option<u64> {
     match &hit.location {
         SearchLocation::Native(_) => hit.entry.allocated_bytes(),
         SearchLocation::ArchiveMember { .. } => None,
@@ -470,7 +471,7 @@ mod tests {
         let unknown = hit("unknown", 0);
         for (field, group) in [
             (Field::OwnerId, Group::OwnerId),
-            (Field::GroupId, Group::GroupId),
+            (Field::GroupId, Group::UnixGid),
         ] {
             assert_eq!(
                 Group::SameAsSort.resolve(TimePivot::None, field),

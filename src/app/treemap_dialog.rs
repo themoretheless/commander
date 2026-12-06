@@ -265,12 +265,13 @@ impl App {
         if let Some(state) = self.ui.tools.treemap.as_mut() {
             for event in events {
                 match event {
-                    crate::tree_overview::OverviewEvent::Progress {
-                        progress,
-                        largest,
-                        smallest,
-                        extensions,
-                    } => {
+                    crate::tree_overview::OverviewEvent::Progress(update) => {
+                        let crate::tree_overview::OverviewProgress {
+                            progress,
+                            largest,
+                            smallest,
+                            extensions,
+                        } = *update;
                         state.progress = progress;
                         if let Some(ranking) = largest {
                             state.live_largest_files = ranking;
@@ -306,7 +307,7 @@ impl App {
                             }
                         }
                         state.progress = snapshot.progress.clone();
-                        state.overview = Some(snapshot);
+                        state.overview = Some(*snapshot);
                         state.map_cleanup_paths = None;
                         state.live_largest_files = Default::default();
                         state.live_smallest_files = Default::default();
@@ -547,7 +548,6 @@ impl App {
         self.poll_disk_usage_scan();
 
         let t = self.colors;
-        let dark = t.is_dark();
         let window_open = true;
         let mut stop = false;
         let mut rescan = false;
@@ -568,7 +568,7 @@ impl App {
         {
             let state = self.ui.tools.treemap.as_mut().expect("checked above");
             ui.vertical(|ui| {
-                show_disk_usage_header(ui, state, t, &mut stop, &mut rescan, &mut copy_report, saving, &mut save_report);
+                show_disk_usage_header(ui, state, t, &mut stop, &mut rescan, &mut copy_report, (!saving).then_some(&mut save_report));
                 ui.horizontal_wrapped(|ui| {
                     scan_target = choose_disk_usage_folder(
                         ui, state, &mut self.recent_disk_usage_roots, &self.ws.bookmarks.items,
@@ -684,7 +684,7 @@ impl App {
                 match state.mode {
                     DiskUsageMode::Map => {
                         if (state.metric != crate::disk_usage_metric::Metric::Logical || state.skip_hidden_directories || state.skip_hidden_files || state.count_hard_link_aliases || state.cross_filesystems || !state.excluded_directories.is_empty() || !state.excluded_files.is_empty() || !state.exclusion_patterns.lines.is_empty() || !state.file_types.is_empty() || !state.modified.is_empty() || !state.file_age.is_empty()) && state.overview.is_none() {ui.label("Waiting for selected measurements");return;}
-                        match show_disk_usage_map(ui, state, t, dark, &mut open_path, &mut copy_path) {
+                        match show_disk_usage_map(ui, state, t, &mut open_path, &mut copy_path) {
                             Some(MapNavigation::Explore(path)) => {
                                 if let Some(snapshot) = &state.overview {
                                     state.map_branch = Some(MapBranch::from_snapshot(snapshot, &path));
@@ -1185,6 +1185,9 @@ fn retarget_disk_usage_scan(state: &mut DiskUsageState, dir: PathBuf) -> Result<
         dir,
         items: Vec::new(),
     };
+    // The captured pre-action file types belong to the old root; restoring
+    // them under a new root would swap unrelated filters.
+    state.file_types_before_extension_action = None;
     state.scan_folder_input.clear();
     state.scan_folder_probe = None;
     state.overview = None;
@@ -1791,7 +1794,7 @@ fn show_saved_disk_usage_summary(
                                 if ui.button("Copy comparison CSV").clicked() {
                                     *copy_report = Some(report.comparison_csv(current));
                                 }
-                                if let Some(save_report) = save_report.as_deref_mut()
+                                if let Some(save_report) = save_report
                                     && ui.button("Save comparison CSV").clicked()
                                 {
                                     *save_report = Some(DiskUsageSave {
@@ -1887,8 +1890,7 @@ fn show_disk_usage_header(
     stop: &mut bool,
     rescan: &mut bool,
     copy_report: &mut Option<Result<String, String>>,
-    saving: bool,
-    save_report: &mut Option<DiskUsageSave>,
+    save_report: Option<&mut Option<DiskUsageSave>>,
 ) {
     ui.horizontal(|ui| {
         let title_width = (ui.available_width() - 270.0).max(80.0);
@@ -2177,10 +2179,10 @@ fn show_disk_usage_header(
                 let numbered = input.is_empty();
                 let name = if numbered { "disk-usage.json" } else { input };
                 let destination = super::report_export::destination(name, Some(&state.initial.dir));
-                if ui.add_enabled(!saving && destination.is_some(), egui::Button::new("Save selected JSON"))
+                if ui.add_enabled(save_report.is_some() && destination.is_some(), egui::Button::new("Save selected JSON"))
                     .on_hover_text("Use a file name in the scanned folder or enter an absolute path.")
                     .clicked()
-                    && let (Some(path), Some(snapshot)) = (destination, &state.overview)
+                    && let (Some(path), Some(snapshot), Some(save_report)) = (destination, &state.overview, save_report)
                 {
                     *save_report = Some(DiskUsageSave {
                         path,
@@ -2509,7 +2511,6 @@ fn show_disk_usage_map(
     ui: &mut egui::Ui,
     state: &mut DiskUsageState,
     t: crate::theme::ThemeColors,
-    dark: bool,
     open_path: &mut Option<(PathBuf, bool)>,
     copy_path: &mut Option<(String, &'static str)>,
 ) -> Option<MapNavigation> {
@@ -2642,14 +2643,15 @@ fn show_disk_usage_map(
     let allow_result_actions = state.run.is_none() && state.error.is_none() && snapshot.is_some();
     show_map(
         ui,
-        items,
-        scan_finished,
-        allow_result_actions,
+        MapView {
+            items,
+            scan_finished,
+            allow_result_actions,
+            snapshot,
+            branch: state.map_branch.as_ref(),
+        },
         t,
-        dark,
         open_path,
-        snapshot,
-        state.map_branch.as_ref(),
         &mut navigation,
         MapAppearance {
             mode,
@@ -2724,20 +2726,31 @@ fn copy_disk_usage_path(
     }
 }
 
-fn show_map(
-    ui: &mut egui::Ui,
-    items: &[(FileEntry, u64)],
+struct MapView<'a> {
+    items: &'a [(FileEntry, u64)],
     scan_finished: bool,
     allow_result_actions: bool,
+    snapshot: Option<&'a crate::tree_overview::OverviewSnapshot>,
+    branch: Option<&'a MapBranch>,
+}
+
+fn show_map(
+    ui: &mut egui::Ui,
+    view: MapView<'_>,
     t: crate::theme::ThemeColors,
-    dark: bool,
     open_path: &mut Option<(PathBuf, bool)>,
-    snapshot: Option<&crate::tree_overview::OverviewSnapshot>,
-    branch: Option<&MapBranch>,
     navigation: &mut Option<MapNavigation>,
     appearance: MapAppearance<'_>,
     copy_path: &mut Option<(String, &'static str)>,
 ) {
+    let MapView {
+        items,
+        scan_finished,
+        allow_result_actions,
+        snapshot,
+        branch,
+    } = view;
+    let dark = t.is_dark();
     let MapAppearance {
         mode: color_mode,
         units,
@@ -3718,7 +3731,7 @@ fn show_modified_filter(ui: &mut egui::Ui, state: &mut DiskUsageState) -> bool {
                     });
                 match filters {
                     Ok((date, age)) => {
-                        rescan = state.modified != date || state.file_age != age || !age.is_empty();
+                        rescan = state.modified != date || state.file_age != age;
                         state.modified = date;
                         state.file_age = age;
                         state.modified_error = None;
@@ -4692,9 +4705,12 @@ fn show_tree(
                             ui.close();
                         }
                     });
-                    if can_open_background && response.middle_clicked() {
+                    // A snapshot from the previous root may be on screen while
+                    // a rescan runs; acting on it would navigate by stale data
+                    // and silently cancel the new scan.
+                    if state.run.is_none() && can_open_background && response.middle_clicked() {
                         *background_folder = Some(node.path.clone());
-                    } else if response.clicked() && !node.unreadable {
+                    } else if state.run.is_none() && response.clicked() && !node.unreadable {
                         *open_path = Some((node.path.clone(), true));
                     }
                 });
@@ -5112,14 +5128,15 @@ mod tests {
                 |ui| {
                     show_map(
                         ui,
-                        &items,
-                        true,
-                        true,
+                        MapView {
+                            items: &items,
+                            scan_finished: true,
+                            allow_result_actions: true,
+                            snapshot: None,
+                            branch: None,
+                        },
                         crate::theme::ThemeColors::dark(),
-                        true,
                         &mut opened,
-                        None,
-                        None,
                         &mut explore,
                         MapAppearance {
                             mode: MapColorMode::Type,
@@ -5951,7 +5968,6 @@ mod tests {
                         ui,
                         &mut state,
                         crate::theme::ThemeColors::dark(),
-                        true,
                         &mut None,
                         &mut None,
                     );
@@ -6212,9 +6228,14 @@ mod tests {
                     .unwrap();
             state.tree_filter.options.branch = Some(root.join("branch"));
             state.tree_share = DiskTreeShare::Branch;
+            state.file_types_before_extension_action = Some(Default::default());
             let new_root = PathBuf::from("/mnt/new");
             retarget_disk_usage_scan(&mut state, new_root.clone()).unwrap();
             assert_eq!(state.initial.dir, new_root);
+            assert!(
+                state.file_types_before_extension_action.is_none(),
+                "a temporary extension-filter restore must not survive a new root"
+            );
             assert!(state.overview.is_none());
             assert_eq!(
                 state.metric,

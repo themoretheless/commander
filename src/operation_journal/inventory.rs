@@ -136,17 +136,20 @@ pub(super) fn discover_orphan_staging_with(
     orphans
 }
 
-/// Match only names Commander generates: `.{name}.cmdr-tmp.{n}` and
-/// `.{name}.cmdr-quarantine.{n}`. A user file that merely contains a marker
-/// is never offered for deletion.
+/// Match only names Commander generates: `.{name}.cmdr-tmp.{n}`,
+/// `.{name}.cmdr-quarantine.{n}` and `.{name}.cmdr-source-cleanup.{n}` (the
+/// post-move source tree removed after the destination was complete). A user
+/// file that merely contains a marker is never offered for deletion.
 pub(super) fn is_commander_temporary_name(name: &str) -> bool {
     name.starts_with('.')
-        && [".cmdr-tmp.", ".cmdr-quarantine."].iter().any(|marker| {
-            name.rfind(marker).is_some_and(|at| {
-                let index = &name[at + marker.len()..];
-                at > 0 && !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+        && [".cmdr-tmp.", ".cmdr-quarantine.", ".cmdr-source-cleanup."]
+            .iter()
+            .any(|marker| {
+                name.rfind(marker).is_some_and(|at| {
+                    let index = &name[at + marker.len()..];
+                    at > 0 && !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                })
             })
-        })
 }
 
 pub fn clean_orphan(orphan: &OrphanStaging) -> Result<(), String> {

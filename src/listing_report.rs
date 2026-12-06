@@ -107,30 +107,18 @@ impl Serialize for Rows<'_> {
                     None
                 },
                 displayed_size: entry.size_display(),
-                accessed_utc: entry.accessed.map(|time| {
-                    crate::listing_export::iso_8601_utc_precision(
-                        time,
-                        chrono::SecondsFormat::AutoSi,
-                    )
-                }),
-                created_utc: entry.created.map(|time| {
-                    crate::listing_export::iso_8601_utc_precision(
-                        time,
-                        chrono::SecondsFormat::AutoSi,
-                    )
-                }),
-                changed_utc: entry.changed.map(|time| {
-                    crate::listing_export::iso_8601_utc_precision(
-                        time,
-                        chrono::SecondsFormat::AutoSi,
-                    )
-                }),
-                modified_utc: entry.modified.map(|time| {
-                    crate::listing_export::iso_8601_utc_precision(
-                        time,
-                        chrono::SecondsFormat::AutoSi,
-                    )
-                }),
+                accessed_utc: entry
+                    .accessed
+                    .map(crate::listing_export::iso_8601_utc_precise),
+                created_utc: entry
+                    .created
+                    .map(crate::listing_export::iso_8601_utc_precise),
+                changed_utc: entry
+                    .changed
+                    .map(crate::listing_export::iso_8601_utc_precise),
+                modified_utc: entry
+                    .modified
+                    .map(crate::listing_export::iso_8601_utc_precise),
             })?;
         }
         seq.end()

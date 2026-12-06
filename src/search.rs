@@ -107,7 +107,7 @@ pub struct MatchComponent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct MatchOccurrence {
+pub struct MatchOccurrence {
     /// Zero-based byte offsets into decoded UTF-8; the end is exclusive.
     pub(crate) start_byte_offset: usize,
     pub(crate) end_byte_offset: usize,
@@ -123,7 +123,7 @@ pub(crate) struct MatchOccurrence {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct MatchOccurrences {
+pub struct MatchOccurrences {
     pub(crate) rows: Vec<MatchOccurrence>,
     pub(crate) incomplete: bool,
 }
@@ -880,12 +880,10 @@ pub fn time_bucket(hit: &SearchHit, pivot: TimePivot, now: SystemTime) -> TimeBu
     }
     // Count local calendar days, not 24-hour windows, so a file changed at
     // 23:00 yesterday is "Yesterday" at 08:00 today.
-    // chrono's `From<SystemTime>` panics outside its date range, so convert
-    // through the checked constructor; out-of-range times are simply old.
     let (Some(now_date), Some(value_date)) = (local_date(now), local_date(value)) else {
         return TimeBucket::Older;
     };
-    let days = now_date.signed_duration_since(value_date).num_days();
+    let days = value_date.duration_until(now_date).as_hours() / 24;
     match days {
         ..=0 => TimeBucket::Today,
         1 => TimeBucket::Yesterday,
@@ -896,19 +894,18 @@ pub fn time_bucket(hit: &SearchHit, pivot: TimePivot, now: SystemTime) -> TimeBu
     }
 }
 
-fn local_date(time: SystemTime) -> Option<chrono::NaiveDate> {
-    local_datetime(time).map(|local| local.date_naive())
+fn local_date(time: SystemTime) -> Option<jiff::civil::Date> {
+    local_datetime(time).map(|local| local.date())
 }
 
 /// Placeholder for a date the listing cannot show, as in the live panel.
 const UNKNOWN_MODIFIED: &str = "\u{2013}";
 
-/// Listing-style "modified" text for `time`, or a dash when chrono cannot
-/// represent it (an mtime past ~year 262k): `From<SystemTime>` panics there.
+/// Listing-style modification time, or a dash outside the supported calendar range.
 pub fn format_modified(time: SystemTime) -> String {
     local_datetime(time).map_or_else(
         || UNKNOWN_MODIFIED.to_string(),
-        |local| local.format("%d %b %y  %H:%M").to_string(),
+        |local| local.strftime("%d %b %y  %H:%M").to_string(),
     )
 }
 
@@ -963,27 +960,8 @@ pub fn synthetic_entry(
     })
 }
 
-fn local_datetime(time: SystemTime) -> Option<chrono::DateTime<chrono::Local>> {
-    utc_datetime(time).map(|utc| utc.with_timezone(&chrono::Local))
-}
-
-pub(crate) fn utc_datetime(time: SystemTime) -> Option<chrono::DateTime<chrono::Utc>> {
-    let (secs, nanos) = match time.duration_since(std::time::UNIX_EPOCH) {
-        Ok(after) => (i64::try_from(after.as_secs()).ok()?, after.subsec_nanos()),
-        Err(error) => {
-            let before = error.duration();
-            let secs = i64::try_from(before.as_secs()).ok()?;
-            if before.subsec_nanos() == 0 {
-                (secs.checked_neg()?, 0)
-            } else {
-                (
-                    secs.checked_neg()?.checked_sub(1)?,
-                    1_000_000_000 - before.subsec_nanos(),
-                )
-            }
-        }
-    };
-    chrono::DateTime::from_timestamp(secs, nanos)
+fn local_datetime(time: SystemTime) -> Option<jiff::civil::DateTime> {
+    Some(jiff::tz::TimeZone::system().to_datetime(jiff::Timestamp::try_from(time).ok()?))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

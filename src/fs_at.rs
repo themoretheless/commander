@@ -50,7 +50,15 @@ impl BoundDirectory {
         #[cfg(not(unix))]
         {
             let metadata = std::fs::symlink_metadata(path)?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            #[cfg(windows)]
+            let is_link = {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            };
+            #[cfg(not(windows))]
+            let is_link = metadata.file_type().is_symlink();
+            if is_link || !metadata.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotADirectory,
                     "bound path is not a directory",
@@ -149,13 +157,17 @@ impl BoundDirectory {
     }
 
     pub fn create_empty_file(&self, name: &OsStr) -> io::Result<()> {
+        self.create_new_file(name).map(drop)
+    }
+
+    pub fn create_new_file(&self, name: &OsStr) -> io::Result<File> {
+        let relative = relative_name(name)?;
         #[cfg(unix)]
         {
-            let name = relative_name(name)?;
             let fd = unsafe {
                 libc::openat(
-                    self.directory.as_raw_fd(),
-                    name.as_ptr(),
+                    self.as_raw_fd(),
+                    relative.as_ptr(),
                     libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
                     0o644,
                 )
@@ -163,14 +175,41 @@ impl BoundDirectory {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            drop(unsafe { File::from_raw_fd(fd) });
+            Ok(unsafe { File::from_raw_fd(fd) })
         }
         #[cfg(not(unix))]
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(self.root.join(name))?;
-        Ok(())
+        {
+            drop(relative);
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.root.join(name))
+        }
+    }
+
+    pub fn create_file_symlink(&self, target: &Path, name: &OsStr) -> io::Result<()> {
+        let relative = relative_name(name)?;
+        #[cfg(unix)]
+        {
+            let target = CString::new(target.as_os_str().as_bytes())?;
+            if unsafe { libc::symlinkat(target.as_ptr(), self.as_raw_fd(), relative.as_ptr()) } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            drop(relative);
+            std::os::windows::fs::symlink_file(target, self.root.join(name))
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported symlink",
+            ))
+        }
     }
 
     pub fn write_file(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
@@ -225,6 +264,23 @@ impl BoundDirectory {
             } else {
                 rename_noreplace(&source, &destination)
             }
+        }
+    }
+
+    /// Unlink a file without accepting a directory that appeared in its place.
+    pub fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let name = relative_name(name)?;
+            if unsafe { libc::unlinkat(self.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            relative_name(name)?;
+            std::fs::remove_file(self.root.join(name))
         }
     }
 

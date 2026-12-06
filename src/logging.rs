@@ -61,7 +61,7 @@ impl Log for DualLogger {
         }
         let line = format!(
             "{} {:5} {}: {}\n",
-            chrono::Local::now().format("%Y-%m-%dT%H:%M:%S"),
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S"),
             record.level(),
             record.target(),
             record.args()

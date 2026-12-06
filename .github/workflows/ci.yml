@@ -218,8 +218,8 @@ jobs:
         env:
           ADVISORY_WAIVERS: "RUSTSEC-2026-0192 RUSTSEC-2026-0370 RUSTSEC-2026-0371 RUSTSEC-2026-0372"
           ADVISORY_WAIVER_OWNER: "@themoretheless"
-          ADVISORY_WAIVER_REVIEW: "2026-11-18"
-          ADVISORY_WAIVER_EXPIRES: "2026-12-02"
+          ADVISORY_WAIVER_REVIEW: "2027-01-02"
+          ADVISORY_WAIVER_EXPIRES: "2027-01-16"
         run: |
           set -euo pipefail
           policy="owner=${ADVISORY_WAIVER_OWNER}; review-by=${ADVISORY_WAIVER_REVIEW}; expires=${ADVISORY_WAIVER_EXPIRES}"

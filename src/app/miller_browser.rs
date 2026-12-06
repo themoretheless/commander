@@ -78,7 +78,7 @@ pub(super) fn folder_tab_actions(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FolderLocationAction {
+pub enum FolderLocationAction {
     Search(PathBuf),
     FindTabs(PathBuf),
     Copy(PathBuf, bool),

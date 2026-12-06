@@ -181,8 +181,7 @@ impl VolumeRule {
     }
 
     pub fn is_quiet_now(self) -> bool {
-        use chrono::Timelike;
-        self.is_quiet_at(chrono::Local::now().hour() as u8)
+        self.is_quiet_at(jiff::ZonedDateTime::now().hour() as u8)
     }
 }
 

@@ -24,7 +24,7 @@ pub fn create_hardlinks(workspace: &mut Workspace) -> LinkReport {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LinkKind {
+pub enum LinkKind {
     Symbolic,
     Relative,
     Hard,
@@ -46,7 +46,7 @@ fn create_links(workspace: &mut Workspace, kind: LinkKind) -> LinkReport {
     create_links_at(workspace, entries, &dest_dir, kind, false)
 }
 
-pub(crate) fn create_links_at(
+pub fn create_links_at(
     workspace: &mut Workspace,
     entries: Vec<FileEntry>,
     dest_dir: &Path,

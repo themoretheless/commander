@@ -94,50 +94,62 @@ impl DateStamp {
         if self.format.is_empty() || self.format.len() > 64 {
             return Some("Date format needs 1–64 bytes");
         }
-        if chrono::format::StrftimeItems::new(&self.format)
-            .any(|item| matches!(item, chrono::format::Item::Error))
-        {
-            return Some("Invalid strftime date format");
+        match self.format_utc(jiff::Timestamp::UNIX_EPOCH) {
+            Err(_) => Some("Invalid strftime date format"),
+            Ok(text) if text.len() > 512 => Some("Date format cannot be rendered within 512 bytes"),
+            Ok(_) => None,
         }
-        use std::fmt::Write;
-        let mut probe = String::new();
-        let epoch =
-            chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("epoch is representable");
-        if write!(&mut probe, "{}", epoch.format(&self.format)).is_err() || probe.len() > 512 {
-            return Some("Date format cannot be rendered within 512 bytes");
+    }
+    // Preserve the strftime dialect used in stored rename presets.
+    fn format_utc(&self, instant: jiff::Timestamp) -> Result<String, ()> {
+        let mut format = String::with_capacity(self.format.len());
+        let mut chars = self.format.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '%' {
+                format.push(ch);
+                continue;
+            }
+            match chars.next().ok_or(())? {
+                '%' => format.push_str("%%"),
+                'f' => format.push_str("%9f"),
+                '.' if chars.peek() == Some(&'f') => {
+                    chars.next();
+                    match instant.subsec_nanosecond().unsigned_abs() {
+                        0 => (),
+                        n if n.is_multiple_of(1_000_000) => format.push_str("%.3f"),
+                        n if n.is_multiple_of(1_000) => format.push_str("%.6f"),
+                        _ => format.push_str("%.9f"),
+                    }
+                }
+                's' => format.push_str(
+                    &instant
+                        .as_nanosecond()
+                        .div_euclid(1_000_000_000)
+                        .to_string(),
+                ),
+                '+' => format.push_str(&crate::clock::precise_utc(instant).replace('Z', "+00:00")),
+                'c' => format.push_str("%a %b %e %T %Y"),
+                'v' => format.push_str("%e-%b-%Y"),
+                'x' => format.push_str("%m/%d/%y"),
+                'X' => format.push_str("%T"),
+                'r' => format.push_str("%I:%M:%S %p"),
+                'Q' | 'N' | '#' => return Err(()),
+                spec => {
+                    format.push('%');
+                    format.push(spec);
+                }
+            }
         }
-        None
+        jiff::fmt::strtime::format(format, &instant.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+            .map_err(|_| ())
     }
     fn render(&self, time: std::time::SystemTime) -> Result<String, ()> {
-        use std::fmt::Write;
         if self.format_error().is_some() {
             return Err(());
         }
-        let (seconds, nanos) = match time.duration_since(std::time::UNIX_EPOCH) {
-            Ok(delta) => (
-                i64::try_from(delta.as_secs()).map_err(|_| ())?,
-                delta.subsec_nanos(),
-            ),
-            Err(error) => {
-                let delta = error.duration();
-                let seconds = i64::try_from(delta.as_secs()).map_err(|_| ())?;
-                if delta.subsec_nanos() == 0 {
-                    (-seconds, 0)
-                } else {
-                    (
-                        -seconds.checked_add(1).ok_or(())?,
-                        1_000_000_000 - delta.subsec_nanos(),
-                    )
-                }
-            }
-        };
-        let date = chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanos).ok_or(())?;
-        let mut out = String::new();
-        write!(&mut out, "{}", date.format(&self.format)).map_err(|_| ())?;
-        if out.len() > 512 {
-            return Err(());
-        }
-        Ok(out)
+        let instant = jiff::Timestamp::try_from(time).map_err(|_| ())?;
+        let out = self.format_utc(instant)?;
+        (out.len() <= 512).then_some(out).ok_or(())
     }
 }
 
@@ -732,12 +744,12 @@ pub enum RenameTimestamps<'a> {
 }
 
 #[derive(Default)]
-pub(crate) struct RenameFolder<'a> {
+pub struct RenameFolder<'a> {
     pub path: Option<&'a std::path::Path>,
     pub camera_models: Option<&'a HashMap<String, String>>,
 }
 
-pub(crate) fn plan_batch_rename_in_folder(
+pub fn plan_batch_rename_in_folder(
     names: &[String],
     existing: &HashSet<String>,
     rule: &RenameRule,

@@ -1892,7 +1892,7 @@ mod tests {
         assert_eq!(entry.modified_str, "\u{2013}");
         assert_eq!(document.accessed(), None);
 
-        // Past chrono's ~year 262k limit (still a valid SystemTime on Unix).
+        // Past the supported calendar range (still a valid SystemTime on Unix).
         let far = IndexedDocument {
             modified_secs: Some(1 << 43),
             ..document.clone()

@@ -16,9 +16,7 @@ mod diff_dialog;
 mod duplicates_dialog;
 mod file_list;
 mod find_dialog;
-pub(crate) use find_dialog::{
-    RESULT_MASK_PRESET_LIMIT, RESULT_MASK_PRESET_NAME_LIMIT, ResultMaskPreset,
-};
+pub use find_dialog::{RESULT_MASK_PRESET_LIMIT, RESULT_MASK_PRESET_NAME_LIMIT, ResultMaskPreset};
 pub mod glyphs;
 mod history_dialog;
 mod keyboard_help;
@@ -162,6 +160,7 @@ pub struct App {
     duplicate_export_receiver: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     disk_usage_export_receiver: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     sync_export_receiver: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    rename_log_writer: Option<batch_rename_dialog::RenameLogWriter>,
     command_export_receiver: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     find_export_receiver: Option<std::sync::mpsc::Receiver<Result<(PathBuf, usize), String>>>,
     pub(crate) toasts: crate::toasts::ToastQueue,
@@ -601,7 +600,7 @@ pub struct ArchiveState {
     pub check: Option<crate::archive_check::Run>,
     pub check_result: Option<Result<crate::archive_check::Report, String>>,
     pub check_strict_snapshot: Option<bool>,
-    pub check_recorded_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub check_recorded_at: Option<jiff::Timestamp>,
     pub copy_format: crate::archive_export::Format,
     pub path: PathBuf,
     pub filter: String,
@@ -1845,6 +1844,7 @@ impl App {
             sync_export_receiver: None,
             duplicate_export_receiver: None,
             disk_usage_export_receiver: None,
+            rename_log_writer: None,
             command_export_receiver: None,
             last_command_export: None,
             last_duplicate_export: None,

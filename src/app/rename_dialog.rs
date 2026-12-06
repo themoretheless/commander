@@ -98,7 +98,7 @@ fn shown_error(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RenameMode {
+pub enum RenameMode {
     FullName,
     KeepExtension,
     NewFolder,

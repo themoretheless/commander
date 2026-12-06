@@ -161,10 +161,9 @@ impl Rules {
         } else {
             path.parent().unwrap_or(root)
         };
-        let include_parents = self.include_parents;
         let ancestors: Vec<_> = directory
             .ancestors()
-            .take_while(|dir| include_parents || *dir != root)
+            .take_while(|dir| *dir != root)
             .collect();
         for dir in ancestors.into_iter().rev() {
             let ignored = if let Some(&ignored) = self.directories.get(dir) {

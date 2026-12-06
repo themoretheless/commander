@@ -13,7 +13,7 @@ fn grouped_reveal_parent(target: &std::path::Path) -> Option<&std::path::Path> {
         .filter(|_| target.is_absolute() && target.file_name().is_some())
 }
 
-pub(crate) fn grouped_reveal_tab_count<'a>(
+pub fn grouped_reveal_tab_count<'a>(
     targets: impl IntoIterator<Item = &'a std::path::Path>,
 ) -> Option<usize> {
     let mut parents = std::collections::HashSet::new();
@@ -24,7 +24,7 @@ pub(crate) fn grouped_reveal_tab_count<'a>(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum TabBatchEdit {
+pub enum TabBatchEdit {
     PinCurrentFolder,
     Unpin,
     SetCloseProtection(bool),
@@ -40,7 +40,7 @@ impl TabBatchEdit {
     }
 }
 
-pub(crate) enum TabSort {
+pub enum TabSort {
     Title,
     Path,
     ProtectedFirst,

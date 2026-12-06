@@ -28,7 +28,7 @@ impl Write for Output {
 }
 #[derive(Serialize)]
 #[serde(tag = "encoding", rename_all = "snake_case")]
-pub(crate) enum EncodedPath<'a> {
+pub enum EncodedPath<'a> {
     Utf8 {
         text: &'a str,
     },
@@ -41,7 +41,7 @@ pub(crate) enum EncodedPath<'a> {
         units: Vec<u16>,
     },
 }
-pub(crate) fn path(path: &Path, absolute: bool) -> Result<EncodedPath<'_>, String> {
+pub fn path(path: &Path, absolute: bool) -> Result<EncodedPath<'_>, String> {
     if path.as_os_str().is_empty()
         || path.is_absolute() != absolute
         || (!absolute
@@ -145,7 +145,7 @@ struct Row<'a> {
 }
 struct Rows<'a>(&'a [&'a SearchHit]);
 fn utc(time: SystemTime) -> Option<String> {
-    let value = crate::listing_export::iso_8601_utc_precision(time, chrono::SecondsFormat::AutoSi);
+    let value = crate::listing_export::iso_8601_utc_precise(time);
     (!value.is_empty()).then_some(value)
 }
 impl Serialize for Rows<'_> {

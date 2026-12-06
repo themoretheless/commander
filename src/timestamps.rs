@@ -72,24 +72,9 @@ pub fn changed_count(plan: &Plan, change: Change) -> usize {
 
 /// Stable explicit UTC display, including nanoseconds and pre-epoch timestamps.
 pub fn format(time: SystemTime) -> String {
-    let (secs, nanos) = match time.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => (i64::try_from(d.as_secs()).ok(), d.subsec_nanos()),
-        Err(e) => {
-            let d = e.duration();
-            let s = i64::try_from(d.as_secs()).ok().and_then(i64::checked_neg);
-            if d.subsec_nanos() == 0 {
-                (s, 0)
-            } else {
-                (
-                    s.and_then(|s| s.checked_sub(1)),
-                    1_000_000_000 - d.subsec_nanos(),
-                )
-            }
-        }
-    };
-    secs.and_then(|s| chrono::DateTime::<chrono::Utc>::from_timestamp(s, nanos))
-        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
-        .unwrap_or_else(|| "Outside display range".into())
+    jiff::Timestamp::try_from(time)
+        .map(crate::clock::precise_utc)
+        .unwrap_or_else(|_| "Outside display range".into())
 }
 
 pub fn apply(plan: Plan, change: Change, cancelled: &dyn Fn() -> bool) -> Report {

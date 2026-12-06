@@ -10,7 +10,7 @@ pub(super) enum ResultSelectionSetEdit {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) enum ResultMaskField {
+pub enum ResultMaskField {
     #[default]
     Name,
     FullPath,
@@ -49,11 +49,11 @@ impl ResultPathListPreview<'_> {
         }))
     }
 }
-pub(crate) const RESULT_MASK_PRESET_LIMIT: usize = 16;
-pub(crate) const RESULT_MASK_PRESET_NAME_LIMIT: usize = 40;
+pub const RESULT_MASK_PRESET_LIMIT: usize = 16;
+pub const RESULT_MASK_PRESET_NAME_LIMIT: usize = 40;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) enum ResultMaskMode {
+pub enum ResultMaskMode {
     #[default]
     Glob,
     Regex,
@@ -61,7 +61,7 @@ pub(crate) enum ResultMaskMode {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ResultMaskPreset {
+pub struct ResultMaskPreset {
     pub(super) included: String,
     pub(super) excluded: String,
     pub(super) case_sensitive: bool,
@@ -576,7 +576,7 @@ impl FindState {
                     "largest_groups_first": self.result_group_sort == crate::search_order::GroupSort::FileBytes,
                     "group_sort": self.result_group_sort,
                     "pivot": pivot,
-                    "ordered_at_utc": crate::listing_export::iso_8601_utc_precision(clock, chrono::SecondsFormat::AutoSi),
+                    "ordered_at_utc": crate::listing_export::iso_8601_utc_precise(clock),
                 });
                 format!("{{\"version\":1,\"context\":{context},\"groups\":[")
             }
@@ -682,6 +682,31 @@ impl FindState {
             self.visible_result_order(clock)
                 .iter()
                 .position(|&candidate| candidate == index)
+        });
+        self.highlight_scroll_pending = self.highlighted_result.is_some();
+    }
+
+    /// The location of the highlighted result, so a reorder of `results` can
+    /// keep the same file highlighted instead of the same row number.
+    pub(super) fn capture_highlight(
+        &self,
+        clock: SystemTime,
+    ) -> Option<crate::search::SearchLocation> {
+        let index = *self
+            .visible_result_order(clock)
+            .get(self.highlighted_result?)?;
+        self.results.get(index).map(|hit| hit.location.clone())
+    }
+
+    pub(super) fn restore_highlight(
+        &mut self,
+        location: Option<crate::search::SearchLocation>,
+        clock: SystemTime,
+    ) {
+        self.highlighted_result = location.and_then(|location| {
+            self.visible_result_order(clock)
+                .iter()
+                .position(|&index| self.results[index].location == location)
         });
         self.highlight_scroll_pending = self.highlighted_result.is_some();
     }
@@ -1325,10 +1350,7 @@ impl FindState {
             group_results_by_archive_folder: self.result_group
                 == crate::search_order::Group::ArchiveFolder,
             selected_only,
-            ordered_at_utc: crate::listing_export::iso_8601_utc_precision(
-                clock,
-                chrono::SecondsFormat::AutoSi,
-            ),
+            ordered_at_utc: crate::listing_export::iso_8601_utc_precise(clock),
         };
         let count = hits.len();
         let report = if self.result_copy_format == FindCopyFormat::DetailsJsonLines {

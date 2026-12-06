@@ -41,18 +41,10 @@ pub fn repair_plan(operation_id: &OperationId) -> Result<RepairPlan, String> {
                     });
                     // Rolling back an overwriting move also needs the
                     // replaced destination's version.
-                    if step
-                        .destination_before
-                        .as_ref()
-                        .is_some_and(|identity| identity.exists)
-                    {
+                    if replaced_existing(step) {
                         plan.remaining.push(restore_version_item(step, effect));
                     }
-                } else if step
-                    .destination_before
-                    .as_ref()
-                    .is_some_and(|identity| !identity.exists)
-                {
+                } else if !replaced_existing(step) {
                     plan.remaining.push(RepairItem {
                         path: effect.to_path_buf(),
                         action: "Remove copy created by operation".to_string(),
@@ -223,11 +215,9 @@ fn rollback_version_receipt(
     step: &OperationStep,
     effect: &Path,
 ) -> Result<Option<(crate::version_store::VersionRecord, PathIdentity)>, String> {
-    if !step
-        .destination_before
-        .as_ref()
-        .is_some_and(|identity| identity.exists)
-    {
+    // Keep Both lands on a new sibling and preserves no version; only a step
+    // that actually replaced its destination has one to restore.
+    if !replaced_existing(step) || effect != step.destination {
         return Ok(None);
     }
     let version = crate::version_store::record_for_key(&step.key)
@@ -467,10 +457,7 @@ fn rollback_step(
         .destination_after
         .as_ref()
         .ok_or_else(|| "Completed rollback step has no effect proof".to_string())?;
-    let replaces_existing = step
-        .destination_before
-        .as_ref()
-        .is_some_and(|identity| identity.exists);
+    let replaces_existing = replaced_existing(step);
     let mut receipt = prepare_rollback_receipt(operation_id, &step.key, effect)?;
     receipt_version_is_current(&receipt)?;
 

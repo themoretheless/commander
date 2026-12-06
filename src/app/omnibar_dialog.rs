@@ -356,6 +356,19 @@ fn list_submit_ready(enter: bool, pending: &mut Option<String>, input: &str) -> 
     enter || deferred
 }
 
+/// Modes whose Enter action is built from the input snapshot taken before the
+/// text edit was drawn. When the edit changes the input in the same frame, the
+/// ranked rows/matches no longer describe it and must not be submitted.
+fn enter_uses_ranked_input(mode: &OmnibarMode<'_>) -> bool {
+    matches!(
+        mode,
+        OmnibarMode::Jump(_)
+            | OmnibarMode::Command(_)
+            | OmnibarMode::Search(_)
+            | OmnibarMode::Shell(_)
+    )
+}
+
 fn enter_target(selected: usize, focused: Option<usize>, enabled: &[bool]) -> Option<usize> {
     let index = focused.unwrap_or(selected);
     enabled
@@ -1204,6 +1217,11 @@ impl App {
                         let next_list = matches!(next_mode, OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_) | OmnibarMode::SavedSearches(_));
                         if next_list || matches!(mode, OmnibarMode::Favorites(_) | OmnibarMode::Tabs(_) | OmnibarMode::SavedSearches(_)) {
                             state.list_submit = (next_list && enter).then(|| state.input.clone());
+                            enter = false;
+                        }
+                        if enter_uses_ranked_input(&next_mode) {
+                            // The rows and matches above were ranked from the
+                            // pre-edit input; never run them for the new text.
                             enter = false;
                         }
                         state.selected = 0;
@@ -3446,9 +3464,9 @@ fn picked_count(panel: &PanelState) -> usize {
 mod tests {
     use super::{
         OmniAction, OmniRow, OmnibarMode, command_rows_shown, consume_selection_arrows,
-        copy_preview, copy_style, dynamic_row_matches, enter_target, home_relative_display,
-        input_accessible_label, jump_rows, list_submit_ready, path_submit, picked_count,
-        row_action, saved_searches_label, selection_reveal_requested, step_selection,
+        copy_preview, copy_style, dynamic_row_matches, enter_target, enter_uses_ranked_input,
+        home_relative_display, input_accessible_label, jump_rows, list_submit_ready, path_submit,
+        picked_count, row_action, saved_searches_label, selection_reveal_requested, step_selection,
     };
 
     #[test]
@@ -4153,5 +4171,16 @@ mod tests {
             input_accessible_label(&OmnibarMode::parse("")),
             "Omnibar, Go mode"
         );
+    }
+
+    #[test]
+    fn input_ranked_modes_do_not_submit_rows_ranked_before_the_edit() {
+        use OmnibarMode::*;
+        for mode in [Jump("x"), Command("x"), Search("x"), Shell("x")] {
+            assert!(enter_uses_ranked_input(&mode), "{mode:?}");
+        }
+        for mode in [Path("x"), Favorites("x"), Tabs("x"), SavedSearches("x")] {
+            assert!(!enter_uses_ranked_input(&mode), "{mode:?}");
+        }
     }
 }

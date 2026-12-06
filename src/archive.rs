@@ -167,11 +167,12 @@ pub fn virtual_member_path(archive: &Path, member: &Path) -> PathBuf {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SearchContent {
+pub enum SearchContent {
     None,
     Text(crate::search_text::ReadOptions),
 }
 
+#[cfg(test)]
 pub fn visit_members(
     archive_path: &Path,
     needs_content: bool,
@@ -182,6 +183,7 @@ pub fn visit_members(
     visit_members_with_password(archive_path, needs_content, budget, None, cancelled, emit)
 }
 
+#[cfg(test)]
 pub fn visit_members_with_password(
     archive_path: &Path,
     needs_content: bool,
@@ -204,7 +206,7 @@ pub fn visit_members_with_password(
     )
 }
 
-pub(crate) fn visit_members_with_content(
+pub fn visit_members_with_content(
     archive_path: &Path,
     content: SearchContent,
     budget: &mut SearchBudget,
@@ -787,21 +789,10 @@ fn zip_member_modified<R: Read>(raw: &zip::read::ZipFile<'_, R>) -> Option<std::
 /// default that writers store when they record no time, and for a
 /// date that does not exist locally.
 fn dos_local_time(time: zip::DateTime) -> Option<std::time::SystemTime> {
-    use chrono::TimeZone;
     if time == zip::DateTime::default() {
         return None;
     }
-    let local = chrono::Local
-        .with_ymd_and_hms(
-            i32::from(time.year()),
-            u32::from(time.month()),
-            u32::from(time.day()),
-            u32::from(time.hour()),
-            u32::from(time.minute()),
-            u32::from(time.second()),
-        )
-        .earliest()?;
-    Some(local.into())
+    zip_extract::dos_time_to_system(time)
 }
 
 #[cfg(test)]

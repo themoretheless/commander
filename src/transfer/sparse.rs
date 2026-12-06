@@ -102,9 +102,13 @@ pub(super) fn copy_file_sparse_with_progress(
         progress.maybe_sample();
     }
     writer.sync_data()?;
-    // Best effort, like the buffered copy: a refused chmod must not fail a
-    // copy whose bytes all landed.
+    // Best effort, like the buffered copy: a refused chmod or timestamp must
+    // not fail a copy whose bytes all landed. The source mtime is part of the
+    // copy: overwrite policy, sort orders and exports all trust it.
     if let Ok(metadata) = src.metadata() {
+        if let Ok(modified) = metadata.modified() {
+            let _ = writer.set_modified(modified);
+        }
         let _ = std::fs::set_permissions(dst, metadata.permissions());
     }
     Ok(file_size)
@@ -202,6 +206,25 @@ mod tests {
                 "{dst_blocks} > {src_blocks}"
             );
         }
+    }
+
+    #[test]
+    fn sparse_copy_keeps_the_source_modification_time() {
+        let tmp = TempDir::new();
+        let src = tmp.path().join("dated.bin");
+        let mut file = std::fs::File::create(&src).unwrap();
+        file.write_all(&[7u8; 64 * 1024]).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        file.set_modified(old).unwrap();
+        file.sync_all().unwrap();
+        let size = std::fs::metadata(&src).unwrap().len();
+        let dst = tmp.path().join("copy.bin");
+        let state = Arc::new(Mutex::new(TransferProgress::new(size, 1)));
+        let mut limiter = crate::transfer_tuning::BandwidthLimiter::new(Default::default());
+
+        copy_file_sparse(&src, &dst, &state, &mut limiter).unwrap();
+
+        assert_eq!(std::fs::metadata(&dst).unwrap().modified().unwrap(), old);
     }
 
     #[test]

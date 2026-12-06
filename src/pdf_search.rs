@@ -328,12 +328,12 @@ impl Report {
     }
 
     pub fn unchecked_page_ranges(&self) -> String {
-        let all_pages = [1..=self.total + self.pages_skipped];
+        let all_pages = 1..=self.total + self.pages_skipped;
         let ranges = self
             .query
             .pages
             .as_ref()
-            .map_or(all_pages.as_slice(), |pages| &pages.0);
+            .map_or(std::slice::from_ref(&all_pages), |pages| &pages.0);
         let pages = ranges.iter().cloned().flatten();
         if self.query.search_from_last_page {
             format_page_ranges(pages.take(self.pages_skipped))
@@ -388,12 +388,12 @@ impl Report {
         let mut output = String::from("page,matches,limited,status\r\n");
         let mut hits = self.hits.iter().peekable();
         let mut unmatched = self.unmatched.iter().peekable();
-        let all_pages = [1..=self.total + self.pages_skipped];
+        let all_pages = 1..=self.total + self.pages_skipped;
         let ranges = self
             .query
             .pages
             .as_ref()
-            .map_or(all_pages.as_slice(), |pages| &pages.0);
+            .map_or(std::slice::from_ref(&all_pages), |pages| &pages.0);
         for page in ranges.iter().cloned().flatten() {
             if let Some(hit) = hits.next_if(|hit| hit.page == page) {
                 let _ = write!(output, "{page},{},{},matched\r\n", hit.count, hit.limited);
@@ -468,11 +468,11 @@ pub fn scan(
     }
     let first_only = match_limit == 1;
     let scan_limit = match_limit + usize::from(!first_only);
-    let all_pages = [1..=total];
+    let all_pages = 1..=total;
     let ranges = query
         .pages
         .as_ref()
-        .map_or(all_pages.as_slice(), |pages| &pages.0);
+        .map_or(std::slice::from_ref(&all_pages), |pages| &pages.0);
     if total == 0 || ranges.last().is_none_or(|range| *range.end() > total) {
         return Err(format!("Search pages must be within 1 to {total}"));
     }
@@ -1367,7 +1367,7 @@ mod tests {
         assert_eq!(parse_page_ranges(" ", 5000).unwrap(), None);
         assert_eq!(
             parse_page_ranges("3", 5000).unwrap(),
-            Some(PageRanges(vec![3..=3]))
+            Some(PageRanges(std::iter::once(3..=3).collect()))
         );
         for invalid in ["0", "5-2", "1-2-3", "-", "!-", "1,,3"] {
             assert!(parse_page_ranges(invalid, 5000).is_err(), "{invalid}");
@@ -1382,7 +1382,7 @@ mod tests {
         );
         assert_eq!(
             parse_page_ranges("!-2,!6-", 8).unwrap(),
-            Some(PageRanges(vec![3..=5])),
+            Some(PageRanges(std::iter::once(3..=5).collect())),
         );
         assert!(parse_page_ranges("9-", 8).is_err());
         assert!(parse_page_ranges("!1-6", 6).is_err());

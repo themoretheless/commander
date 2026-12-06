@@ -70,7 +70,7 @@ pub fn format(
     path: &Path,
     result: &Result<Report, String>,
     requested_strict: Option<bool>,
-    recorded_at: Option<&chrono::DateTime<chrono::Utc>>,
+    recorded_at: Option<&jiff::Timestamp>,
     format: Format,
 ) -> Result<String, String> {
     format_scoped(
@@ -87,7 +87,7 @@ pub fn format(
 pub fn format_group(
     path: &Path,
     result: &Result<Report, String>,
-    recorded_at: Option<&chrono::DateTime<chrono::Utc>>,
+    recorded_at: Option<&jiff::Timestamp>,
     group: usize,
     format: Format,
 ) -> Result<String, String> {
@@ -108,7 +108,7 @@ pub fn format_group(
 pub fn format_shown_groups(
     path: &Path,
     result: &Result<Report, String>,
-    recorded_at: Option<&chrono::DateTime<chrono::Utc>>,
+    recorded_at: Option<&jiff::Timestamp>,
     ranks: &[usize],
     format: Format,
 ) -> Result<String, String> {
@@ -125,7 +125,7 @@ fn format_scoped(
     path: &Path,
     result: &Result<Report, String>,
     requested_strict: Option<bool>,
-    recorded_at: Option<&chrono::DateTime<chrono::Utc>>,
+    recorded_at: Option<&jiff::Timestamp>,
     format: Format,
     scope: Scope<'_>,
 ) -> Result<String, String> {
@@ -156,7 +156,7 @@ fn format_scoped(
         "incomplete"
     };
     let member_scope = result.as_ref().ok().and_then(|report| report.member_scope);
-    let at = recorded_at.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let at = recorded_at.map(|t| format!("{t:.0}"));
     let group_index = if let Scope::One(rank) = scope {
         Some(rank)
     } else {
@@ -894,7 +894,7 @@ mod tests {
             strict_headers: true,
             content_groups: None,
         });
-        let at = chrono::DateTime::from_timestamp(0, 0).unwrap();
+        let at = jiff::Timestamp::UNIX_EPOCH;
         let text = format(
             Path::new("ёж.zipx"),
             &report,

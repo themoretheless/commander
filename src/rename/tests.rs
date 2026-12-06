@@ -2370,3 +2370,13 @@ fn date_insertion_counts_graphemes_from_either_end_and_keeps_extension() {
     };
     assert_eq!(plan(&rule)[0].to, "pre-a👩‍💻_1970_b.txt");
 }
+
+#[test]
+fn batch_names_with_control_characters_are_invalid() {
+    // The studio's own name-list editor cannot represent these, so a batch
+    // must refuse to create them instead of producing an unmanageable file.
+    assert!(!super::is_valid_name("bad\nname.txt"));
+    assert!(!super::is_valid_name("bad\rname.txt"));
+    assert!(!super::is_valid_name("bad\u{7}name.txt"));
+    assert!(super::is_valid_name("good name.txt"));
+}
